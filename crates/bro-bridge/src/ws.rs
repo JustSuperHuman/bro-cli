@@ -317,7 +317,7 @@ fn handle_message(
                 "args": args, "cwd": cwd, "projectId": project_id
             });
             tokio::spawn(async move {
-                if let Err(message) = launch_terminal(&state, body).await {
+                if let Err(message) = launch_terminal(&state, body, true).await {
                     let _ = direct.send(json!({ "type": "error", "message": message }));
                 }
             });

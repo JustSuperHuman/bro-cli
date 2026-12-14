@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "bro-bridge"
-version = "2.1.67"
+version = "2.1.69"
 dependencies = [
  "anyhow",
  "axum",
@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "bro-core"
-version = "2.1.67"
+version = "2.1.69"
 dependencies = [
  "anyhow",
  "argon2",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "bro-gfx"
-version = "2.1.67"
+version = "2.1.69"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "bro-host"
-version = "2.1.67"
+version = "2.1.69"
 dependencies = [
  "anyhow",
  "bro-core",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "bro-media"
-version = "2.1.67"
+version = "2.1.69"
 dependencies = [
  "cpal",
  "hayro",
@@ -625,7 +625,7 @@ dependencies = [
 
 [[package]]
 name = "bro-proxy"
-version = "2.1.67"
+version = "2.1.69"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -641,6 +641,7 @@ dependencies = [
  "memchr",
  "parking_lot",
  "rand 0.9.5",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -654,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "bro-tui"
-version = "2.1.67"
+version = "2.1.69"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -681,6 +682,7 @@ dependencies = [
  "parking_lot",
  "png",
  "portable-pty",
+ "pulldown-cmark",
  "ratatui",
  "regex",
  "serde",
@@ -706,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "bro-voice"
-version = "2.1.67"
+version = "2.1.69"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4418,6 +4420,17 @@ name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
+
+[[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags 2.13.2",
+ "memchr",
+ "unicase",
+]
 
 [[package]]
 name = "pxfm"

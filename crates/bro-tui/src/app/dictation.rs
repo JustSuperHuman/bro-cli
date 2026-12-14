@@ -26,15 +26,19 @@ struct Take {
     settings: DictationSettings,
     key_env: String,
     language: Option<String>,
-    recorder: Dictation,
+    finish_recording: Box<dyn Fn() + Send>,
     phase: Phase,
+    started: Instant,
+    levels: [f32; 14],
+    preview: String,
     send: bool,
     raw: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Phase {
-    Recording(f32),
+    Starting,
+    Recording,
     Transcribing,
     Cleaning,
 }
@@ -45,6 +49,8 @@ enum TakeResult {
 }
 
 pub(crate) struct Update(TakeResult);
+
+const DEMO_TRANSCRIPT: &str = "Add a regression test for the streaming transcript.";
 
 impl ComposerDictation {
     pub(crate) fn active(&self) -> bool {
@@ -58,6 +64,20 @@ impl ComposerDictation {
             .map(|take| take.phase)
     }
 
+    pub(crate) fn preview(&self, pane: PaneId) -> Option<&str> {
+        self.take
+            .as_ref()
+            .filter(|take| take.pane == pane && !take.preview.is_empty())
+            .map(|take| take.preview.as_str())
+    }
+
+    pub(crate) fn meter(&self, pane: PaneId) -> Option<(Instant, &[f32; 14])> {
+        self.take
+            .as_ref()
+            .filter(|take| take.pane == pane)
+            .map(|take| (take.started, &take.levels))
+    }
+
     pub(crate) fn cancel(&mut self, pane: PaneId) {
         if self.phase(pane).is_some() {
             self.cancel_all();
@@ -69,15 +89,25 @@ impl ComposerDictation {
         self.pressed = None;
     }
 
+    pub(crate) fn settings_changed(&mut self, settings: &DictationSettings) {
+        if self
+            .take
+            .as_ref()
+            .is_some_and(|take| !settings.enabled || (take.settings.realtime && !settings.realtime))
+        {
+            self.cancel_all();
+        }
+    }
+
     pub(crate) fn finish(&mut self, pane: PaneId, send: bool) {
         let Some(take) = self.take.as_mut().filter(|take| take.pane == pane) else {
             return;
         };
         take.send |= send;
-        if matches!(take.phase, Phase::Recording(_)) {
+        if matches!(take.phase, Phase::Starting | Phase::Recording) {
             take.phase = Phase::Transcribing;
             self.pressed = None;
-            take.recorder.finish();
+            (take.finish_recording)();
         }
     }
 
@@ -117,13 +147,9 @@ impl App {
         let voice = self.svc.settings().voice;
         if !voice.dictation.enabled {
             #[cfg(feature = "gui")]
-            self.show_dictation_settings();
+            self.show_voice_settings();
             return;
         }
-        if self.svc.is_demo() {
-            return self.toast(Kind::Info, "Dictation is available in a live session.");
-        }
-
         let terminal = !self.focus_view(pane);
         let (draft, selection) = if terminal {
             (String::new(), 0..0)
@@ -170,14 +196,25 @@ impl App {
         self.dictation.generation += 1;
         let id = self.dictation.generation;
         let tx = self.tx.clone();
-        let recorder = match Dictation::start(
-            config,
-            Box::new(move |event| {
+        let demo = self.svc.is_demo();
+        let realtime = voice.dictation.realtime;
+        let finish_recording: Box<dyn Fn() + Send> = if demo {
+            Box::new(move || {
+                let event = VoiceEvent::Transcript(DEMO_TRANSCRIPT.into());
                 let _ = tx.send(Event::Dictation(id, Update(TakeResult::Capture(event))));
-            }),
-        ) {
-            Ok(recorder) => recorder,
-            Err(e) => return self.toast(Kind::Error, format!("Couldn’t start dictation. {e}")),
+            })
+        } else {
+            let recorder = match Dictation::start_with_mode(
+                config,
+                realtime,
+                Box::new(move |event| {
+                    let _ = tx.send(Event::Dictation(id, Update(TakeResult::Capture(event))));
+                }),
+            ) {
+                Ok(recorder) => recorder,
+                Err(e) => return self.toast(Kind::Error, format!("Couldn’t start dictation. {e}")),
+            };
+            Box::new(move || recorder.finish())
         };
         self.dictation.pressed = by_shortcut.then(|| (Instant::now(), voice.dictation.shortcut));
         self.dictation.take = Some(Take {
@@ -185,8 +222,26 @@ impl App {
             terminal,
             draft,
             selection,
-            recorder,
-            phase: Phase::Recording(0.0),
+            finish_recording,
+            phase: if demo {
+                Phase::Recording
+            } else {
+                Phase::Starting
+            },
+            started: Instant::now(),
+            levels: if demo {
+                [
+                    0.13, 0.32, 0.62, 0.24, 0.75, 0.58, 0.28, 0.45, 0.8, 0.63, 0.31, 0.57, 0.8,
+                    0.45,
+                ]
+            } else {
+                [0.0; 14]
+            },
+            preview: if demo && realtime {
+                DEMO_TRANSCRIPT.into()
+            } else {
+                String::new()
+            },
             settings: voice.dictation,
             language: voice.language,
             key_env: voice.api_key_env,
@@ -203,10 +258,18 @@ impl App {
             return;
         };
         match result {
-            TakeResult::Capture(VoiceEvent::Level(level)) => {
-                if matches!(take.phase, Phase::Recording(_)) {
-                    take.phase = Phase::Recording(level);
+            TakeResult::Capture(VoiceEvent::Listening) if take.phase == Phase::Starting => {
+                take.phase = Phase::Recording;
+                take.started = Instant::now();
+            }
+            TakeResult::Capture(VoiceEvent::Level(level)) if take.phase == Phase::Recording => {
+                take.levels.rotate_left(1);
+                if let Some(last) = take.levels.last_mut() {
+                    *last = level;
                 }
+            }
+            TakeResult::Capture(VoiceEvent::Partial(text)) if take.phase != Phase::Cleaning => {
+                take.preview = text
             }
             TakeResult::Capture(VoiceEvent::Transcribing) => {
                 take.phase = Phase::Transcribing;
@@ -218,7 +281,7 @@ impl App {
                     self.dictation.cancel_all();
                     return self.toast(Kind::Info, "No speech detected.");
                 }
-                if take.settings.cleanup {
+                if take.settings.cleanup && !self.svc.is_demo() {
                     let [before, selected, after] = take.context();
                     let tx = self.tx.clone();
                     let key = take.key_env.clone();
@@ -262,8 +325,18 @@ impl App {
                 self.toast(Kind::Info, "No speech detected.");
             }
             TakeResult::Capture(VoiceEvent::Error(error)) => {
-                self.dictation.cancel_all();
-                self.toast(Kind::Error, error);
+                let preview = normalize(&take.preview, &take.settings, take.language.as_deref());
+                if take.terminal || preview.is_empty() {
+                    self.dictation.cancel_all();
+                    self.toast(Kind::Error, error);
+                } else {
+                    take.send = false;
+                    self.insert_dictation(preview);
+                    self.toast(
+                        Kind::Error,
+                        "Dictation stopped. Review the partial transcript in your draft.",
+                    );
+                }
             }
             TakeResult::Capture(_) => {}
         }

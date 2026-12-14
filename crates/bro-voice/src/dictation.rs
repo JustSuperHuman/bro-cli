@@ -11,7 +11,15 @@ pub struct Dictation {
 }
 
 impl Dictation {
-    pub fn start(mut cfg: VoiceConfig, on_event: crate::OnEvent) -> anyhow::Result<Self> {
+    pub fn start(cfg: VoiceConfig, on_event: crate::OnEvent) -> anyhow::Result<Self> {
+        Self::start_with_mode(cfg, false, on_event)
+    }
+
+    pub fn start_with_mode(
+        mut cfg: VoiceConfig,
+        realtime: bool,
+        on_event: crate::OnEvent,
+    ) -> anyhow::Result<Self> {
         cfg.live = None;
         cfg.log = None;
         let shared = Shared::new(cfg, on_event);
@@ -28,7 +36,7 @@ impl Dictation {
                         capture.cfg.api_key_env
                     )));
                 } else {
-                    worker::run(capture, tx, rx);
+                    worker::run(capture, tx, rx, realtime);
                 }
             })?;
         Ok(Self { shared, worker })

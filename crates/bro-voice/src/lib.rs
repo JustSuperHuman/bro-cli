@@ -21,6 +21,7 @@
 mod audio;
 pub mod cue;
 mod dictation;
+mod realtime_dictation;
 mod hotkey;
 mod live;
 mod playback;
@@ -113,6 +114,8 @@ pub enum VoiceEvent {
     Level(f32),
     /// Released; the take is being transcribed.
     Transcribing,
+    /// The transcript so far, for display while a realtime take is open.
+    Partial(String),
     Transcript(String),
     /// Nothing to deliver: a tap, a chord, silence, or an empty transcript.
     Cancelled,
@@ -171,7 +174,7 @@ impl Shared {
 
     pub(crate) fn emit(&self, event: VoiceEvent) {
         match &event {
-            VoiceEvent::Level(_) => {}
+            VoiceEvent::Level(_) | VoiceEvent::Partial(_) => {}
             other => self.log(format!("event {other:?}")),
         }
         if !self.stopped.load(Ordering::Acquire) {
@@ -237,7 +240,7 @@ impl Voice {
         let worker_tx = tx.clone();
         std::thread::Builder::new()
             .name("bro-voice-worker".into())
-            .spawn(move || worker::run(worker_shared, worker_tx, rx))?;
+            .spawn(move || worker::run(worker_shared, worker_tx, rx, false))?;
         Ok(Voice { inner: Arc::new(Inner { shared, listener: Mutex::new(Some(listener)), worker: tx }) })
     }
 

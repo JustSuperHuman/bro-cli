@@ -153,20 +153,24 @@ fn draw_inner(app: &mut App, ui: &mut Ui, r: Rect, s: &mut SideState, _focused_w
     let cw = ui.measure(&clock, cs);
     // its minutes roll over like an odometer's
     ui.rolling("side-clock", head.right() - 4.0, head.y + 10.0, &clock, cs, None);
-    let gear = Rect::new(head.right() - cw - 38.0, head.y + 5.0, 26.0, 26.0);
+    let gear = Rect::new(head.right() - cw - 34.0, head.y + 5.0, 26.0, 26.0);
     widgets::icon_button(ui, gear, "\u{F0493}", t.muted, Action::Side(SideHit::Settings));
-    let media = Rect::new(gear.x - 30.0, gear.y, 26.0, 26.0);
+    let media = Rect::new(gear.x - 27.0, gear.y, 26.0, 26.0);
     let fresh = media_unseen > 0 && !media_open;
     if widgets::icon_button(ui, media, "\u{F02E9}", if media_open || fresh { t.accent } else { t.muted }, Action::MediaToggle) {
         let key = app.keymap.primary(crate::keymap::Act::Media);
         let what = if fresh { format!("{media_unseen} new · pictures and videos · {key}") } else { format!("Pictures and videos · {key}") };
         widgets::tooltip(ui, media, &what);
     }
-    let voice = Rect::new(media.x - 30.0, gear.y, 26.0, 26.0);
+    let voice = Rect::new(media.x - 27.0, gear.y, 26.0, 26.0);
     voice_button(app, ui, voice);
+    let git = Rect::new(voice.x - 27.0, gear.y, 26.0, 26.0);
+    if git.x > head.x + mark.w + 18.0 && widgets::icon_button(ui, git, "\u{F062C}", t.muted, Action::GitToggle(None, super::actions::GitEntry::Panel)) {
+        widgets::tooltip(ui, git, &format!("Git · {}", app.keymap.primary(crate::keymap::Act::Git)));
+    }
     // beside the session tabs the list has no room for the Tasks link: it's up here
-    if app.side.compact && voice.x - 30.0 > head.x + mark.w + 18.0 {
-        let tasks = Rect::new(voice.x - 30.0, gear.y, 26.0, 26.0);
+    if app.side.compact && git.x - 27.0 > head.x + mark.w + 18.0 {
+        let tasks = Rect::new(git.x - 27.0, gear.y, 26.0, 26.0);
         if widgets::icon_button(ui, tasks, "\u{F08C9}", t.muted, Action::Side(SideHit::Tasks)) {
             widgets::tooltip(ui, tasks, "Tasks · the outcomes you've handed your agents");
         }
@@ -233,9 +237,9 @@ fn voice_button(app: &App, ui: &mut Ui, r: Rect) {
         let what = if calls > 0 {
             format!("{calls} live voice call{} · right-click to end", if calls == 1 { "" } else { "s" })
         } else if let Some(key) = &voice.running {
-            format!("Hold {} to talk with Hugh · click for voice settings", bro_voice::Voice::hotkey_label(key))
+            format!("Hold {} to talk to Bro · click for Voice settings", bro_voice::Voice::hotkey_label(key))
         } else {
-            "Voice settings · set your push-to-talk key".into()
+            "Voice settings".into()
         };
         widgets::tooltip(ui, r, &what);
     }

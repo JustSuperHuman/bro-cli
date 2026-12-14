@@ -64,11 +64,11 @@ fn custom_tools() -> Vec<(Value, Effect)> {
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| bro::tool(name, description, properties, required);
     vec![
         (tool("workspace_brief", "The whole workspace in a few lines: every session, what it's doing, who waits on the user, plus the latest updates. Use when the user asks what's going on.", json!({}), &[]), Effect::Read),
-        (tool("recent_events", "What happened lately: agents that finished or asked something, sessions opened or closed, Hugh's answers, newest last.", json!({"limit":{"type":"integer","description":"Default 12, max 40."}}), &[]), Effect::Read),
+        (tool("recent_events", "Recent agent replies, questions, session changes, and orchestrator replies, newest last.", json!({"limit":{"type":"integer","description":"Default 12, max 40."}}), &[]), Effect::Read),
         (tool("message_agent", "Say something to a coding agent in a session, as the user: a task, a question, feedback, a correction. Works while it is busy (it reads it next). Use the user's own words. bro tells you when the agent answers.", json!({"sessionId":{"type":"string","description":"Session name (\"Toast\") or id."},"message":{"type":"string","description":"The user's words for the agent."}}), &["sessionId","message"]), Effect::Act),
         (tool("stop_agent", "Interrupt what an agent is doing right now (like pressing Esc). It keeps its conversation; send it a new message to continue.", json!({"sessionId":{"type":"string"}}), &["sessionId"]), Effect::Act),
         (tool("watch_session", "Tell the user when this session finishes its current work or needs them, even if announcements are limited.", json!({"sessionId":{"type":"string"}}), &["sessionId"]), Effect::Act),
-        (tool("ask_orchestrator", "Hand a bigger job to Hugh, bro's orchestrator agent, in the user's words: multi-step work, coordinating several agents, anything that needs planning. Hugh has every bro tool. Returns at once; you'll hear Hugh's answer when it comes.", json!({"request":{"type":"string","description":"The user's request, faithfully."}}), &["request"]), Effect::Act),
+        (tool("ask_orchestrator", "Give the orchestrator a job in the user's own words when it needs planning or several agents. The orchestrator has all Bro tools. The tool returns immediately and sends the reply when it arrives.", json!({"request":{"type":"string","description":"The user's request, faithfully."}}), &["request"]), Effect::Act),
         (tool("set_announcements", "How much bro says unprompted: all (every agent that finishes or needs input), asked (only agents the user talked to, plus questions), off (nothing; updates still reach you).", json!({"mode":{"type":"string","enum":["all","asked","off"]}}), &["mode"]), Effect::Act),
         (tool("confirm_action", "Carry out an action that needed the user's yes, after they said yes. bro checks their actual words.", json!({"actionId":{"type":"string"}}), &["actionId"]), Effect::Act),
         (tool("cancel_action", "Drop an action that was waiting for the user's yes, when they say no.", json!({"actionId":{"type":"string"}}), &["actionId"]), Effect::Act),
@@ -160,7 +160,7 @@ pub(crate) fn describe(app: &AppState, name: &str, args: &Value) -> String {
         "message_agent" => format!("Told {}: “{}”", session(), brain::clip(arg(args, "message").unwrap_or(""), 90)),
         "stop_agent" => format!("Stopped {}", session()),
         "watch_session" => format!("Watching {}", session()),
-        "ask_orchestrator" => format!("Asked Hugh: “{}”", brain::clip(arg(args, "request").unwrap_or(""), 90)),
+        "ask_orchestrator" => format!("Asked the orchestrator: “{}”", brain::clip(arg(args, "request").unwrap_or(""), 90)),
         "workspace_brief" => "Looked over the workspace".into(),
         "recent_events" => "Checked the latest updates".into(),
         "set_announcements" => format!("Announcements: {}", arg(args, "mode").unwrap_or("all")),
@@ -226,7 +226,7 @@ pub(crate) async fn execute(app: &AppState, call: &Call, name: &str, args: &Valu
                 tag: Some(format!("voice:{}:{number}", call.id)),
             };
             crate::orchestrator::send_message_with(app, request, context).await.map_err(|(_, message)| message)?;
-            Ok("Hugh has it. You'll hear his answer when it's ready.".into())
+            Ok("Sent to the orchestrator.".into())
         }
         "set_announcements" => {
             let mode = arg(args, "mode").and_then(Announce::parse).ok_or("mode is all, asked or off.")?;
@@ -257,7 +257,7 @@ async fn message_agent(app: &AppState, call: &Call, args: &Value) -> Result<Stri
     let message = arg(args, "message").ok_or("message is required.")?.replace("\r\n", "\n");
     let summary = app.summary(&id).ok_or("That session closed.")?;
     if summary.kind.as_deref() == Some("orchestrator") {
-        return Err("That's Hugh, bro's orchestrator: use ask_orchestrator for him.".into());
+        return Err("Use ask_orchestrator to send a request to the orchestrator.".into());
     }
     if summary.agent.is_none() {
         return Err(format!("{} is a plain terminal, not an agent. Use send_input to type a command there.", summary.title));

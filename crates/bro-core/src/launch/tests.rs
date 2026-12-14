@@ -152,6 +152,7 @@ fn installed_justbrowse_reaches_local_and_pooled_sessions_without_a_browser_togg
     let custom = crate::paths::codex_profiles_dir().join("smol/config.toml");
     atomic_write(&custom, b"[mcp_servers.justbrowse]\ncommand = 'custom-bridge'\nenabled = false\n").unwrap();
     let command = build(&spec(Harness::Codex, Some("codex:smol"), None, None), &ctx()).unwrap();
+    assert!(!command.args.iter().any(|a| a.starts_with("features.apps")), "a ChatGPT login keeps its apps");
     assert!(!command.args.iter().any(|a| a.starts_with("mcp_servers.justbrowse.")), "preserve custom transports and disabled entries");
     assert!(!sb.home().join(".claude.json").exists(), "Bro does not edit global agent configuration");
     atomic_write(&sb.home().join(".claude.json"), br#"{"mcpServers":{"justbrowse":{"command":"custom-bridge"}},"disabledMcpServers":["justbrowse"]}"#).unwrap();
@@ -427,17 +428,25 @@ fn claude_local_removes_config_dir_and_skip_permissions() {
 }
 
 #[test]
-fn claude_anthropic_provider_direct() {
+fn claude_anthropic_provider_through_the_proxy_unchanged() {
     let _sb = setup();
     let c = build(&spec(Harness::Claude, None, Some("zai"), Some("glm-5.3")), &ctx()).unwrap();
-    assert_eq!(env(&c, "ANTHROPIC_BASE_URL"), Some("https://api.z.ai/api/anthropic"));
-    assert_eq!(env(&c, "ANTHROPIC_AUTH_TOKEN"), Some("z-key"));
-    assert_eq!(env(&c, "ANTHROPIC_API_KEY"), Some(""));
+    // bro-proxy watches its token counts and errors (see bro_proxy's context guard)
+    let route = c.route.clone().unwrap();
+    assert_eq!(route.upstream, "zai");
+    assert_eq!(env(&c, "ANTHROPIC_BASE_URL"), Some(format!("{PROXY}/r/{}", route.route_id).as_str()));
+    assert_eq!(env(&c, "ANTHROPIC_AUTH_TOKEN"), Some("tok"));
+    assert!(removes(&c, "ANTHROPIC_API_KEY"));
+    assert!(matches!(resolve_upstream(&route.upstream, Some("glm-5.3"), &crate::config::Config::load().unwrap()).unwrap(),
+        UpstreamTarget::Anthropic { base_url, api_key: Some(k), bearer: true } if base_url == "https://api.z.ai/api/anthropic" && k == "z-key"));
     assert_eq!(env(&c, "CLAUDE_CODE_DISABLE_1M_CONTEXT"), Some("1"));
     assert_eq!(env(&c, "ENABLE_CLAUDEAI_MCP_SERVERS"), Some("false"));
-    assert!(!removes(&c, "ANTHROPIC_BASE_URL"));
-    assert!(c.route.is_none());
+    // still a third party to Claude Code: no Claude-only features switched on for it
+    assert_eq!(env(&c, "ENABLE_TOOL_SEARCH"), None);
     assert_eq!(c.label, "claude · zai · glm-5.3");
+    // the proxy starts when a launch needs it
+    let missing = build(&spec(Harness::Claude, None, Some("zai"), Some("glm-5.3")), &LaunchCtx::default()).unwrap_err();
+    assert!(missing.is::<ProxyRequired>(), "{missing:#}");
     // every Claude Code model slot is pinned, so haiku/subagent calls stay on glm
     for k in claude::MODEL_VARS {
         assert_eq!(env(&c, k), Some("glm-5.3"), "{k}");
@@ -595,48 +604,99 @@ fn codex_runs_in_process_for_every_route_without_duplicating_user_flags() {
 }
 
 #[test]
-fn codex_openai_provider_direct() {
+fn codex_openai_provider_through_the_proxy_unchanged() {
     let _sb = setup();
     let c = build(&spec(Harness::Codex, None, Some("openai"), Some("gpt-4o")), &ctx()).unwrap();
+    let route = c.route.clone().unwrap();
+    assert_eq!(route.upstream, "openai+responses");
     assert!(has_seq(&c.args, &["-c", "model_provider=\"bro\""]));
-    assert!(has_seq(&c.args, &["-c", "model_providers.bro.base_url=\"https://api.openai.com/v1\""]));
+    assert!(has_seq(&c.args, &["-c", "model_providers.bro.name=\"bro-proxy (openai)\""]));
+    assert!(has_seq(&c.args, &["-c", &format!("model_providers.bro.base_url=\"{PROXY}/r/{}/v1\"", route.route_id)]));
     assert!(has_seq(&c.args, &["-c", "model_providers.bro.wire_api=\"responses\""]));
     assert!(has_seq(&c.args, &["-c", "model_providers.bro.env_key=\"BRO_PROVIDER_API_KEY\""]));
-    assert_eq!(env(&c, "BRO_PROVIDER_API_KEY"), Some("o-key"));
-    assert!(c.route.is_none());
+    assert_eq!(env(&c, "BRO_PROVIDER_API_KEY"), Some("tok"));
+    // the proxy relays it to the provider's own Responses endpoint, with the provider's key
+    assert!(matches!(resolve_upstream(&route.upstream, Some("gpt-4o"), &crate::config::Config::load().unwrap()).unwrap(),
+        UpstreamTarget::OpenAiResponses { base_url, api_key: Some(k) } if base_url == "https://api.openai.com/v1" && k == "o-key"));
 }
 
 #[test]
-fn meta_muse_runs_claude_direct_and_codex_on_responses_with_its_settings() {
+fn meta_muse_runs_claude_and_codex_through_the_proxy_with_its_settings() {
     let _sb = setup();
     let c = build(&spec(Harness::Claude, None, Some("meta"), Some("muse-wonder-1.0")), &ctx()).unwrap();
-    assert_eq!(env(&c, "ANTHROPIC_BASE_URL"), Some("https://api.meta.ai"));
-    assert_eq!(env(&c, "ANTHROPIC_AUTH_TOKEN"), Some("m-key"));
+    assert_eq!(c.route.clone().unwrap().upstream, "meta");
+    assert_eq!(env(&c, "ANTHROPIC_AUTH_TOKEN"), Some("tok"));
     assert_eq!(env(&c, "ENABLE_TOOL_SEARCH"), Some("true"));
     assert_eq!(env(&c, "CLAUDE_CODE_DISABLE_1M_CONTEXT"), None);
     for k in claude::MODEL_VARS {
         assert_eq!(env(&c, k), Some("muse-wonder-1.0"), "{k}");
     }
-    assert!(c.route.is_none());
+    // its real window, and compaction well before the end of it
+    assert_eq!(env(&c, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"), Some("1048576"));
+    assert_eq!(env(&c, "CLAUDE_CODE_AUTO_COMPACT_WINDOW"), Some("723000"));
 
     let mut s = spec(Harness::Codex, None, Some("meta"), Some("muse-wonder-1.0"));
     s.extra_args = vec!["-c".into(), "model_reasoning_effort=\"low\"".into()];
     let c = build(&s, &ctx()).unwrap();
-    assert!(c.route.is_none());
-    assert_eq!(env(&c, "BRO_PROVIDER_API_KEY"), Some("m-key"));
-    assert!(has_seq(&c.args, &["-c", "model_providers.bro.base_url=\"https://api.meta.ai/v1\""]));
+    let route = c.route.clone().unwrap();
+    assert_eq!(route.upstream, "meta+responses");
+    assert!(matches!(resolve_upstream(&route.upstream, None, &crate::config::Config::load().unwrap()).unwrap(),
+        UpstreamTarget::OpenAiResponses { base_url, .. } if base_url == "https://api.meta.ai/v1"));
+    assert_eq!(env(&c, "BRO_PROVIDER_API_KEY"), Some("tok"));
     assert!(has_seq(&c.args, &["-c", "model_providers.bro.wire_api=\"responses\""]));
     for setting in [
         "model_reasoning_effort=\"high\"",
         "model_reasoning_summary=\"auto\"",
         "model_context_window=1048576",
         "model_supports_reasoning_summaries=true",
-        "model_auto_compact_token_limit=900000",
+        "model_auto_compact_token_limit=690000",
+        // ChatGPT's connector tools stay home: they'd take 90k of every request
+        "features.apps=false",
     ] {
         assert!(has_seq(&c.args, &["-c", setting]), "{setting}");
     }
     let at = |want: &str| c.args.iter().position(|a| a == want).unwrap();
     assert!(at("model_reasoning_effort=\"high\"") < at("model_reasoning_effort=\"low\""), "your own -c wins");
+
+    // your own -c can bring them back
+    let mut s = spec(Harness::Codex, None, Some("meta"), Some("muse-wonder-1.0"));
+    s.extra_args = vec!["-c".into(), "features.apps=true".into()];
+    let c = build(&s, &ctx()).unwrap();
+    let at = |want: &str| c.args.iter().position(|a| a == want).unwrap();
+    assert!(at("features.apps=false") < at("features.apps=true"));
+}
+
+#[test]
+fn compaction_leaves_room_and_stops_at_the_ceiling() {
+    use crate::catalogue::compact_limit;
+    assert_eq!(compact_limit(1_048_576), 690_000);
+    assert_eq!(compact_limit(200_000), 170_000);
+    assert_eq!(compact_limit(64_000), 64_000 - 16_384);
+    // a 200k model on Claude Code: compacts at its usual ~167k, not past the window
+    let _sb = setup();
+    let c = build(&spec(Harness::Claude, None, Some("openrouter"), Some("z-ai/glm-5.3")), &ctx()).unwrap();
+    if let Some(w) = env(&c, "CLAUDE_CODE_MAX_CONTEXT_TOKENS") {
+        let w: u64 = w.parse().unwrap();
+        let compact: u64 = env(&c, "CLAUDE_CODE_AUTO_COMPACT_WINDOW").unwrap().parse().unwrap();
+        assert!(compact <= w, "{compact} > {w}");
+    }
+}
+
+#[test]
+fn learned_windows_only_ever_shrink() {
+    let _sb = setup();
+    use crate::catalogue::{KnownLimits, context_window_for, learn_context_window};
+    assert!(learn_context_window("acme/new-model", 131_072).unwrap());
+    assert_eq!(KnownLimits::load().get("acme/new-model", None).context, Some(131_072));
+    // a larger number later doesn't undo it; a smaller one does
+    assert!(!learn_context_window("acme/new-model", 262_144).unwrap());
+    assert!(learn_context_window("ACME/new-model", 65_536).unwrap());
+    assert_eq!(context_window_for("acme/new-model"), Some(65_536));
+    // a provider that lists more than the error said still gets the error's number
+    let listed = crate::catalogue::Limits { context: Some(1_048_576), max_output: None };
+    assert_eq!(KnownLimits::load().get("acme/new-model", Some(listed)).context, Some(65_536));
+    assert!(!learn_context_window("", 100_000).unwrap());
+    assert!(!learn_context_window("x", 12).unwrap());
 }
 
 #[test]
@@ -753,10 +813,10 @@ fn trim_routes_native_logins_through_the_proxy_as_themselves() {
     assert!(has_seq(&c.args, &["-c", &format!("model_providers.bro.base_url=\"{PROXY}/r/{}/v1\"", route.route_id)]));
     assert_eq!(env(&c, "BRO_PROVIDER_API_KEY"), Some("tok"));
 
-    // Provider launches and non-trim launches are unchanged; without a running proxy the
-    // native route quietly stays direct.
+    // Provider launches go through the proxy either way (its context guard); non-trim native
+    // launches are unchanged, and without a running proxy the native route quietly stays direct.
     let z = build(&spec(Harness::Claude, None, Some("zai"), Some("glm-5.3")), &trim).unwrap();
-    assert!(z.route.is_none());
+    assert_eq!(z.route.unwrap().upstream, "zai");
     assert!(build(&spec(Harness::Claude, Some("claude:work"), None, None), &ctx()).unwrap().route.is_none());
     let no_proxy = LaunchCtx { route_native: true, ..LaunchCtx::default() };
     assert!(build(&spec(Harness::Claude, Some("claude:work"), None, None), &no_proxy).unwrap().route.is_none());

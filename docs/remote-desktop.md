@@ -8,11 +8,19 @@ The mobile viewer uses native video decoding on iPhone and Android. Trackpad mod
 
 WebRTC tries a direct connection over UDP, with an optional TURN relay. The host currently uses UDP; the relay also accepts TCP and TLS from clients that support them. Auto mode falls back to the native WebSocket viewer if WebRTC cannot deliver video. This TCP fallback uses the same address and pairing token as your Bro sessions. The phone still needs a way to reach Bro to pair and negotiate: its address on your network, or your Just Superhuman account from anywhere (see [JustConnect](justconnect.md)). TURN relays the media connection. A computer signed in to Just Superhuman gets its relay from the account, so nothing has to be set up on it.
 
+## System desktop
+
+The paired viewer runs in your desktop session. For Windows UAC prompts or the sign-in screen, you can opt into the separate JustConnect service. On the computer, sign in to Just Superhuman, open **Settings → Remote Control → JustConnect → System desktop and commands**, review the confirmation and approve the installation locally. You can keep using the paired viewer without installing this service.
+
+The service also provides monitoring and command access to authorized account users, including admins and support staff, even with Bro closed. Turning off **System desktop and commands** disables JustConnect access and leaves the service installed. The paired viewer’s **View only** and **Disconnect** controls apply only to its own connections.
+
+On the phone, sign in and open the computer’s **System desktop**. During a paired control session, choose **Remote desktop options → Open system desktop** to switch. When Windows blocks input, the phone pauses control and offers the same switch. Verify the computer name and account. Bro closes the paired viewer and requests a new session through the account. If you answer the prompt locally, the paired viewer can resume. From another computer, use **Computers → System desktop**.
+
 ## Systems
 
 Bro RMM has a package for Windows (x64 and Arm), macOS (Apple silicon and Intel) and Linux (x64 and Arm). Each one has its own signed catalog, so a package only installs on the system it was built for. Until a system's package is published, the settings row says so and **Try again** looks again.
 
-- **Windows.** Bro RMM runs in your Windows session, so it cannot control the lock screen or an elevated UAC prompt. Someone at the computer must handle those screens. Pick the shared monitor in settings.
+- **Windows.** The paired viewer cannot control the secure desktop. Use System desktop where policy permits, or answer the prompt on the PC. UAC stays on.
 - **macOS.** macOS lets an app see the screen only with Screen Recording, and move the pointer and type only with Accessibility. Both belong to Bro, which starts Bro RMM. When you turn remote desktop on, Bro shows macOS's own prompts, then opens System Settings for whatever is still off; the **Screen and input** row shows where they stand. After turning on Screen Recording you may need to quit and reopen Bro. A phone that connects before Screen Recording is allowed gets a message saying so, and nothing on the Mac waits for an answer. The lock screen and password prompts need someone at the Mac.
 - **Linux.** Bro RMM shares the X11 session in `$DISPLAY`, all of its monitors as one screen. A Wayland desktop would show only its X11 windows, so Bro says to sign in to an Xorg session instead (on Ubuntu, “Ubuntu on Xorg”). Start Bro from the desktop rather than over SSH, so it has a display to share.
 

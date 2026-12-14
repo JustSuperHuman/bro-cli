@@ -33,11 +33,19 @@ pub enum Overlay {
     WatchdogPrompt(Box<crate::watchdog::prompt_editor::PromptEditor>),
     /// The local Quips library, managed independently of an agent session.
     Quips(PaneId),
+    /// Every running session as a list (the sidebar's All sessions): fills the body, as the launcher does.
+    Sessions(Box<crate::session_list::SessionList>),
 }
 
 impl Overlay {
     pub fn is_open(&self) -> bool {
         !matches!(self, Overlay::None)
+    }
+
+    /// A page that fills the body like a view (the launcher, the list of every session), the sidebar and the
+    /// session tabs beside it still working; the others are dialogs over the window.
+    pub fn fills_body(&self) -> bool {
+        matches!(self, Overlay::Launcher(_) | Overlay::Sessions(_))
     }
 }
 
@@ -90,6 +98,7 @@ pub struct ResumePicker {
 
 /// What a confirmation does on `y`.
 pub enum ConfirmAction {
+    SystemDesktop(i64),
     Quit,
     Close(PaneId),
     /// take a project off the sidebar, ending its running sessions
@@ -116,7 +125,7 @@ impl App {
         match &mut self.overlay {
             Overlay::None => {}
             // drawn with the panes, in the body
-            Overlay::Launcher(_) => {}
+            Overlay::Launcher(_) | Overlay::Sessions(_) => {}
             Overlay::Palette(p) => p.draw(f, area, &t),
             Overlay::Help(h) => h.draw(f, area, &self.keymap, &t, time),
             Overlay::Resume(p) => draw_resume(f, area, p, &t),
@@ -153,6 +162,10 @@ impl App {
     }
 
     pub(super) fn confirm_key(&mut self, k: KeyEvent) {
+        // A second Enter (including key repeat from the settings switch) isn't consent.
+        if k.code == KeyCode::Enter && matches!(&self.overlay, Overlay::Confirm(Confirm { action: ConfirmAction::SystemDesktop(_), .. })) {
+            return;
+        }
         self.confirm_answer(matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter));
     }
 
@@ -161,6 +174,9 @@ impl App {
         let Overlay::Confirm(c) = std::mem::take(&mut self.overlay) else { return };
         self.confirm_hits.clear();
         match (yes, c.action) {
+            (true, ConfirmAction::SystemDesktop(sign_in)) => {
+                crate::views::settings::remote::set_justconnect(self.tx.clone(), Some(sign_in));
+            }
             (true, ConfirmAction::Quit) => self.quit = true,
             (true, ConfirmAction::Close(id)) => self.close(id),
             (true, ConfirmAction::CloseProject(root)) => self.close_project_now(root),

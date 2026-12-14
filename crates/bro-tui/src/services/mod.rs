@@ -266,8 +266,8 @@ pub struct VoiceMsg {
     pub tag: Option<String>,
 }
 
-/// GPT-Live's standing instructions: it is Hugh's voice; Hugh (Claude, through the bridge) does the work.
-pub(crate) const LIVE_INSTRUCTIONS: &str = "You are Hugh, the voice of bro, the user's terminal workspace. Coding agents \
+/// Standing instructions for push-to-talk with spoken replies.
+pub(crate) const LIVE_INSTRUCTIONS: &str = "You are the voice of Bro, the user's terminal workspace. Coding agents \
 (Claude Code, Codex) run there in sessions named Mal, Pinky, Toast, Minty, Lilac, Sky and Bitty, in projects such as justgains. \
 You cannot see or do anything in the workspace yourself: delegate every request about sessions, projects, code, chats or \
 anything the user wants done, including words the user dictates for the agent they are looking at. Delegate right away \

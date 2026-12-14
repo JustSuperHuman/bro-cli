@@ -294,7 +294,7 @@
         break;
       }
       case "notice": addItem(event.kind === "input" ? "ask" : "note", esc(event.text)); break;
-      case "progress": addItem("note", `Hugh: ${esc(event.text)}`); break;
+      case "progress": addItem("note", `Orchestrator: ${esc(event.text)}`); break;
       case "confirm": showConfirm(event.actionId, event.text); break;
       case "confirm_resolved": document.querySelector(`[data-action="${CSS.escape(event.actionId)}"]`)?.remove(); break;
       case "error": addItem("bad", esc(event.message)); break;

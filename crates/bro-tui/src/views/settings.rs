@@ -10,7 +10,7 @@
 #[cfg(feature = "gui")]
 pub(crate) mod gui;
 /// Slop Collector (beta).
-mod remote;
+pub(crate) mod remote;
 mod slop;
 
 pub(crate) use slop::{
@@ -303,7 +303,7 @@ impl BroOpt {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum VoiceOpt {
     LiveTalk, LiveEnd, LiveVoice, LiveAnnounce,
-    Dictation, DictationShortcut, DictationCleanup, DictationFillers,
+    Dictation, DictationRealtime, DictationShortcut, DictationCleanup, DictationFillers,
     On,
     /// enter, then press the key (where the platform lets bro listen for it)
     Key,
@@ -315,9 +315,13 @@ enum VoiceOpt {
     ApiKey,
 }
 
-const VOICE_OPTS: [VoiceOpt; 13] = [VoiceOpt::On, VoiceOpt::Key, VoiceOpt::Mode, VoiceOpt::Speaker, VoiceOpt::ApiKey,
+const VOICE_OPTS: [VoiceOpt; 14] = [
+    VoiceOpt::Dictation, VoiceOpt::DictationShortcut, VoiceOpt::DictationRealtime, VoiceOpt::DictationFillers, VoiceOpt::DictationCleanup,
+    VoiceOpt::On, VoiceOpt::Key, VoiceOpt::Mode, VoiceOpt::Speaker, VoiceOpt::ApiKey,
     VoiceOpt::LiveTalk, VoiceOpt::LiveEnd, VoiceOpt::LiveVoice, VoiceOpt::LiveAnnounce,
-    VoiceOpt::Dictation, VoiceOpt::DictationShortcut, VoiceOpt::DictationCleanup, VoiceOpt::DictationFillers];
+];
+
+const VOICE_REPLIES: [&str; 2] = ["Spoken", "Text"];
 
 const DICTATION_SHORTCUTS: [(bro_core::config::DictationShortcut, &str); 3] = [
     (bro_core::config::DictationShortcut::Auto, "Auto"),
@@ -367,10 +371,26 @@ impl VoiceOpt {
     fn live(self) -> bool {
         matches!(self, VoiceOpt::LiveTalk | VoiceOpt::LiveEnd | VoiceOpt::LiveVoice | VoiceOpt::LiveAnnounce)
     }
-}
 
-fn live_visible(option: VoiceOpt, calls: usize) -> bool {
-    option != VoiceOpt::LiveEnd || calls > 0
+    fn visible(self, state: &crate::services::State) -> bool {
+        let v = &state.settings.voice;
+        match self {
+            Self::DictationShortcut | Self::DictationRealtime | Self::DictationFillers | Self::DictationCleanup => v.dictation.enabled,
+            Self::Key | Self::Mode | Self::ApiKey => v.enabled,
+            Self::Speaker => v.enabled && live_mode(v),
+            Self::LiveEnd => !state.bridge.voice_calls.is_empty(),
+            Self::LiveVoice | Self::LiveAnnounce => state.bridge.enabled,
+            Self::Dictation | Self::On | Self::LiveTalk => true,
+        }
+    }
+
+    fn primary(self) -> Self {
+        match self {
+            Self::Dictation | Self::DictationShortcut | Self::DictationRealtime | Self::DictationFillers | Self::DictationCleanup => Self::Dictation,
+            Self::LiveTalk | Self::LiveEnd | Self::LiveVoice | Self::LiveAnnounce => Self::LiveTalk,
+            _ => Self::On,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -776,7 +796,7 @@ impl Section {
             Section::Server => "Your sessions run in a background process of bro's, so they keep running when bro closes, crashes or updates, and come back when it opens. The terminal UI and the desktop app both pick them up.",
             Section::Mobile => "Your sessions on your phone, and this desktop too whenever you let it.",
             Section::Slop => "Renders and tests your agents run can leave programs running and temp files behind when they get cut short. Slop Collector finds them and cleans up, so your memory and disk space come back.",
-            Section::Voice => "Hold the key in any app, speak, and release. Hugh hears you and sends work to your agents.",
+            Section::Voice => "Dictate messages, give voice commands, or start a live call.",
             Section::Caveman => "Terse replies with every fact kept, in new Claude, Codex and Pi sessions.",
             Section::Watchdog => "A fresh reviewer reads a session that went quiet and hands it its next task. Prefix w on a session starts one.",
             Section::Claude => "Agent teams, and the environment bro sets on every Claude launch. New sessions pick it up.",
@@ -1084,18 +1104,20 @@ impl SettingsView {
             return slop::visible(o, cx);
         }
         if let Row::Voice(option) = row {
-            if option.live() {
-                return live_visible(option, cx.svc.state().bridge.voice_calls.len());
-            }
-            return true;
+            return option.visible(&cx.svc.state());
         }
         true
     }
 
     fn normalize_selection(&mut self, cx: &Cx) {
-        if !self.visible(self.row(), cx) {
-            let home = if matches!(self.row(), Row::Mobile(_)) { Row::Mobile(MobileOpt::Remote) }
-                else if matches!(self.row(), Row::Slop(_)) { Row::Slop(SlopOpt::On) } else { Row::Voice(VoiceOpt::On) };
+        let row = self.row();
+        if !self.visible(row, cx) {
+            let home = match row {
+                Row::Mobile(_) => Row::Mobile(MobileOpt::Remote),
+                Row::Slop(_) => Row::Slop(SlopOpt::On),
+                Row::Voice(option) => Row::Voice(option.primary()),
+                _ => return,
+            };
             self.sel = rows().iter().position(|r| *r == home).unwrap_or(0);
         }
     }
@@ -1121,11 +1143,6 @@ impl SettingsView {
 
     pub(crate) fn show_voice(&mut self) {
         self.go(Section::Voice);
-    }
-
-    #[cfg(feature = "gui")]
-    pub(crate) fn show_dictation(&mut self) {
-        self.sel = rows().iter().position(|r| *r == Row::Voice(VoiceOpt::Dictation)).unwrap_or(self.sel);
     }
 
     /// Select the agent teams switch (the team board's s).
@@ -1257,6 +1274,7 @@ impl SettingsView {
         let v = &mut s.voice;
         match o {
             VoiceOpt::Dictation => v.dictation.enabled = !v.dictation.enabled,
+            VoiceOpt::DictationRealtime => v.dictation.realtime = !v.dictation.realtime,
             VoiceOpt::DictationCleanup => v.dictation.cleanup = !v.dictation.cleanup,
             VoiceOpt::DictationFillers => v.dictation.remove_fillers = !v.dictation.remove_fillers,
             VoiceOpt::DictationShortcut => {
@@ -1481,9 +1499,9 @@ impl SettingsView {
 /// "auto", then every signed-in Claude and Codex login.
 fn voice_elsewhere(cx: &Cx) -> &'static str {
     match () {
-        _ if cx.svc.is_demo() => "the demo doesn't listen for voice",
-        _ if !cx.svc.settings().bridge.enabled => "turn on the phone & web bridge in Bridge (Alt+G) to use push-to-talk",
-        _ => "your other bro runs voice: change it there, or restart it to pick this up",
+        _ if cx.svc.is_demo() => "Push-to-talk is unavailable in the demo.",
+        _ if !cx.svc.settings().bridge.enabled => "Enable the phone & web bridge (Alt+G) to use push-to-talk.",
+        _ => "Push-to-talk runs in your other Bro window.",
     }
 }
 
@@ -1857,16 +1875,15 @@ impl SettingsView {
         let state = cx.svc.state();
         let bridge = &state.bridge;
         let item = |option, label, value, help| Item::new(Row::Voice(option), label, value, help);
-        let mut blocks = vec![Block::Sub("Live voice".into())];
+        let mut blocks = vec![Block::Sub("Live calls".into())];
         let talk = if !bridge.enabled {
-            item(VoiceOpt::LiveTalk, "Talk to bro", shown("Turn on the bridge first", muted(t)),
-                "Live voice runs through bro's phone & web bridge. Turn it on under Server, then talk from your phone or this computer.")
+            item(VoiceOpt::LiveTalk, "Start a call", shown("Bridge off", muted(t)),
+                "Enable the phone & web bridge (Alt+G) to call from a browser or phone.")
         } else if let Some(Err(reason)) = &bridge.voice_ready {
-            item(VoiceOpt::LiveTalk, "Talk to bro", shown("Setup needed", fg(t.danger)), "")
-                .note(vec![Span::styled(ui::fit(reason, 240), fg(t.danger))])
+            item(VoiceOpt::LiveTalk, "Start a call", shown("Unavailable", fg(t.danger)), reason.as_str())
         } else {
-            item(VoiceOpt::LiveTalk, "Talk on this computer", choice("Open in browser", fg(t.inline), t),
-                "Put your headphones on and talk to every agent: ask what they're doing, tell them what's next, start new work. On your phone, tap the voice button in bro's app.")
+            item(VoiceOpt::LiveTalk, "Start a call", shown("Open in browser ›", fg(t.inline)),
+                "Talk to Bro about your sessions. On your phone, tap the voice button.")
         };
         blocks.push(Block::Item(talk));
         if !bridge.voice_calls.is_empty() {
@@ -1883,15 +1900,14 @@ impl SettingsView {
                 .collect();
             let count = bridge.voice_calls.len();
             blocks.push(Block::Item(
-                item(VoiceOpt::LiveEnd, "End live calls", shown(if count == 1 { "1 live".into() } else { format!("{count} live") }, fg(t.good)),
-                    "Hang up now. Agents keep working; anything you asked for still reports back in their sessions.")
+                item(VoiceOpt::LiveEnd, "End calls", shown(if count == 1 { "1 active call".into() } else { format!("{count} active calls") }, fg(t.good)), "")
                     .note(vec![Span::styled(lines.join("  ·  "), fg(t.good))]),
             ));
         }
         let voice = settings.voice.realtime_voice.clone().unwrap_or_else(|| bro_bridge::voice::DEFAULT_VOICE.into());
-        blocks.push(Block::Item(item(VoiceOpt::LiveVoice, "Voice", choice(voice, fg(t.inline), t), "How bro sounds on your next call. The phone can pick its own.")));
-        blocks.push(Block::Item(item(VoiceOpt::LiveAnnounce, "Speak up when", choice(announce_label(&settings.voice.announce), fg(t.inline), t),
-            "What bro tells you without being asked. Agents waiting on you always get a mention.")));
+        blocks.push(Block::Item(item(VoiceOpt::LiveVoice, "Call voice", choice(voice, fg(t.inline), t), "Used for new calls. Your phone can use a different voice.")));
+        blocks.push(Block::Item(item(VoiceOpt::LiveAnnounce, "Announcements", choice(announce_label(&settings.voice.announce), fg(t.inline), t),
+            "Bro always announces when an agent needs your answer.")));
         blocks
     }
 
@@ -1905,74 +1921,71 @@ impl SettingsView {
         let label = bro_voice::Voice::hotkey_label(&voice_key(v));
 
         let help = match () {
-            _ if !v.enabled => "nothing listens and the key stays an ordinary key".to_string(),
+            _ if !v.enabled => "Hold a key in any app to give Bro a voice command.".to_string(),
             _ if !here => voice_elsewhere(cx).to_string(),
-            _ if vs.running.is_some() => format!("listening on {label} in every app"),
-            _ if vs.key_found == Some(false) => "waiting for an OpenAI key (below)".into(),
-            _ => "starting…".into(),
+            _ if vs.running.is_some() => format!("Hold {label} to speak. Release to send."),
+            _ if vs.key_found == Some(false) => "Set an OpenAI API key to start push-to-talk.".into(),
+            _ => "Starting…".into(),
         };
-        let mut on = Item::new(Row::Voice(VoiceOpt::On), "Push-to-talk", switch(v.enabled, vs.running.is_some(), t), help);
+        let mut on = Item::new(Row::Voice(VoiceOpt::On), "Enable push-to-talk", switch(v.enabled, vs.running.is_some(), t), help);
         if let Some(e) = vs.error.as_ref().filter(|_| v.enabled) {
             on = on.note(vec![Span::styled(format!("✗ {e}"), fg(t.danger))]);
         }
 
-        // bro comes forward on a press (Windows): a modifier only once it's held, so chords like Win+E still work
-        let raise = match () {
-            _ if !cfg!(windows) => "",
-            _ if bro_voice::Voice::hotkey_is_modifier(&voice_key(v)) => " · bro comes forward once you hold it",
-            _ => " · bro comes forward the moment it goes down",
-        };
         let (value, help) = match vs.capturing {
-            Some(started) => (shown(format!("{} press a key…", spinner(started)), bold(t.shine)), format!("press it now, in any app · esc keeps {label}")),
-            None if bro_voice::Voice::can_capture_hotkey() => (
-                choice(label.clone(), fg(t.inline), t),
-                format!("enter, then press the key you want{raise} · a G-key set to F13–F24 is ideal, as nothing else uses those"),
-            ),
-            None => (choice(label.clone(), fg(t.inline), t), format!("the key you hold to talk · ←/→ for another{raise}")),
+            Some(started) => (shown(format!("{} Press a key…", spinner(started)), bold(t.shine)), format!("Press Esc to keep {label}.")),
+            None => (choice(label, fg(t.inline), t), "Hold this key to talk from any app.".into()),
         };
-        let mut key = Item::new(Row::Voice(VoiceOpt::Key), "Voice key", value, help);
-        if v.hotkey.is_some() {
-            key.tag = Some(Span::styled("  changed", fg(t.shine)));
-        }
+        let key = Item::new(Row::Voice(VoiceOpt::Key), "Push-to-talk key", value, help);
 
         let live = live_mode(v);
         let mode = Item::new(
             Row::Voice(VoiceOpt::Mode),
-            "Hugh answers",
-            choice(if live { "out loud" } else { "as text" }, fg(t.inline), t),
-            if live { "talk with Hugh through GPT-Live: he answers out loud and hands the work to your orchestrator" } else { "your words go to the orchestrator as text; its answers come back as toasts" },
+            "Replies",
+            choice(VOICE_REPLIES[usize::from(!live)], fg(t.inline), t),
+            if live { "Bro reads replies aloud." } else { "Bro shows replies as notifications." },
         );
         let speaker_name = v.live_voice.clone().unwrap_or_else(|| bro_voice::DEFAULT_LIVE_VOICE.into());
         let speaker = Item::new(
             Row::Voice(VoiceOpt::Speaker),
-            "Hugh's voice",
-            choice(speaker_name, if live { fg(t.inline) } else { muted(t) }, t),
-            if live { "the voice GPT-Live speaks with" } else { "only when Hugh answers out loud" },
+            "Reply voice",
+            choice(speaker_name, fg(t.inline), t),
+            "",
         );
 
         let env = &v.api_key_env;
-        let (value, help) = match vs.key_found {
-            Some(true) => (shown("found", fg(t.good)), format!("read from {env} · enter looks again")),
-            Some(false) => (shown("not set", fg(t.danger)), format!("set {env} to an OpenAI API key (your environment, or Windows' user variables), then enter looks again")),
-            None if here && v.enabled => (shown("checking…", muted(t)), format!("looking for {env}")),
-            None => (shown("not checked", muted(t)), format!("voice reads its OpenAI key from {env}")),
+        let (value, help) = match vs.key_found.filter(|_| here) {
+            Some(true) => (shown("Found", fg(t.good)), format!("Read from {env}.")),
+            Some(false) => (shown("Missing", fg(t.danger)), format!("Set {env}, then check again.")),
+            None if here && v.enabled => (shown("Checking…", muted(t)), format!("Looking for {env}.")),
+            None => (shown("Unchecked", muted(t)), format!("Bro reads the key from {env}.")),
         };
-        let api = Item::new(Row::Voice(VoiceOpt::ApiKey), "OpenAI key", value, help);
-        let mut blocks = vec![Block::Sub("Push-to-talk".into()), Block::Item(on), Block::Item(key), Block::Item(mode), Block::Item(speaker), Block::Item(api)];
-        blocks.extend(self.live_voice_blocks(cx));
+        let api = Item::new(Row::Voice(VoiceOpt::ApiKey), "OpenAI API key", value, help);
+
         let dictation = &v.dictation;
         let shortcut = DICTATION_SHORTCUTS[dictation_shortcut_index(dictation.shortcut)].1;
-        blocks.extend([
-            Block::Sub("Composer dictation".into()),
-            Block::Item(Item::new(Row::Voice(VoiceOpt::Dictation), "Transcribe with OpenAI",
-                switch(dictation.enabled, dictation.enabled, t), format!("Send microphone audio to OpenAI using {env}. Review the text in your draft."))),
+        let shortcut_help = match dictation.shortcut {
+            bro_core::config::DictationShortcut::Auto => "Tap to toggle, or hold to record until you release.",
+            bro_core::config::DictationShortcut::Hold => "Record while the shortcut is held.",
+            bro_core::config::DictationShortcut::Toggle => "Tap once to start and again to finish.",
+        };
+        let mut blocks = vec![
+            Block::Sub("Dictation".into()),
+            Block::Item(Item::new(Row::Voice(VoiceOpt::Dictation), "Dictate with OpenAI",
+                switch(dictation.enabled, dictation.enabled, t), format!("Sends microphone audio to OpenAI using {env}. Review the text in your draft."))),
             Block::Item(Item::new(Row::Voice(VoiceOpt::DictationShortcut), "Dictation shortcut",
-                choice(shortcut, fg(t.inline), t), "Auto toggles on a tap and finishes on release when held.")),
-            Block::Item(Item::new(Row::Voice(VoiceOpt::DictationCleanup), "Transcript cleanup",
-                switch(dictation.cleanup, dictation.cleanup, t), "Send the transcript and nearby draft text to OpenAI to fix punctuation and spoken corrections.")),
+                choice(shortcut, fg(t.inline), t), shortcut_help)),
+            Block::Item(Item::new(Row::Voice(VoiceOpt::DictationRealtime), "Transcribe while recording",
+                switch(dictation.realtime, dictation.realtime, t), "Streams audio to OpenAI so you can see words as you speak.")),
             Block::Item(Item::new(Row::Voice(VoiceOpt::DictationFillers), "Remove filler words",
-                switch(dictation.remove_fillers, dictation.remove_fillers, t), "Drop hesitation sounds such as “uh” and “umm” from the transcript.")),
-        ]);
+                switch(dictation.remove_fillers, dictation.remove_fillers, t), "Drops hesitation sounds such as “um” and “uh”.")),
+            Block::Item(Item::new(Row::Voice(VoiceOpt::DictationCleanup), "Clean up transcripts",
+                switch(dictation.cleanup, dictation.cleanup, t), "Sends the transcript and nearby draft text to OpenAI to fix punctuation and spoken corrections.")),
+            Block::Sub("Push-to-talk".into()), Block::Item(on), Block::Item(key), Block::Item(mode), Block::Item(speaker), Block::Item(api),
+        ];
+        blocks.extend(self.live_voice_blocks(cx));
+        let state = cx.svc.state();
+        blocks.retain(|block| !matches!(block, Block::Item(Item { row: Row::Voice(option), .. }) if !option.visible(&state)));
         blocks
     }
 
@@ -2152,6 +2165,7 @@ impl SettingsView {
                     (Some(started), _) => Span::styled(spinner(*started), fg(t.shine)),
                     (None, Some(key)) => Span::styled(bro_voice::Voice::hotkey_label(key), fg(t.inline)),
                     (None, None) if st.voice.enabled => Span::styled(bro_voice::Voice::hotkey_label(&voice_key(&st.voice)), muted(t)),
+                    (None, None) if st.voice.dictation.enabled => Span::styled("Dictation on", muted(t)),
                     (None, None) => Span::styled("off", muted(t)),
                 }
             }
@@ -2483,8 +2497,9 @@ mod tests {
         let n = n + 5;
         assert_eq!(r[n], Row::Slop(SlopOpt::On), "Slop Collector follows the session server it runs in");
         let n = n + SLOP_OPTS.len();
-        assert_eq!(r[n], Row::Voice(VoiceOpt::On));
-        assert_eq!(r[n + 5], Row::Voice(VoiceOpt::LiveTalk));
+        assert_eq!(r[n], Row::Voice(VoiceOpt::Dictation));
+        assert_eq!(r[n + 5], Row::Voice(VoiceOpt::On));
+        assert_eq!(r[n + 10], Row::Voice(VoiceOpt::LiveTalk));
         let n = n + VOICE_OPTS.len();
         assert_eq!(r[n], Row::Cave(CaveOpt::Mode));
         assert_eq!(r[n + 2], Row::Watch(WatchOpt::Prompt));
@@ -2607,6 +2622,47 @@ mod tests {
         assert!(off.contains("WHAT IT LEAVES ALONE") && off.contains("Anything you're using") && off.contains("freed while it was on"), "{off}");
         assert!(!off.contains("Clean up now"), "the choices wait until it's on");
         assert!(!v.visible(Row::Slop(SlopOpt::Wait), &cx), "the choices wait until it's on");
+    }
+
+    #[test]
+    fn voice_settings_show_controls_for_the_active_modes() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let svc = crate::services::Services::offline(bro_core::config::Settings::default(), tx.clone());
+        let theme = crate::theme::get("graphite");
+        let mut actions = vec![];
+        let cx = Cx { id: 1, theme: &theme, svc: &svc, tx: &tx, actions: &mut actions, focused: true };
+        let mut view = SettingsView::default();
+        view.show_voice();
+        assert_eq!(view.row(), Row::Voice(VoiceOpt::Dictation));
+
+        let controls = || {
+            view.voice_blocks(&cx).into_iter().filter_map(|block| match block {
+                Block::Item(Item { row, .. }) => Some(row),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        svc.update(|state| {
+            state.settings.voice.enabled = false;
+            state.settings.voice.dictation.enabled = false;
+            state.bridge.enabled = false;
+        });
+        assert_eq!(controls(), [VoiceOpt::Dictation, VoiceOpt::On, VoiceOpt::LiveTalk].map(Row::Voice));
+
+        svc.update(|state| {
+            state.settings.voice.enabled = true;
+            state.settings.voice.dictation.enabled = true;
+            state.settings.voice.mode = "transcribe".into();
+            state.bridge.enabled = true;
+        });
+        let text_rows = controls();
+        assert!(text_rows.contains(&Row::Voice(VoiceOpt::DictationRealtime)));
+        assert!(text_rows.contains(&Row::Voice(VoiceOpt::ApiKey)));
+        assert!(text_rows.contains(&Row::Voice(VoiceOpt::LiveAnnounce)));
+        assert!(!text_rows.contains(&Row::Voice(VoiceOpt::Speaker)));
+        assert!(!text_rows.contains(&Row::Voice(VoiceOpt::LiveEnd)));
+
+        svc.update(|state| state.settings.voice.mode = "live".into());
+        assert!(controls().contains(&Row::Voice(VoiceOpt::Speaker)));
     }
 
     #[test]

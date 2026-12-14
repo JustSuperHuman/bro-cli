@@ -122,10 +122,12 @@ pub struct Screen {
 
 impl Screen {
     /// Finish a synchronized update the program never ended (DEC 2026 times out after 150 ms).
-    pub fn flush_sync(&mut self) {
+    pub fn flush_sync(&mut self) -> bool {
         if self.parser.sync_timeout().sync_timeout().is_some_and(|t| t <= std::time::Instant::now()) {
             self.parser.stop_sync(&mut self.term);
+            return true;
         }
+        false
     }
     /// A synchronized update is being held back: when it times out.
     #[allow(dead_code)]
@@ -140,6 +142,7 @@ pub struct Mirror {
     requests: Arc<Mutex<Requests>>,
     /// bumps with every chunk of output (what changed since the last frame)
     pub seq: AtomicU64,
+    content_seq: AtomicU64,
 }
 
 impl Mirror {
@@ -149,7 +152,7 @@ impl Mirror {
         let listener = Listener { requests: requests.clone(), env: env.clone() };
         let config = Config { scrolling_history: SCROLLBACK, kitty_keyboard: true, ..Config::default() };
         let term = Term::new(config, &Size { rows: 24, cols: 80 }, listener);
-        Mirror { screen: Mutex::new(Screen { term, parser: Processor::new() }), requests, seq: AtomicU64::new(0) }
+        Mirror { screen: Mutex::new(Screen { term, parser: Processor::new() }), requests, seq: AtomicU64::new(0), content_seq: AtomicU64::new(0) }
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Screen> {
@@ -159,6 +162,12 @@ impl Mirror {
     /// The screen, unless the reader thread is busy with it (housekeeping that can wait a frame).
     pub fn try_lock(&self) -> Option<MutexGuard<'_, Screen>> {
         self.screen.try_lock()
+    }
+
+    pub fn content_seq(&self) -> u64 { self.content_seq.load(Ordering::Relaxed) }
+
+    pub fn flush_sync(&self, screen: &mut Screen) {
+        if screen.flush_sync() { self.content_seq.fetch_add(1, Ordering::Relaxed); }
     }
 
     #[cfg(test)]
@@ -185,6 +194,7 @@ impl crate::panes::mirror::ScreenMirror for Mirror {
             let Screen { term, parser } = &mut *s;
             parser.advance(term, bytes);
             s.flush_sync();
+            self.content_seq.fetch_add(1, Ordering::Relaxed);
         }
         self.seq.fetch_add(1, Ordering::Relaxed);
         std::mem::take(&mut self.requests.lock().replies)
@@ -193,6 +203,7 @@ impl crate::panes::mirror::ScreenMirror for Mirror {
     fn resize(&self, rows: u16, cols: u16) {
         let mut s = self.screen.lock();
         s.term.resize(Size { rows: rows.max(1) as usize, cols: cols.max(2) as usize });
+        self.content_seq.fetch_add(1, Ordering::Relaxed);
         self.seq.fetch_add(1, Ordering::Relaxed);
     }
 

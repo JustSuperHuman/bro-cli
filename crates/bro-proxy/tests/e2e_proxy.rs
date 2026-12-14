@@ -207,6 +207,8 @@ async fn pool_fails_over_on_in_stream_rate_limit() {
                 dir.file_name().unwrap().to_string_lossy()
             ))
         })),
+        context_window: Some(Arc::new(|model: &str| (model == "small/ctx").then_some(8_192))),
+        learn_context_window: Some(Arc::new(|_: &str, _| {})),
         ..ProxyOptions::default()
     };
     std::fs::copy(&e.pool_file, tmp.path().join("usage.json")).unwrap();

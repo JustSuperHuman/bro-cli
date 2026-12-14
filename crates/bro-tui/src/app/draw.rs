@@ -121,6 +121,11 @@ impl App {
         if let super::overlays::Overlay::Launcher(l) = &mut self.overlay {
             crate::launcher::view::draw(f, self.body, l, &t, time);
         }
+        // so does the list of every session
+        self.refresh_session_list();
+        if let super::overlays::Overlay::Sessions(v) = &mut self.overlay {
+            crate::session_list::draw(f, self.body, v, &t, time);
+        }
         self.draw_selection(f);
         // the backdrop fills whatever is still empty; toasts and overlays then sit on top of it
         for (r, bd, skip) in self.backdrops(area) {

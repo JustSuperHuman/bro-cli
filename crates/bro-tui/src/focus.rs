@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub(crate) mod codex;
+
 /// A message you sent stays on screen as sent until the transcript has it, at most this long (a message the
 /// agent queued behind a long turn lands in the transcript only when it's read).
 pub const SENT_KEEP: Duration = Duration::from_secs(15 * 60);
@@ -36,7 +38,7 @@ pub struct Focus {
 /// What [`Focus::lists`] holds, by what it's for (a Codex home, an agent and folder).
 #[derive(Default)]
 pub struct Lists {
-    pub models: HashMap<PathBuf, Arc<Vec<ModelChoice>>>,
+    pub models: HashMap<PathBuf, codex::Catalog>,
     /// a provider's models as switch choices, with how many its catalogue listed then
     pub providers: HashMap<String, (usize, Arc<Vec<ModelChoice>>)>,
     /// Claude Code's models as switch choices, with the list Anthropic gave that they were made from

@@ -572,7 +572,7 @@ impl Palette {
 }
 
 /// Highlight `content` (the loaded window) for `path`, within [`HIGHLIGHT_BUDGET`].
-fn highlight(content: &str, path: &Path, language: &str, t: &Theme) -> Vec<Styled> {
+pub(crate) fn highlight(content: &str, path: &Path, language: &str, t: &Theme) -> Vec<Styled> {
     let palette = Palette::new(t);
     let plain = |line: String| vec![(Style::default().fg(t.fg), line)];
     let lines: Vec<String> = content.split('\n').map(clean).collect();

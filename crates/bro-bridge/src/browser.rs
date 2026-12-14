@@ -69,8 +69,15 @@ fn public_snapshot(mut snapshot: Value) -> Value {
     snapshot
 }
 
-pub(crate) fn update_pending(state: &AppState, snapshot: &Value) {
+#[cfg(test)]
+fn update_pending(state: &AppState, snapshot: &Value) {
+    apply_snapshot(state, snapshot, state.browser_handoff_revision.load(std::sync::atomic::Ordering::Acquire));
+}
+
+fn apply_snapshot(state: &AppState, snapshot: &Value, revision: u64) -> bool {
     let mut current = state.browser_handoff_pending.lock();
+    // A slow list started before Return control must never resurrect its card.
+    if revision != state.browser_handoff_revision.load(std::sync::atomic::Ordering::Acquire) { return false; }
     let mut pending: Vec<_> = visible_tabs(snapshot).iter().filter_map(|tab| {
         let phase = tab["phase"].as_str()?;
         if !matches!(phase, "requested" | "human" | "connecting") { return None; }
@@ -92,6 +99,15 @@ pub(crate) fn update_pending(state: &AppState, snapshot: &Value) {
         drop(current);
         state.send_command(crate::BridgeCommand::BrowserHandoffsChanged);
     }
+    true
+}
+
+pub(crate) fn completed(state: &AppState, tab: u32, id: &str) {
+    let mut current = state.browser_handoff_pending.lock();
+    state.browser_handoff_revision.fetch_add(1, std::sync::atomic::Ordering::Release);
+    current.retain(|h| h.tab_id != tab || h.id != id);
+    drop(current);
+    state.send_command(crate::BridgeCommand::BrowserHandoffsChanged);
 }
 
 const BACKEND: &str = "http://127.0.0.1:12306/browser/command";
@@ -201,6 +217,14 @@ async fn command(State(state): State<AppState>, Json(args): Json<Value>) -> Resu
         return Err(failure(StatusCode::BAD_REQUEST, "Unknown browser operation."));
     }
     let result = call(&args).await?;
+    // A release of an already expired lease can say "agent" without an ID.
+    // Only a confirmed completion may dismiss a request.
+    if (args["action"] == "resume" || (args["action"] == "release" && args["resume"] == true))
+        && result["phase"] == "agent" && result["tabId"] == args["tabId"]
+        && let (Some(tab), Some(id)) = (result["tabId"].as_u64().and_then(|n| u32::try_from(n).ok()), result["handoffId"].as_str())
+    {
+        completed(&state, tab, id);
+    }
     if matches!(args["action"].as_str(), Some("take" | "resume" | "release")) { state.browser_handoff_changed.notify_one(); }
     Ok(Json(result))
 }
@@ -271,11 +295,21 @@ async fn stream(mut socket: WebSocket, state: AppState) {
     });
     let mut shutdown = state.shutdown.subscribe();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(8));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let watch = start["watch"] == true;
+    let mut last_reply = tokio::time::Instant::now();
     let mut expected_ack = None;
+    // What the page is doing when it cannot paint (its own dialog, or no answer): sent when it changes.
+    let mut page = json!({"dialog":null,"stalled":null});
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
             _ = heartbeat.tick() => {
+                // An abandoned relay socket must not renew its own lease indefinitely.
+                if watch {
+                    if last_reply.elapsed() >= Duration::from_secs(24) { break; }
+                    if !send(&mut socket, Message::Text(r#"{"type":"heartbeat"}"#.into())).await { break; }
+                }
                 if call(&heartbeat_args).await.is_err() { break; }
             }
             result = input_result_rx.recv() => {
@@ -287,7 +321,12 @@ async fn stream(mut socket: WebSocket, state: AppState) {
                 match frame {
                     Err((_, error)) => { let _ = send(&mut socket, Message::Text(json!({"type":"error","message":error.0["message"]}).to_string().into())).await; break; }
                     Ok(mut info) => {
-                        if info["frame"].is_null() { continue; }
+                        let now = json!({"dialog":info["dialog"],"stalled":info["stalled"]});
+                        let changed = std::mem::replace(&mut page, now) != page;
+                        if info["frame"].is_null() {
+                            if changed && !send(&mut socket, Message::Text(json!({"type":"state","dialog":page["dialog"],"stalled":page["stalled"]}).to_string().into())).await { break; }
+                            continue;
+                        }
                         let data = info["frame"]["data"].take();
                         let Some(data) = data.as_str().filter(|s| s.len() <= MAX_FRAME) else { break; };
                         let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else { break; };
@@ -303,6 +342,7 @@ async fn stream(mut socket: WebSocket, state: AppState) {
                     Message::Text(text) => {
                         let Ok(value) = serde_json::from_str::<Value>(&text) else { break; };
                         match value["type"].as_str() {
+                            Some("heartbeat") => last_reply = tokio::time::Instant::now(),
                             Some("ack") => {
                                 if let Some(sequence) = expected_ack.filter(|n| Some(*n) == value["sequence"].as_u64()) {
                                     expected_ack = None;
@@ -335,6 +375,10 @@ async fn stream(mut socket: WebSocket, state: AppState) {
     }
     frames.abort();
     inputs.abort();
+    // Tell the viewer now: letting go of a page that is not answering takes seconds, and until its
+    // socket closes it shows a live page that is not.
+    let _ = send(&mut socket, Message::Close(None)).await;
+    drop(socket);
     let mut release = base; release["action"] = json!("release");
     let _ = call(&release).await;
 }
@@ -450,7 +494,11 @@ mod tests {
         state.browser_handoff_pending.lock()[0].returning = true;
         update_pending(&state, &request);
         assert!(state.browser_handoff_pending.lock()[0].returning);
+        completed(&state, 42, "first");
+        assert!(!apply_snapshot(&state, &request, 0));
+        assert!(state.browser_handoff_pending.lock().is_empty());
         update_pending(&state, &json!({"tabs":[{"tabId":42,"handoffId":"next","phase":"requested"}]}));
+        completed(&state, 42, "first");
         assert!(!state.browser_handoff_pending.lock()[0].returning);
         update_pending(&state, &json!({"tabs":[{"tabId":42,"handoffId":"next","phase":"agent"}]}));
         assert!(state.browser_handoff_pending.lock().is_empty());

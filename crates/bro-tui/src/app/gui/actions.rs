@@ -31,12 +31,17 @@ pub enum Action {
     ThemeEditor(usize),
     /// Target `n` of a session's focus view (its conversation, reply box, choice).
     Focus(PaneId, usize),
+    Find(PaneId, super::find::Target),
     /// The media panel's target `n`.
     Media(usize),
     /// The media panel's resize edge.
     MediaResize,
     /// Show or hide the media panel.
     MediaToggle,
+    /// Open Git for a session, optionally on the branch picker.
+    GitToggle(Option<PaneId>, GitEntry),
+    Git(usize),
+    GitResize,
     /// Voice controls: 0 toggle push-to-talk, 2 settings, 3 browser call, 4 end calls.
     Voice(u8),
     /// Line `n` of the open context menu. `side_menu::OUTSIDE` closes it.
@@ -52,6 +57,14 @@ pub enum Action {
     BrowserHandoffNext,
     /// Close the open overlay (clicks on a scrim).
     CloseOverlay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitEntry {
+    Panel,
+    Branches,
+    Commit,
+    Actions,
 }
 
 /// What a click on a pane does.

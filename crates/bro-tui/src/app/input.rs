@@ -105,7 +105,7 @@ impl App {
                 return;
             }
         // focus mode is the window's: in the terminal UI its key stays the program's (alt+f moves a word on)
-        if let Some(a) = self.keymap.direct(&k).filter(|a| *a != crate::keymap::Act::Focus || crate::panes::mirror::active()) {
+        if let Some(a) = self.keymap.direct(&k).filter(|a| !matches!(*a, crate::keymap::Act::Focus | crate::keymap::Act::Git) || crate::panes::mirror::active()) {
             self.run_act(a);
             return;
         }
@@ -254,6 +254,28 @@ impl App {
             Overlay::Watchdog(_) => self.watchdog_key(k),
             Overlay::WatchdogPrompt(_) => self.watchdog_prompt_key(k),
             Overlay::Quips(id) => { let id = *id; self.focus_quips_key(id, k); }
+            Overlay::Sessions(_) => self.session_list_key(k),
+        }
+    }
+
+    /// Keys while the list of every session is open: bro's own chords still go where they go (alt+1..9 to a
+    /// session, alt+n a new one), leaving the list; the rest are the list's.
+    fn session_list_key(&mut self, k: KeyEvent) {
+        use crate::keymap::Act;
+        match self.keymap.direct(&k) {
+            // already here
+            Some(Act::ShowTab(0)) => {}
+            Some(Act::ToggleSidebar) => self.run_act(Act::ToggleSidebar),
+            Some(Act::TileAll) => self.session_list_outcome(crate::session_list::Outcome::Tiles),
+            Some(act) => {
+                self.overlay = Overlay::None;
+                self.run_act(act);
+            }
+            None => {
+                let Overlay::Sessions(v) = &mut self.overlay else { return };
+                let o = v.key(k);
+                self.session_list_outcome(o);
+            }
         }
     }
 

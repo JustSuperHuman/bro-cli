@@ -60,8 +60,13 @@ until it is ready. This also handles launches made while the proxy is starting.
   while one works), how many wait on you and how many finished while you were away. A session's tab leads with its
   agent's mark (with the orchestrators listed, its project's icon too) and ends in what it's doing; click it to
   show that session on its own. **All** tiles the project's sessions, and a second click goes back to the one you
-  were on. **All sessions** tiles every session you run, with no strip over them; open one on its own and the
-  tabs list its project again. Go to a session outside the list (a key, a question in Needs you) and the tabs
+  were on. **All sessions** (alt+0) lists every session you run in place of the panes: the ones waiting
+  on you first, then the ones working, each with its project, login and model, what it waits for or works on, its
+  state and when it last did anything. Filter to **Needs you** or **Working**, or type to search; the session the
+  keys are on shows in full beside the list (the prompt you sent, its folder and branch, how long it's been open).
+  Enter, a double click or **Open session** shows it on its own, and its tabs then lead with an arrow back to the
+  list, on the row you left (the mouse's back button does the same). **Tile all** (ctrl+t in the list, alt+T
+  anywhere) puts every session side by side instead, with no strip over them. Go to a session outside the list (a key, a question in Needs you) and the tabs
   follow it to its project.
   **Needs you**, at the top of the sidebar, lists every session waiting on you, newest first: what it asks (a
   command to approve, a file to edit, a question its turn ended on, a plan), its project and since when. Click
@@ -104,7 +109,7 @@ until it is ready. This also handles launches made while the proxy is starting.
   slow or broken, the project keeps its letter, and the phone doesn't ask for that picture again for a minute.
   With an older bro the chats list looks as it did before.
 - **Voice in the header.** The microphone beside the pictures button opens Settings → Voice. Set your
-  push-to-talk key there and hold it in any app to talk with Hugh. Right-click the microphone to switch
+  push-to-talk key there and hold it in any app to speak to Bro. Right-click the microphone to switch
   push-to-talk, start a browser call, or end active calls.
 
 - **No title bar** (Windows). The sidebar runs to the top; minimise, maximise and close sit at the end of the tab
@@ -117,6 +122,47 @@ until it is ready. This also handles launches made while the proxy is starting.
   covers it, the same everywhere: sidebar, tabs and sessions are one sheet of glass, while text, buttons and popups stay solid. The
   New session page is part of that sheet: it covers the sessions under it and lets the desktop through as the rest
   of the window does. The palette has them too (`window acrylic`). On macOS and KDE the desktop behind is blurred.
+
+## Git
+
+Press **Ctrl+Shift+G** or click the branch icon in the sidebar or session header. The panel follows the
+session’s launch folder, including when you work in a linked worktree. If the folder has no repository,
+choose **Initialize Git**. Drag the panel’s left edge to resize it, or expand it to fill the workspace.
+
+In **Changes**, click a filename to read its diff. Check a file to stage it or clear the check to unstage it.
+If you edit a staged file, it appears in both sections. The staged diff shows what will go into the commit.
+**Discard changes** restores the working file from the index after you confirm.
+
+Choose **Commit** to review the staged files. Leave the message blank and choose **Commit** again to
+generate a draft. Review it, choose **Edit** to make changes, or confirm the commit. The same steps
+work for **Commit & push** and **Commit, push & PR**. Type your own message to skip generation.
+Use Shift+Enter for a new line. Enter a new branch name to commit there.
+
+Bro uses its subscription proxy and a signed-in ChatGPT or Claude account. It prefers your session’s
+provider when available. It sends the target branch, commit instructions, staged file counts, up to 64
+paths and up to 12 short patches (6 KiB each). Bro skips patches for binary files, common build outputs
+and likely secrets such as `.env` files and private keys. Check your staged changes for sensitive text.
+If generation fails or the index changes while you wait, Bro stops before committing.
+
+Bro uses the first nonempty set of rules it finds at the root of the worktree. It checks
+`.cursor/rules/git-commit-structure.mdc`, then `.gitmessage`, then a repository-local `commit.template`
+that points inside the worktree. Next it checks `.github/git-commit-instructions.md` and
+`COMMIT_GUIDELINES.md`, then a **Commit messages** section in `AGENTS.md` or `CONTRIBUTING.md`.
+Without custom rules, Bro asks for a short imperative subject and a body only when it adds context.
+
+The arrow beside the action button opens more options, including **Fetch**, **Pull**, **Push**, and
+stashes. Fetch updates the ahead and behind counts. Pull only fast-forwards.
+
+**History** shows the latest 100 commits. **Compare** shows what HEAD changed since it split from the branch
+you select. Switch between unified and split diffs in the preview toolbar. Shift+scroll moves sideways.
+
+Click the branch name to search local and remote branches, create a branch, or start a worktree.
+Opening a worktree brings up the session launcher in that folder. Switching branches in place affects
+every session using the same checkout.
+
+For GitHub, install GitHub CLI and sign in with `gh auth login`. **PRs** lists open pull requests.
+Click a row to read its diff, use the arrow to open GitHub, or choose **Check out** in a clean checkout.
+The Git actions menu also lets you create a pull request or publish a local repository privately.
 
 ## Focus mode
 
@@ -225,6 +271,7 @@ Focus mode is remembered in `~/.bro/v2-gui.json`. The terminal UI doesn't have i
 | `alt+f` | focus mode: agent sessions as their conversation, with a box to reply in (again: the terminals) |
 | `alt+m` | show or hide the media panel (when you haven't bound alt+m to something else) |
 | `ctrl+shift+↑` / `ctrl+shift+↓` | scroll the active session up or down (one line, or a wheel step for programs handling scrolling) |
+| `ctrl+f` (`cmd+f` on Mac) | find text in the active Focus View or terminal, including retained history. Enter for next, Shift+Enter for previous, Esc to close |
 | `ctrl+=` / `ctrl+-` / `ctrl+0` | terminal font size bigger, smaller, back to 14 |
 | `ctrl+shift+c` (or `ctrl+c` with a selection) | copy the selection |
 | `F11` | full screen |

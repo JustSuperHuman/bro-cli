@@ -23,6 +23,7 @@ let tabId,
   socket,
   metadata,
   lastTab,
+  lastHandoff,
   sequence = 0,
   imageURL,
   generation = 0;
@@ -33,8 +34,14 @@ let zoom = 1,
   refreshTimer;
 let returning = false,
   flushSequence = 0;
-let manualHandoff;
+let manualHandoff, opening, pendingTarget, loadingTarget = false;
 let cursor;
+// Only the visible viewer can reconnect. Never change the requested tab.
+let retries = 0,
+  retryTimer,
+  connectedAt = 0,
+  away = false;
+let pageKey = "";
 const flushes = new Map();
 const frame = $("frame"),
   stage = $("stage"),
@@ -53,7 +60,6 @@ window.visualViewport?.addEventListener("resize", viewportHeight);
 $("keyboard").setAttribute("aria-label", "Show keyboard");
 $("fit").setAttribute("aria-label", "Fit the remote page");
 const controls = [
-  "done",
   "back",
   "reload",
   "keyboard",
@@ -63,6 +69,10 @@ const controls = [
   "pointer-mode",
 ];
 function state(text, enabled = false) {
+  const handoff = manualHandoff || lastHandoff || pendingTarget;
+  $("done").textContent = returning ? "Returning…" : handoff ? "Return control" : "Done";
+  $("done").disabled = returning || (!handoff && !enabled);
+  $("tabs").disabled = $("retry").disabled = $("desktop").disabled = returning;
   $("status").textContent = text;
   stage.dataset.live = String(enabled);
   if (!enabled) $("cursor").hidden = true;
@@ -74,6 +84,67 @@ function notice(message) {
   $("notice").hidden = !message;
   $("notice").querySelector("span").textContent = message || "";
 }
+// What the page is doing when it cannot paint: a dialog of its own, or no answer at all.
+function showPage(value) {
+  const dialog = value?.dialog || null,
+    stalled = !dialog && value?.stalled === true;
+  const key = JSON.stringify([dialog, stalled]);
+  if (key === pageKey) return;
+  pageKey = key;
+  const bar = $("page-dialog"),
+    prompt = $("page-dialog-prompt"),
+    leaving = dialog?.type === "beforeunload";
+  bar.hidden = !dialog && !stalled;
+  if (bar.hidden) return;
+  $("page-dialog-title").textContent = stalled
+    ? "This page is not responding"
+    : leaving
+      ? "Leave this page?"
+      : "The page says";
+  $("page-dialog-message").textContent = stalled
+    ? "It may be showing a dialog. Answer it here or in your desktop browser, or wait for the page."
+    : dialog.message || (leaving ? "Changes you made may not be saved." : "");
+  prompt.hidden = dialog?.type !== "prompt";
+  prompt.value = dialog?.defaultPrompt || "";
+  $("page-dialog-ok").textContent = stalled ? "Accept dialog" : leaving ? "Leave" : "OK";
+  $("page-dialog-cancel").textContent = stalled ? "Dismiss dialog" : leaving ? "Stay" : "Cancel";
+  $("page-dialog-cancel").hidden = dialog?.type === "alert";
+  if (!prompt.hidden) prompt.focus();
+}
+async function answerDialog(accept) {
+  if (!lease) return;
+  const event = { type: "dialog", accept };
+  if (accept && !$("page-dialog-prompt").hidden) event.promptText = $("page-dialog-prompt").value;
+  const buttons = [$("page-dialog-ok"), $("page-dialog-cancel")];
+  buttons.forEach((button) => (button.disabled = true));
+  try {
+    // Sent beside the stream: input queued behind a blocked page must not hold the answer back.
+    const answered = await request({ action: "input", tabId, lease, event });
+    showPage();
+    stage.focus({ preventScroll: true });
+    // A dialog that opened before this viewer connected can only be answered in the browser window.
+    if (answered.handled === false)
+      notice("No dialog could be answered from here. If the page stays stuck, check it in your desktop browser.");
+  } catch (error) {
+    notice(error.message);
+  } finally {
+    buttons.forEach((button) => (button.disabled = false));
+  }
+}
+function reconnectSoon() {
+  if (!lastTab || returning || away || document.hidden || picker.open || retries >= 8) return false;
+  const wait = Math.min(400 * 2 ** retries++, 8000);
+  notice("");
+  state("Reconnecting…");
+  $("connecting").querySelector("p").textContent = "Reconnecting to your tab…";
+  $("connecting").hidden = false;
+  clearTimeout(retryTimer);
+  const id = lastTab, handoff = lastHandoff;
+  retryTimer = setTimeout(() => {
+    if (!away && !document.hidden && !picker.open) take(id, true, handoff);
+  }, wait);
+  return true;
+}
 async function request(args) {
   const response = await fetch("api/browser" + (args ? "/command" : ""), {
     method: args ? "POST" : "GET",
@@ -82,18 +153,18 @@ async function request(args) {
       ...(args ? { "Content-Type": "application/json" } : {}),
     },
     ...(args ? { body: JSON.stringify(args) } : {}),
-    signal: AbortSignal.timeout(35_000),
+    signal: AbortSignal.timeout(args?.action === "take" ? 35_000 : args?.action === "frame" ? 12_000 : 15_000),
     cache: "no-store",
   });
-  const body = await response.json().catch(() => ({}));
+  const body = await response.json();
   if (!response.ok)
-    throw new Error(
+    throw Object.assign(new Error(
       body.message || `Browser connection failed (${response.status}).`,
-    );
+    ), { status: response.status });
   return body;
 }
-function postNative(type) {
-  window.ReactNativeWebView?.postMessage(JSON.stringify({ type }));
+function postNative(type, details) {
+  window.ReactNativeWebView?.postMessage(JSON.stringify({ type, ...details }));
 }
 async function tabs() {
   clearTimeout(refreshTimer);
@@ -152,16 +223,25 @@ async function tabs() {
 }
 function showPicker() {
   if (returning) return;
+  const wasChecking = !!pendingTarget;
+  pendingTarget = undefined;
+  clearTimeout(retryTimer);
+  if (wasChecking) state("Choose a tab to continue.");
   if (!picker.open) picker.showModal();
   tabs();
 }
 async function openTab(tab) {
   if (returning) return;
-  if (tab.viewerAvailable !== false) return take(tab.tabId);
+  pendingTarget = undefined;
+  if (tab.viewerAvailable !== false) return take(tab.tabId, false, tab.phase === "requested" ? tab.handoffId : undefined);
   picker.close();
   clearTimeout(refreshTimer);
-  await release();
+  const cleanup = release();
+  const own = generation;
+  await cleanup;
+  if (own !== generation || returning) return;
   lastTab = undefined;
+  lastHandoff = undefined;
   manualHandoff = { tabId: tab.tabId, handoffId: tab.handoffId };
   notice("");
   $("title").textContent = tab.title || "Browser request";
@@ -226,10 +306,11 @@ function followCursor() {
   pan.y += Math.max(box.top + edge, Math.min(box.bottom - edge, y)) - y;
   transform();
 }
-async function release(resume = false) {
+async function release(alreadyReleased = false) {
   pointer.reset();
   flushScroll();
-  if (resume && lease) await flushInputs();
+  clearTimeout(retryTimer);
+  showPage();
   ++generation;
   const old = { tabId, lease };
   tabId = lease = undefined;
@@ -237,17 +318,14 @@ async function release(resume = false) {
   cursor = undefined;
   $("cursor").hidden = true;
   const previousSocket = socket;
+  opening = undefined;
   socket = undefined;
   if (previousSocket) previousSocket.onclose = null;
-  let error;
-  if (old.lease) {
-    try {
-      await request({ action: "release", ...old, resume });
-    } catch (caught) {
-      error = caught;
-    }
-  }
-  previousSocket?.close();
+  previousSocket?.close({ release: false });
+  for (const pending of flushes.values()) pending.reject();
+  flushes.clear();
+  if (imageURL) URL.revokeObjectURL(imageURL);
+  imageURL = undefined;
   frame.hidden = true;
   manualHandoff = undefined;
   $("manual-handoff").hidden = true;
@@ -257,8 +335,9 @@ async function release(resume = false) {
   $("connecting").hidden = true;
   $("keyboard-input").blur();
   $("keyboard-row").hidden = true;
-  state(resume && !error ? "Ready for the agent." : "Your tab is still open.");
-  if (resume && error) throw error;
+  state("Your tab is still open.");
+  if (!alreadyReleased && old.lease)
+    await request({ action: "release", ...old }).catch(() => {});
 }
 function flushInputs() {
   pointer.flush();
@@ -269,8 +348,8 @@ function flushInputs() {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       flushes.delete(id);
-      reject(new Error("Browser input is still catching up. Try Done again."));
-    }, 35_000);
+      reject(new Error("Your last input may still be pending. Check the tab before returning control."));
+    }, 8000);
     flushes.set(id, {
       resolve: () => {
         clearTimeout(timer);
@@ -288,35 +367,45 @@ function flushInputs() {
     socket.send(JSON.stringify({ type: "flush", id }));
   });
 }
-async function take(id) {
-  if (returning) return;
+async function take(id, retry = false, handoffId) {
+  if (returning || away || document.hidden) return;
   picker.close();
   clearTimeout(refreshTimer);
   notice("");
-  await release();
+  if (!retry) retries = 0;
+  const cleanup = release();
   lastTab = id;
-  const own = ++generation;
-  state("Connecting to your tab…");
+  lastHandoff = handoffId;
+  const own = generation;
+  const label = retry ? "Reconnecting to your tab…" : "Connecting to your tab…";
+  state(label);
+  $("connecting").querySelector("p").textContent = label;
   $("empty").hidden = true;
   $("connecting").hidden = false;
-  fit();
+  if (!retry) fit();
+  await cleanup;
+  if (own !== generation || returning || away || document.hidden) return;
   try {
     const takeRequest = {
       action: "take",
       tabId: id,
+      ...(handoffId ? { handoffId } : {}),
       mobile: false,
     };
-    const opened = await request(takeRequest);
-    if (own !== generation) {
+    opening = request(takeRequest);
+    const opened = await opening;
+    if (own !== generation || away || document.hidden) {
       await request({
         action: "release",
         tabId: id,
         lease: opened.lease,
       }).catch(() => {});
+      if (own === generation && !away && !document.hidden) reconnectSoon();
       return;
     }
     tabId = id;
     lease = opened.lease;
+    if (returning) return;
     sequence = 0;
     const url = new URL("api/browser/stream", location.href);
     url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
@@ -328,6 +417,7 @@ async function take(id) {
     socket = ws;
     ws.binaryType = "arraybuffer";
     let pendingFrame, lastError, connected = false;
+    connectedAt = 0;
     ws.onmessage = async (event) => {
       if (own !== generation) return;
       if (typeof event.data === "string") {
@@ -342,6 +432,7 @@ async function take(id) {
           flushes.delete(value.id);
           return;
         }
+        if (value.type === "frame" || value.type === "state") showPage(value);
         if (value.type === "frame") {
           pendingFrame = value;
         }
@@ -361,7 +452,7 @@ async function take(id) {
           return;
         }
         const previous = imageURL;
-        if (!connected) { notice(""); connected = true; }
+        if (!connected) { notice(""); connected = true; connectedAt = Date.now(); }
         frame.src = next;
         imageURL = next;
         imageAspect = decoded.naturalWidth / decoded.naturalHeight;
@@ -395,9 +486,13 @@ async function take(id) {
       if (own === generation) {
         for (const pending of flushes.values()) pending.reject();
         flushes.clear();
-        state("Connection paused.");
         pointer.cancel();
+        if (returning) return;
+        state("Connection paused.");
         $("connecting").hidden = true;
+        // A stream that held for a while earns a fresh set of tries.
+        if (connectedAt && Date.now() - connectedAt > 20_000) retries = 0;
+        if (reconnectSoon()) return;
         notice(
           lastError ||
             "The connection closed. Your tab is still open in your browser.",
@@ -405,12 +500,18 @@ async function take(id) {
       }
     };
   } catch (error) {
-    if (own === generation) {
+    if (own === generation && !returning) {
+      const changed = /request changed|handoff changed|no tab with id/i.test(error.message);
+      if (changed) lastHandoff = lastTab = undefined;
+      if (!changed && ![401, 403].includes(error.status) &&
+          (retry || !error.status || error.status >= 500 || /target closed|target_closed|debugger is not attached/i.test(error.message)) && reconnectSoon()) return;
       $("connecting").hidden = true;
       $("empty").hidden = false;
       notice(error.message);
       state("Browser unavailable.");
     }
+  } finally {
+    if (own === generation) opening = undefined;
   }
 }
 let catchingUp;
@@ -523,15 +624,21 @@ stage.addEventListener("lostpointercapture", (event) => {
   pointer.cancel();
 });
 stage.addEventListener("contextmenu", (event) => event.preventDefault());
-$("pointer-mode").onclick = () => {
-  const enabled = $("pointer-mode").getAttribute("aria-pressed") !== "true";
+function pointerMode(enabled) {
   pointer.setMode(enabled ? "cursor" : "touch");
   $("pointer-mode").setAttribute("aria-pressed", String(enabled));
   $("pointer-mode").setAttribute("aria-label", enabled ? "Cursor mode. Switch to direct touch" : "Direct touch. Switch to cursor mode");
   $("pointer-mode").querySelector("span").textContent = enabled ? "Cursor" : "Touch";
   $("gesture-hint").textContent = enabled ? "Slide to move · Tap to click · Two fingers scroll" : "Tap to click · Slide to scroll · Pinch to zoom";
   stage.setAttribute("aria-label", enabled ? "Remote browser trackpad. Slide to move the cursor, tap to click, hold to drag, two fingers to scroll or pinch to zoom." : "Remote browser. Tap to click, slide to scroll, or pinch to zoom.");
+}
+$("pointer-mode").onclick = () => {
+  const enabled = $("pointer-mode").getAttribute("aria-pressed") !== "true";
+  pointerMode(enabled);
+  sessionStorage.setItem("bro-browser-mode", enabled ? "cursor" : "touch");
 };
+if (window.ReactNativeWebView || window.matchMedia?.("(pointer: coarse)").matches)
+  pointerMode(sessionStorage.getItem("bro-browser-mode") === "cursor");
 let wheel, wheelTimer;
 function flushScroll() {
   clearTimeout(wheelTimer); wheelTimer = undefined;
@@ -672,40 +779,48 @@ $("enter").onclick = () => key("Enter");
 $("fit").onclick = fit;
 $("back").onclick = () => input({ type: "back" });
 $("reload").onclick = () => input({ type: "reload" });
+async function finishHandoff(target) {
+  // The stream can disappear between the final frame and the tap. The extension
+  // acknowledges expired leases without completing the outstanding handoff.
+  if (lease) {
+    let result;
+    try {
+      result = await request({ action: "release", tabId, lease, resume: true });
+    } catch (error) {
+      if (!target) throw error;
+    }
+    if (result?.phase === "agent" && (!target ||
+        (result.tabId === target.tabId && result.handoffId === target.handoffId))) return;
+  }
+  if (!target) throw Error("Reconnect to check this tab.");
+  const result = await request({ action: "resume", ...target });
+  if (result.phase !== "agent" || result.handoffId !== target.handoffId ||
+      result.tabId !== target.tabId) throw Error("Check the current request in Bro.");
+}
 $("done").onclick = async () => {
-  if (returning) return;
+  if (returning || $("done").disabled) return;
+  const target = manualHandoff || pendingTarget || (lastHandoff ? { tabId: lastTab, handoffId: lastHandoff } : undefined);
+  clearTimeout(retryTimer);
   pointer.cancel();
   flushScroll();
   returning = true;
+  notice("");
+  $("connecting").hidden = true;
   state("Returning control…");
   try {
-    if (manualHandoff) {
-      await request({ action: "resume", ...manualHandoff });
-      await release();
-      state("Ready for the agent.");
-    } else {
-      await release(true);
-    }
-    notice("");
-    postNative("done");
-  } catch (error) {
-    notice(
-      error.message ||
-        "Done could not reach Bro. Reconnect, then tap Done again.",
-    );
-    if (manualHandoff) {
-      state("Control has not returned. Try again when the request is complete.");
-      $("done").disabled = false;
-    } else {
-      state(
-        socket?.readyState === WebSocket.OPEN
-          ? "Live · your signed-in tab"
-          : "Connection paused.",
-        socket?.readyState === WebSocket.OPEN,
-      );
-    }
-  } finally {
+    if (opening) await opening.catch(() => {});
+    if (socket?.readyState === WebSocket.OPEN && metadata) await flushInputs();
+    await finishHandoff(target);
+    pendingTarget = lastTab = lastHandoff = undefined;
+    await release(true);
     returning = false;
+    state("Ready for the agent.");
+    postNative("done", target);
+    if (!window.ReactNativeWebView) window.ipc?.postMessage("close");
+  } catch (error) {
+    returning = false;
+    notice(error.message || "Couldn’t confirm the return. Try again.");
+    state("Return unconfirmed. Try again.", !!live());
   }
 };
 // Inside Bro's own window the page fills the window: Back leaves it without handing control over.
@@ -724,8 +839,21 @@ $("tabs").onclick = $("choose").onclick = showPicker;
 $("close-picker").onclick = () => {
   picker.close();
   clearTimeout(refreshTimer);
+  restore();
 };
-$("retry").onclick = () => (lastTab ? take(lastTab) : showPicker());
+$("retry").onclick = () => {
+  if (pendingTarget) { retries = 0; return loadTarget(); }
+  if (lastTab) return take(lastTab, false, lastHandoff);
+  showPicker();
+};
+$("page-dialog-ok").onclick = () => answerDialog(true);
+$("page-dialog-cancel").onclick = () => answerDialog(false);
+$("page-dialog-prompt").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    answerDialog(true);
+  }
+});
 export function browserAddress(value) {
   let url = value.trim();
   if (!url) return;
@@ -761,29 +889,70 @@ $("desktop").onclick = () => {
       "Open Remote control in Bro to interact with file pickers or browser dialogs.",
     );
 };
-window.addEventListener("pagehide", () => {
+function suspend() {
+  clearTimeout(retryTimer);
   pointer.cancel();
   clearTimeout(wheelTimer); wheel = undefined;
-  socket?.close();
-});
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) {
-    pointer.cancel();
-    clearTimeout(wheelTimer); wheel = undefined;
-    socket?.close();
-  } else if (lease) {
-    state("Connection paused.");
-    notice("Reconnect to continue using your tab.");
+  if (!returning) socket?.close();
+}
+function restore() {
+  if (away || document.hidden || returning || picker.open || opening) return;
+  if (pendingTarget) {
+    retries = 0;
+    loadTarget();
+    return;
   }
+  if (lastTab && (!socket || socket.readyState === WebSocket.CLOSED)) {
+    retries = 0;
+    reconnectSoon();
+  }
+}
+window.addEventListener("pagehide", () => { away = true; suspend(); });
+window.addEventListener("pageshow", () => { away = false; restore(); });
+window.addEventListener("online", restore);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) suspend();
+  else restore();
 });
+// Older mobile clients inject a second reconnect loop unless this flag is set.
+window.__broMobileControls = true;
+postNative("ready");
+async function loadTarget() {
+  if (loadingTarget || !pendingTarget || away) return;
+  clearTimeout(retryTimer);
+  const wanted = pendingTarget;
+  loadingTarget = true;
+  state("Checking the request…");
+  try {
+    const info = await request();
+    if (pendingTarget !== wanted || returning || away) return;
+    const target = info.tabs?.find(tab => tab.tabId === wanted.tabId && tab.handoffId === wanted.handoffId);
+    if (document.hidden && target?.viewerAvailable !== false) return;
+    if (target?.phase === "requested") return openTab(target);
+    if (target?.phase === "human" || target?.phase === "connecting") {
+      // A reloaded WebView may arrive while the old controller is detaching.
+      // Only open the viewer once JustBrowse reports the request free again.
+      state("Waiting for the viewer to close…");
+      notice("This tab is in use. If it’s open on another screen, return control there.");
+      if (retries < 8) retryTimer = setTimeout(loadTarget, Math.min(1000 * 2 ** retries++, 6000));
+      return;
+    }
+    showPicker();
+    notice("This handoff changed. Choose a tab to continue.");
+  } catch (error) {
+    if (pendingTarget !== wanted || returning) return;
+    state("Waiting for Bro…");
+    notice(error.message);
+    if (![401, 403].includes(error.status) && retries < 8)
+      retryTimer = setTimeout(loadTarget, Math.min(1000 * 2 ** retries++, 6000));
+  } finally {
+    loadingTarget = false;
+  }
+}
 if (!token) {
   notice("Open this page from a paired Bro app or Bro’s Browser command.");
   state("Pair with Bro to continue.");
 } else if (Number.isInteger(targetTab) && targetTab > 0 && targetHandoff) {
-  request().then(info => {
-    const target = info.tabs?.find(tab => tab.tabId === targetTab && tab.handoffId === targetHandoff && tab.phase === "requested");
-    if (target) return openTab(target);
-    showPicker();
-    notice("This handoff changed. Choose a tab to continue.");
-  }).catch(error => { showPicker(); notice(error.message); });
+  pendingTarget = { tabId: targetTab, handoffId: targetHandoff };
+  loadTarget();
 } else showPicker();

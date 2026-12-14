@@ -190,6 +190,9 @@ pub(crate) struct Pipeline {
     pub committed: bool,
     pub early_error: Option<ProxyError>,
     pub ended: bool,
+    /// Third-party upstreams: floors the usage the client sees and renames context overflows
+    /// (`usage` above keeps the provider's own numbers)
+    pub guard: Option<crate::context::Guard>,
 }
 
 impl Pipeline {
@@ -203,6 +206,7 @@ impl Pipeline {
             committed: false,
             early_error: None,
             ended: false,
+            guard: None,
         }
     }
 
@@ -248,7 +252,12 @@ impl Pipeline {
         self.encoder.keepalive()
     }
 
-    fn handle(&mut self, ev: StreamEvent, out: &mut Vec<Bytes>) {
+    fn handle(&mut self, mut ev: StreamEvent, out: &mut Vec<Bytes>) {
+        if let Some(g) = &self.guard
+            && let StreamEvent::Error { .. } = ev
+        {
+            g.hub_event(&mut ev);
+        }
         match &ev {
             StreamEvent::MessageStart { message } => self.usage = message.usage.clone(),
             StreamEvent::MessageDelta { usage, .. } => {
@@ -272,6 +281,11 @@ impl Pipeline {
                 self.committed = true
             }
             _ => {}
+        }
+        if let Some(g) = &self.guard
+            && matches!(ev, StreamEvent::MessageStart { .. } | StreamEvent::MessageDelta { .. })
+        {
+            g.hub_event(&mut ev);
         }
         out.extend(self.encoder.push(&ev));
     }
@@ -365,6 +379,9 @@ pub(crate) struct Tap {
     parser: SseParser,
     pub usage: Usage,
     pub error: Option<String>,
+    /// The reply's last event went by: the client may hang up now without it being a drop
+    /// (Codex closes the stream on `response.completed`, before the upstream ends it).
+    pub done: bool,
 }
 
 impl Tap {
@@ -374,6 +391,7 @@ impl Tap {
             parser: SseParser::new(),
             usage: Usage::default(),
             error: None,
+            done: false,
         }
     }
 
@@ -410,6 +428,7 @@ impl Tap {
                     }
                 }
                 "error" => self.error = Some(error_message(&v)),
+                "message_stop" => self.done = true,
                 _ => {}
             },
             Dialect::Chat => {
@@ -429,9 +448,11 @@ impl Tap {
                     {
                         self.usage = usage_from_responses(&u);
                     }
+                    self.done = true;
                 }
                 "response.failed" | "error" => {
                     self.error = Some(error_message(v.get("response").unwrap_or(&v)));
+                    self.done = true;
                 }
                 _ => {}
             },
@@ -478,16 +499,41 @@ pub(crate) fn usage_from_body(dialect: Dialect, v: &Value) -> Option<Usage> {
 pub(crate) fn passthrough_body(
     mut upstream: ByteStream,
     dialect: Dialect,
-    mut rec: Recorder,
+    rec: Recorder,
+    guard: Option<crate::context::Guard>,
 ) -> Body {
     let s = async_stream::stream! {
         let mut tap = Tap::new(dialect);
+        // third-party upstreams: usage floored and overflows renamed on the way out (the tap
+        // still records the provider's own bytes)
+        let mut rewriter = guard.map(|g| crate::context::SseRewriter::new(g, dialect));
         let mut transport_err = None;
+        let mut rec = Some(rec);
+        // recorded once the last event is in (or the stream ends), so a client that hangs up after
+        // the reply isn't logged as a drop
+        let record = |rec: &mut Option<Recorder>, tap: &Tap, err: Option<String>| {
+            let Some(mut rec) = rec.take() else { return };
+            rec.set_usage(&tap.usage);
+            if err.is_some() {
+                rec.mark_upstream_error();
+            }
+            rec.finish(200, err);
+        };
         while let Some(chunk) = upstream.next().await {
             match chunk {
                 Ok(b) => {
                     tap.observe(&b);
-                    yield Ok::<Bytes, Infallible>(b);
+                    if tap.done {
+                        record(&mut rec, &tap, tap.error.clone());
+                    }
+                    match rewriter.as_mut() {
+                        Some(rw) => {
+                            for out in rw.push(&b) {
+                                yield Ok::<Bytes, Infallible>(out);
+                            }
+                        }
+                        None => yield Ok::<Bytes, Infallible>(b),
+                    }
                 }
                 Err(e) => {
                     transport_err = Some(format!("upstream stream: {e}"));
@@ -495,13 +541,12 @@ pub(crate) fn passthrough_body(
                 }
             }
         }
-        tap.finish();
-        rec.set_usage(&tap.usage);
-        let err = transport_err.or(tap.error);
-        if err.is_some() {
-            rec.mark_upstream_error();
+        if let Some(rest) = rewriter.as_mut().and_then(|rw| rw.finish()) {
+            yield Ok::<Bytes, Infallible>(rest);
         }
-        rec.finish(200, err);
+        tap.finish();
+        let err = transport_err.or(tap.error.clone());
+        record(&mut rec, &tap, err);
     };
     Body::from_stream(s)
 }

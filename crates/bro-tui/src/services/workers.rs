@@ -579,7 +579,7 @@ pub(super) fn spawn_proxy(svc: &Services) {
     }
 }
 
-/// Push-to-talk to the orchestrator: hold the hotkey anywhere, speak, release; the transcript goes to Hugh.
+/// Push-to-talk sends the transcript to the orchestrator when the key is released.
 /// Only starts when an API key for transcription is set, so the hotkey is never taken for nothing.
 pub(super) fn spawn_voice(svc: &Services) {
     let svc = svc.clone();
@@ -594,7 +594,7 @@ pub(super) fn spawn_voice(svc: &Services) {
         svc.update(|st| st.voice.key_found = Some(key_found));
         if !key_found {
             // the hotkey stays free until there is something to transcribe with
-            svc.send(Event::Toast(Kind::Info, format!("voice is off: set {} to use push-to-talk with Hugh", s.api_key_env)));
+            svc.send(Event::Toast(Kind::Info, format!("Set {} to use push-to-talk.", s.api_key_env)));
             return;
         }
         let defaults = bro_voice::VoiceConfig::default();
@@ -634,8 +634,8 @@ pub(super) fn spawn_voice(svc: &Services) {
                         v_svc.send(Event::Toast(Kind::Info, if live { "listening…" } else { "listening… release to send to the orchestrator" }.into()));
                     }
                     bro_voice::VoiceEvent::Heard(text) => v_svc.send(Event::Toast(Kind::Info, format!("you: {text}"))),
-                    bro_voice::VoiceEvent::Said(text) => v_svc.send(Event::Toast(Kind::Info, format!("Hugh: {text}"))),
-                    // GPT-Live hands the words to Hugh; his answer goes back to be spoken
+                    bro_voice::VoiceEvent::Said(text) => v_svc.send(Event::Toast(Kind::Info, format!("Bro: {text}"))),
+                    // The orchestrator's answer goes back to the voice to be spoken.
                     bro_voice::VoiceEvent::Delegation { id, request } => {
                         if request.trim().is_empty() {
                             v_svc.voice_delegation_result(&id, "The words didn't come through; ask the user to say that again.");
@@ -648,7 +648,7 @@ pub(super) fn spawn_voice(svc: &Services) {
                         v_svc.orchestrator_send_voice(text, spoken_to.lock().take(), None);
                     }
                     bro_voice::VoiceEvent::Error(e) => v_svc.send(Event::Toast(Kind::Error, format!("voice: {e}"))),
-                    bro_voice::VoiceEvent::Level(_) | bro_voice::VoiceEvent::Transcribing | bro_voice::VoiceEvent::Cancelled => {}
+                    bro_voice::VoiceEvent::Level(_) | bro_voice::VoiceEvent::Partial(_) | bro_voice::VoiceEvent::Transcribing | bro_voice::VoiceEvent::Cancelled => {}
                 }),
             )
         });
@@ -740,8 +740,8 @@ pub(super) fn spawn_bridge(svc: &Services) {
                 bro_bridge::OrchestratorUpdate::Reply { text, tag: Some(id) } => o_svc.voice_delegation_result(&id, if text.trim().is_empty() { "Done." } else { text.trim() }),
                 bro_bridge::OrchestratorUpdate::Failed { message, tag: Some(id) } => o_svc.voice_delegation_result(&id, &format!("That didn't work: {message}")),
                 bro_bridge::OrchestratorUpdate::Step { summary, tag: Some(id) } => o_svc.voice_delegation_progress(&id, &summary),
-                bro_bridge::OrchestratorUpdate::Reply { text, tag: None } if !text.trim().is_empty() => o_svc.send(Event::Toast(Kind::Info, format!("Hugh: {}", super::brief(&text)))),
-                bro_bridge::OrchestratorUpdate::Failed { message, tag: None } => o_svc.send(Event::Toast(Kind::Error, format!("Hugh: {message}"))),
+                bro_bridge::OrchestratorUpdate::Reply { text, tag: None } if !text.trim().is_empty() => o_svc.send(Event::Toast(Kind::Info, format!("Orchestrator: {}", super::brief(&text)))),
+                bro_bridge::OrchestratorUpdate::Failed { message, tag: None } => o_svc.send(Event::Toast(Kind::Error, format!("Orchestrator: {message}"))),
                 _ => {}
             }))
         });

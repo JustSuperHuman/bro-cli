@@ -777,8 +777,7 @@ fn install(package: &Value) -> anyhow::Result<()> {
     let root = crate::paths::bro_dir()
         .join("jsh/installers")
         .join(uuid::Uuid::new_v4().to_string());
-    std::fs::create_dir_all(&root)?;
-    crate::creds::restrict_permissions(&root);
+    create_installer_dir(&root)?;
     let target = root.join(format!("JustConnect.{kind}"));
     let result = (|| {
         let response = crate::http::shared()
@@ -822,6 +821,19 @@ fn install(package: &Value) -> anyhow::Result<()> {
     result
 }
 
+fn create_installer_dir(root: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(root.parent().context("Missing installer directory.")?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        // Creating files inside a private directory needs the search bit.
+        std::fs::DirBuilder::new().mode(0o700).create(root)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(root)?;
+    Ok(())
+}
+
 #[cfg(windows)]
 fn launch_installer(path: &Path, _: &str, _: &Value) -> anyhow::Result<()> {
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
@@ -863,13 +875,35 @@ fn launch_installer(path: &Path, _: &str, _: &Value) -> anyhow::Result<()> {
 
 #[cfg(not(windows))]
 fn launch_installer(path: &Path, kind: &str, arguments: &Value) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    let mut cmd = std::process::Command::new("sudo");
+    let graphical = !std::io::stdin().is_terminal();
+    let mut cmd = if !graphical {
+        std::process::Command::new("/usr/bin/sudo")
+    } else if cfg!(target_os = "macos") {
+        // The script is constant. Pass the checked installer and its arguments as
+        // separate data, quoting each one before macOS asks for local consent.
+        let mut auth = std::process::Command::new("/usr/bin/osascript");
+        auth.args(["-e", r#"on run argv
+            set commandLine to ""
+            repeat with part in argv
+                set commandLine to commandLine & " " & quoted form of (contents of part)
+            end repeat
+            do shell script commandLine with administrator privileges
+        end run"#]);
+        auth
+    } else {
+        let mut auth = std::process::Command::new("/usr/bin/pkexec");
+        auth.arg("--disable-internal-agent");
+        auth
+    };
     if kind == "sh" {
         cmd.arg("/bin/bash");
     }
-    cmd.env_remove("DISPLAY").env_remove("XAUTHORITY");
+    if !graphical {
+        cmd.env_remove("DISPLAY").env_remove("XAUTHORITY");
+    }
     cmd.arg(path);
     for argument in arguments
         .as_array()
@@ -877,9 +911,9 @@ fn launch_installer(path: &Path, kind: &str, arguments: &Value) -> anyhow::Resul
     {
         cmd.arg(argument.as_str().context("Invalid installer argument.")?);
     }
-    let status = cmd.status()?;
+    let status = cmd.status().context("Could not open administrator approval. Run bro computers enable in a terminal on this computer.")?;
     if !status.success() {
-        bail!("JustConnect installation failed: {status}.");
+        bail!("JustConnect installation was cancelled or failed ({status}). You can retry with bro computers enable in a terminal.");
     }
     Ok(())
 }
@@ -887,6 +921,19 @@ fn launch_installer(path: &Path, kind: &str, arguments: &Value) -> anyhow::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn installer_directory_is_private_writable_and_never_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("installers").join("one");
+        create_installer_dir(&root).unwrap();
+        assert!(create_installer_dir(&root).is_err());
+        std::fs::write(root.join("file"), b"test").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(root).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+    }
     #[test]
     fn the_agent_alone_answers_for_its_computer() {
         let temp = tempfile::tempdir().unwrap();

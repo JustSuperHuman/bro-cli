@@ -68,6 +68,12 @@ enum ModelSource {
     Provider(String),
 }
 
+#[derive(Default)]
+struct FocusCatalog {
+    rows: Option<Arc<Vec<ModelChoice>>>,
+    codex: Option<&'static str>,
+}
+
 /// What `t` runs on, for the models it can switch to: its own login (through bro's proxy or not), proxy mode on
 /// its own family and the Claude pool give its agent's own models; the other family's logins give theirs (Claude
 /// Code on your ChatGPT logins switches between GPT models); an API provider gives its own.
@@ -82,9 +88,15 @@ fn model_source(t: &Term, listed: impl Fn(&str) -> bool) -> Option<ModelSource> 
         None => t.meta.profile.as_deref().filter(|p| p.contains(':') || *p == "pool" || listed(p)),
     }
     .filter(|p| !p.is_empty());
+    // A reattached tab may have lost its launch environment. Its transcript store
+    // still names the login that actually owns the session, including in proxy mode.
+    let codex_home = || t.config_home().or_else(|| {
+        let (kind @ (ProfileKind::CodexLocal | ProfileKind::CodexProfile), name) = parse_id(t.meta.store.as_deref()?)? else { return None };
+        Some(dir_for(kind, name))
+    }).unwrap_or_else(bro_core::paths::codex_local_dir);
     Some(match (harness, provider) {
         (Harness::Claude, None | Some(LOGINS_CLAUDE | "pool")) => ModelSource::Claude,
-        (Harness::Codex, None | Some(LOGINS_CODEX)) => ModelSource::Codex(t.config_home().unwrap_or_else(bro_core::paths::codex_local_dir)),
+        (Harness::Codex, None | Some(LOGINS_CODEX | "codex")) => ModelSource::Codex(codex_home()),
         (_, Some(LOGINS_CLAUDE | "pool")) => ModelSource::Claude,
         (_, Some(LOGINS_CODEX)) => ModelSource::Codex(bro_core::paths::codex_local_dir()),
         (_, Some(id)) => match parse_id(id) {
@@ -660,58 +672,46 @@ impl App {
         self.focus.drafts.get(&id).and_then(|d| d.change.as_ref()).is_some_and(|c| c.sent.is_none())
     }
 
-    /// The models `id` can switch to, by what it runs on (see [`model_source`]): Claude Code's; a Codex login's own
-    /// (read off this thread the first time they're wanted); or an API provider's, from bro's catalogue. Each
-    /// switches with the agent's own `/model`: bro's proxy sends a model of the family it talks to as asked. None
-    /// until they're read, and for a provider bro has no list of.
-    pub(crate) fn focus_models(&mut self, id: PaneId) -> Option<Arc<Vec<ModelChoice>>> {
-        let t = self.panes.get(&id)?.as_term_ref()?;
-        let svc = &self.svc;
-        match model_source(t, |p| svc.state().models.contains_key(p))? {
-            ModelSource::Claude => Some(self.claude_models()),
-            ModelSource::Codex(home) => {
-                // the demo and tests touch no login: Codex's usual models
+    /// The same snapshot supplies the choices, the level menu and the phone's refresh state.
+    fn focus_catalog(&self, id: PaneId, refresh: bool) -> FocusCatalog {
+        let Some(t) = self.panes.get(&id).and_then(|p| p.as_term_ref()) else { return FocusCatalog::default() };
+        let rows = match model_source(t, |p| self.svc.state().models.contains_key(p)) {
+            Some(ModelSource::Claude) => Some(self.claude_models()),
+            Some(ModelSource::Codex(home)) => {
                 let demo = self.svc.is_demo() || cfg!(test);
                 let home = if demo { PathBuf::new() } else { home };
-                if let Some(m) = self.focus.lists.lock().models.get(&home) {
-                    return Some(m.clone());
-                }
-                if demo {
-                    let m = Arc::new(bro_core::catalogue::codex_default_choices());
-                    self.focus.lists.lock().models.insert(home, m.clone());
-                    return Some(m);
-                }
-                let key = format!("models {}", home.display());
-                if self.focus.lists.lock().asking.insert(key.clone()) {
-                    let (lists, tx) = (self.focus.lists.clone(), self.tx.clone());
-                    std::thread::spawn(move || {
-                        let m = Arc::new(bro_core::catalogue::codex_choices(&home));
-                        let mut l = lists.lock();
-                        l.models.insert(home, m);
-                        l.asking.remove(&key);
-                        drop(l);
-                        let _ = tx.send(Event::Services);
-                    });
-                }
-                Some(Arc::new(bro_core::catalogue::codex_default_choices()))
+                let (rows, status) = crate::focus::codex::get(&self.focus.lists, &self.tx, home, refresh, demo);
+                return FocusCatalog { rows, codex: Some(status) };
             }
-            ModelSource::Provider(provider) => {
-                // the catalogue's list, made once per version of it (a provider can list hundreds)
-                let listed = self.svc.state().models.get(&provider).map_or(0, Vec::len);
-                if listed == 0 {
-                    return None;
-                }
-                if let Some((n, m)) = self.focus.lists.lock().providers.get(&provider)
-                    && *n == listed
-                {
-                    return Some(m.clone());
-                }
-                let rows = self.svc.state().models.get(&provider).cloned().unwrap_or_default();
-                let m = Arc::new(rows.into_iter().map(provider_choice).collect::<Vec<_>>());
-                self.focus.lists.lock().providers.insert(provider, (listed, m.clone()));
-                Some(m)
-            }
+            Some(ModelSource::Provider(provider)) => self.provider_choices(provider),
+            None => None,
+        };
+        FocusCatalog { rows, codex: None }
+    }
+
+    pub(crate) fn refresh_focus_models(&self, id: PaneId) {
+        self.focus_catalog(id, true);
+    }
+
+    pub(crate) fn focus_models(&self, id: PaneId) -> Option<Arc<Vec<ModelChoice>>> {
+        self.focus_catalog(id, false).rows
+    }
+
+    fn provider_choices(&self, provider: String) -> Option<Arc<Vec<ModelChoice>>> {
+        // the catalogue's list, made once per version of it (a provider can list hundreds)
+        let listed = self.svc.state().models.get(&provider).map_or(0, Vec::len);
+        if listed == 0 {
+            return None;
         }
+        if let Some((n, m)) = self.focus.lists.lock().providers.get(&provider)
+            && *n == listed
+        {
+            return Some(m.clone());
+        }
+        let rows = self.svc.state().models.get(&provider).cloned().unwrap_or_default();
+        let m = Arc::new(rows.into_iter().map(provider_choice).collect::<Vec<_>>());
+        self.focus.lists.lock().providers.insert(provider, (listed, m.clone()));
+        Some(m)
     }
 
     /// The models Claude Code switches between (`/model <id>`): the newest of each family in what Anthropic last
@@ -738,21 +738,26 @@ impl App {
         m
     }
 
-    /// The thinking levels `id` can pick from: its model's, else its agent's usual ones (Claude Code sends its
-    /// effort whatever the model, and bro's proxy carries it on; Codex on another family's model gets the levels
-    /// every model takes). With the model's own starting level.
-    pub(crate) fn focus_levels(&mut self, id: PaneId) -> Option<(Vec<Level>, Option<String>)> {
-        let harness = self.panes.get(&id)?.as_term_ref()?.meta.harness?;
-        let models = self.focus_models(id);
+    pub(crate) fn focus_levels(&self, id: PaneId) -> Option<(Vec<Level>, Option<String>)> {
         let (model, _) = self.focus_running_on(id);
-        if let Some(m) = models.as_ref().and_then(|ms| model.as_deref().and_then(|cur| ms.iter().find(|m| same_model(cur, m))))
-            && !m.levels.is_empty()
-        {
+        self.levels_for(id, &self.focus_catalog(id, false), model.as_deref())
+    }
+
+    fn levels_for(&self, id: PaneId, catalog: &FocusCatalog, model: Option<&str>) -> Option<(Vec<Level>, Option<String>)> {
+        let harness = self.panes.get(&id)?.as_term_ref()?.meta.harness?;
+        let choices = catalog.rows.as_deref().map(Vec::as_slice).unwrap_or_default();
+        let selected = model.and_then(|cur| choices.iter().find(|m| same_model(cur, m)));
+        // Until the first turn, Codex's recommended model supplies the choices. Never
+        // substitute another model's efforts for a known model missing from the list.
+        if harness == Harness::Codex && catalog.codex.is_some() {
+            let m = if model.is_none() { choices.first()? } else { selected? };
+            return (!m.levels.is_empty()).then(|| (m.levels.clone(), m.default_level.clone()));
+        }
+        if let Some(m) = selected.filter(|m| !m.levels.is_empty()) {
             return Some((m.levels.clone(), m.default_level.clone()));
         }
         match harness {
             Harness::Claude => self.claude_models().first().map(|m| (m.levels.clone(), None)),
-            Harness::Codex if model.is_none() => bro_core::catalogue::codex_default_choices().first().map(|m| (m.levels.clone(), m.default_level.clone())),
             _ => model.is_some().then(|| (["low", "medium", "high"].map(|l| Level { id: l.into(), detail: None }).to_vec(), None)),
         }
     }
@@ -894,7 +899,8 @@ impl App {
                     && !m.levels.is_empty()
                     && !effort.as_deref().is_some_and(|e| m.levels.iter().any(|l| l.id.eq_ignore_ascii_case(e)))
                 {
-                    change.effort = m.default_level.clone();
+                    change.effort = m.default_level.filter(|e| m.levels.iter().any(|l| l.id == *e))
+                        .or_else(|| m.levels.first().map(|l| l.id.clone()));
                 }
                 change.model = Some(row.id.clone());
                 format!("/model {}", row.id)
@@ -929,25 +935,41 @@ impl App {
         let said = self.focus_said(id);
         let items = self.focus_items(id);
         let busy = self.panes.get(&id).is_none_or(|p| p.busy());
-        let Some(d) = self.focus.drafts.get_mut(&id) else { return };
-        let Some(c) = d.change.clone() else { return };
+        let Some(c) = self.focus.drafts.get(&id).and_then(|d| d.change.clone()) else { return };
         if !change_matches(&c, &said) || c.sent.is_some_and(|n| items > n + 1) {
-            d.change = None;
+            self.focus.draft(id).change = None;
             return;
         }
         if c.sent.is_some() || busy {
             return;
         }
-        let (Some(model), effort) = (c.model.clone().or(said.0.clone()), c.effort.clone().or(said.1.clone())) else {
+        let (Some(model), mut effort) = (c.model.clone().or(said.0.clone()), c.effort.clone().or(said.1.clone())) else {
             return;
         };
         let version = self.panes.get(&id).and_then(|p| p.as_term_ref()).and_then(|t| t.insights()).and_then(|s| s.conversation).and_then(|c| c.version.clone());
         if !codex_takes_arguments(version.as_deref()) { return; }
-        let command = match effort {
+        // The startup model can differ from the recommendation. A catalog can also
+        // change while a turn is running. Never send an unsupported --reasoning value.
+        let catalog = self.focus_catalog(id, false);
+        if catalog.codex.is_some() {
+            let Some(rows) = catalog.rows else { return };
+            let Some(target) = rows.iter().find(|m| same_model(&model, m)) else {
+                self.focus.draft(id).change = None;
+                return;
+            };
+            if effort.as_ref().is_some_and(|e| !target.levels.iter().any(|l| l.id.eq_ignore_ascii_case(e))) {
+                if c.model.is_none() {
+                    self.focus.draft(id).change = None;
+                    return;
+                }
+                effort = target.default_level.clone().filter(|e| target.levels.iter().any(|l| l.id == *e));
+            }
+        }
+        let command = match &effort {
             Some(e) => format!("/model {model} --reasoning={e}"),
             None => format!("/model {model}"),
         };
-        d.change = Some(Change { sent: Some(items), was: said, ..c });
+        self.focus.draft(id).change = Some(Change { sent: Some(items), was: said, effort, ..c });
         if let Some(t) = self.panes.get_mut(&id).and_then(|p| p.as_term()) {
             t.type_command(&command);
         }

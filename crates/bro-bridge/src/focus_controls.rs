@@ -2,7 +2,7 @@
 
 use crate::{AppState, BridgeCommand, FocusControlChange};
 use crate::rest::api_error;
-use axum::{Json, extract::{Path, State}, http::StatusCode, response::{IntoResponse, Response}};
+use axum::{Json, extract::{Path, Query, State}, http::StatusCode, response::{IntoResponse, Response}};
 use serde_json::json;
 use std::time::Duration;
 
@@ -16,15 +16,21 @@ pub(crate) async fn quips() -> Response {
     }
 }
 
-pub(crate) async fn get(Path(id): Path<String>, State(state): State<AppState>) -> Response {
-    controls(&state, id, None).await
+#[derive(serde::Deserialize)]
+pub(crate) struct Options {
+    #[serde(default)]
+    refresh: bool,
+}
+
+pub(crate) async fn get(Path(id): Path<String>, State(state): State<AppState>, Query(options): Query<Options>) -> Response {
+    controls(&state, id, None, options.refresh).await
 }
 
 pub(crate) async fn set(Path(id): Path<String>, State(state): State<AppState>, Json(change): Json<FocusControlChange>) -> Response {
-    controls(&state, id, Some(change)).await
+    controls(&state, id, Some(change), false).await
 }
 
-async fn controls(state: &AppState, id: String, change: Option<FocusControlChange>) -> Response {
+async fn controls(state: &AppState, id: String, change: Option<FocusControlChange>, refresh: bool) -> Response {
     let Some(session) = state.summary(&id) else {
         return api_error(StatusCode::NOT_FOUND, "Unknown terminal session.");
     };
@@ -32,7 +38,7 @@ async fn controls(state: &AppState, id: String, change: Option<FocusControlChang
         return api_error(StatusCode::CONFLICT, "The session has exited.");
     }
     let (reply, answer) = tokio::sync::oneshot::channel();
-    state.send_command(BridgeCommand::FocusControls { id, change, reply });
+    state.send_command(BridgeCommand::FocusControls { id, change, refresh, reply });
     match tokio::time::timeout(Duration::from_secs(8), answer).await {
         Ok(Ok(Ok(body))) => Json(body).into_response(),
         Ok(Ok(Err(message))) => api_error(StatusCode::BAD_REQUEST, message),

@@ -20,7 +20,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -66,6 +66,8 @@ struct Ctx<'a> {
     chatgpt: bool,
     /// Request compression's memo entries, recorded once the request went upstream
     trim: Option<crate::trim::Commit>,
+    /// Third-party upstreams: the request's size and its model's window (see [`crate::context`])
+    guard: Option<crate::context::Guard>,
 }
 
 async fn run(
@@ -100,6 +102,17 @@ async fn run(
         rec.set_stream(stream);
         rec.set_model(&resolved.model);
     }
+    let mut json = json;
+    if inbound == Dialect::Responses && crate::context::applies(&route.upstream) {
+        dedupe_responses_tools(&mut json);
+        if matches!(&route.upstream, Upstream::OpenAiResponses { base_url, .. } if !base_url.to_lowercase().contains("api.openai.com")) {
+            custom_tool_history_as_functions(&mut json);
+        }
+    }
+    let guard = crate::context::Guard::new(&state.opts, route, inbound, &resolved.model, &json).await;
+    if let Some(g) = &guard {
+        g.preflight()?;
+    }
     let codex_auth = match &route.upstream {
         Upstream::ChatGptCodex { codex_home } => Some(state.codex_auth(codex_home, false).await?),
         _ => None,
@@ -117,12 +130,18 @@ async fn run(
         codex_auth,
         chatgpt,
         trim: trimmed.commit,
+        guard: guard.clone(),
     };
-    if inbound == route.upstream.dialect() {
+    let out = if inbound == route.upstream.dialect() {
         passthrough(ctx, json, slot).await
     } else {
         translated(ctx, json, slot).await
-    }
+    };
+    // a provider's own "too long" wording → the one the agent compacts on
+    out.map_err(|e| match &guard {
+        Some(g) => g.normalize(e),
+        None => e,
+    })
 }
 
 fn endpoint_for(d: Dialect) -> Endpoint {
@@ -150,6 +169,7 @@ async fn passthrough(
         codex_auth,
         chatgpt,
         trim,
+        guard,
         ..
     } = ctx;
     let obj = json.as_object_mut().expect("checked object");
@@ -235,21 +255,112 @@ async fn passthrough(
     if stream && resp.is_sse() {
         let rec = slot.take().expect("recorder");
         let headers = out_headers(&resp.headers);
-        let body = pipeline::passthrough_body(resp.body, inbound, rec);
+        let body = pipeline::passthrough_body(resp.body, inbound, rec, guard);
         return Ok(sse_response(body, account.as_deref(), headers));
     }
     let status = resp.status;
     let headers = out_headers(&resp.headers);
     let bytes = upstream::read_all(resp.body).await?;
     let rec = slot.take().expect("recorder");
+    let mut bytes = bytes;
     match serde_json::from_slice::<Value>(&bytes) {
-        Ok(v) => finish_json(rec, inbound, &v),
+        Ok(mut v) => {
+            finish_json(rec, inbound, &v);
+            // the agent sees at least what it sent; bro's records keep the provider's numbers
+            if let Some(g) = &guard
+                && g.floor_body(inbound, &mut v)
+            {
+                bytes = Bytes::from(serde_json::to_vec(&v).unwrap_or_default());
+            }
+        }
         Err(_) => rec.finish(status.as_u16(), None),
     }
     let mut out = (status, bytes).into_response();
     out.headers_mut().extend(headers);
     add_account(&mut out, account.as_deref());
     Ok(out)
+}
+
+/// Codex declares tools in `additional_tools` input items, and mid-turn it declares one again with
+/// a newer definition (`functions.exec`, its description now listing tools that connected since).
+/// Third-party Responses endpoints flatten namespaced tools into one list (`functions__exec`) and
+/// reject the request as defining it twice, so only the latest definition of each tool stays:
+/// earlier ones are dropped, and a declaration left empty goes.
+pub(crate) fn dedupe_responses_tools(json: &mut Value) {
+    fn key(ns: Option<&str>, t: &Value) -> Option<String> {
+        let name = t.get("name").and_then(Value::as_str)?;
+        Some(match ns {
+            Some(ns) => format!("{ns}__{name}"),
+            None => name.to_string(),
+        })
+    }
+    /// Count (`keep` None) or prune (`keep` the counts left) the tools in one list; true when the
+    /// list ends up empty.
+    fn visit(tools: &mut Vec<Value>, ns: Option<&str>, counts: &mut HashMap<String, usize>, prune: bool) -> bool {
+        tools.retain_mut(|t| {
+            if t.get("type").and_then(Value::as_str) == Some("namespace") {
+                let inner_ns = t.get("name").and_then(Value::as_str).map(str::to_string);
+                return match t.get_mut("tools").and_then(Value::as_array_mut) {
+                    Some(inner) => !visit(inner, inner_ns.as_deref(), counts, prune) || !prune,
+                    None => true,
+                };
+            }
+            let Some(k) = key(ns, t) else { return true };
+            let n = counts.entry(k).or_insert(0);
+            if !prune {
+                *n += 1;
+                return true;
+            }
+            *n -= 1;
+            *n == 0
+        });
+        tools.is_empty()
+    }
+    let mut counts = HashMap::new();
+    for prune in [false, true] {
+        if let Some(tools) = json.get_mut("tools").and_then(Value::as_array_mut) {
+            visit(tools, None, &mut counts, prune);
+        }
+        let Some(input) = json.get_mut("input").and_then(Value::as_array_mut) else { return };
+        if !counts.is_empty() && prune && counts.values().all(|n| *n <= 1) {
+            return;
+        }
+        input.retain_mut(|item| {
+            if item.get("type").and_then(Value::as_str) != Some("additional_tools") {
+                return true;
+            }
+            match item.get_mut("tools").and_then(Value::as_array_mut) {
+                Some(tools) => !visit(tools, None, &mut counts, prune) || !prune,
+                None => true,
+            }
+        });
+    }
+}
+
+/// Third-party Responses endpoints (OpenRouter, at least) accept custom tools and return
+/// `custom_tool_call`s, but silently drop `custom_tool_call` / `custom_tool_call_output` items from
+/// the history they forward. Codex's main tool (`exec`) is a custom tool, so the model never sees a
+/// result and runs the same step forever. Sent as the function call they become upstream (the raw
+/// input under `input`), the history reaches the model; replies are untouched.
+pub(crate) fn custom_tool_history_as_functions(json: &mut Value) {
+    let Some(input) = json.get_mut("input").and_then(Value::as_array_mut) else { return };
+    for item in input.iter_mut() {
+        let Some(obj) = item.as_object_mut() else { continue };
+        match obj.get("type").and_then(Value::as_str) {
+            Some("custom_tool_call") => {
+                let raw = obj.remove("input").unwrap_or(Value::String(String::new()));
+                let raw = raw.as_str().map(str::to_string).unwrap_or_else(|| raw.to_string());
+                obj.insert("type".into(), "function_call".into());
+                obj.insert("arguments".into(), json!({ "input": raw }).to_string().into());
+                obj.remove("id");
+            }
+            Some("custom_tool_call_output") => {
+                obj.insert("type".into(), "function_call_output".into());
+                obj.remove("id");
+            }
+            _ => {}
+        }
+    }
 }
 
 fn finish_json(mut rec: Recorder, dialect: Dialect, v: &Value) {
@@ -313,6 +424,7 @@ async fn translated(
         codex_auth,
         chatgpt,
         trim,
+        guard,
     } = ctx;
     let up = route.upstream.dialect();
     let claude_oauth = matches!(
@@ -434,6 +546,7 @@ async fn translated(
             state.reasoning.clone(),
         );
         let mut pipe = Pipeline::new(decoder, encoder);
+        pipe.guard = guard.clone();
         let is_sse = resp.is_sse() || up_stream;
         let mut body = resp.body;
         let pending = if is_sse {
@@ -450,12 +563,17 @@ async fn translated(
         return Ok(sse_response(out, account.as_deref(), HeaderMap::new()));
     }
 
-    let m = if resp.is_sse() || up_stream {
+    let mut m = if resp.is_sse() || up_stream {
         accumulate(up, resp, &client_model).await?
     } else {
         let bytes = upstream::read_all(resp.body).await?;
         decode_json(up, &bytes, &client_model)?
     };
+    // bro's records keep the provider's numbers; the agent sees at least what it sent
+    let reported = m.usage.clone();
+    if let Some(g) = &guard {
+        g.floor_usage(&mut m.usage);
+    }
     let out = match inbound {
         Dialect::Anthropic => {
             let mut m = m.clone();
@@ -467,7 +585,7 @@ async fn translated(
         Dialect::Gemini => unreachable!("Gemini is never inbound"),
     };
     let mut rec = slot.take().expect("recorder");
-    rec.set_usage(&m.usage);
+    rec.set_usage(&reported);
     rec.finish(200, None);
     Ok(json_response(StatusCode::OK, &out, account.as_deref()))
 }
@@ -590,4 +708,71 @@ fn sse_response(body: Body, account: Option<&str>, extra: HeaderMap) -> Response
     h.insert("x-accel-buffering", HeaderValue::from_static("no"));
     add_account(&mut r, account);
     r
+}
+
+#[cfg(test)]
+mod dedupe_tests {
+    use super::dedupe_responses_tools;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn custom_tool_history_goes_up_as_function_calls() {
+        let mut body = json!({ "input": [
+            { "type": "message", "role": "user", "content": "hi" },
+            { "type": "custom_tool_call", "id": "ctc_1", "status": "completed", "call_id": "c1", "name": "exec", "namespace": "functions", "input": "text(\"a\")" },
+            { "type": "custom_tool_call_output", "id": "ctco_1", "call_id": "c1", "output": [{ "type": "input_text", "text": "a" }] }
+        ] });
+        super::custom_tool_history_as_functions(&mut body);
+        let call = &body["input"][1];
+        assert_eq!(call["type"], "function_call");
+        assert_eq!(call["namespace"], "functions");
+        assert_eq!(call["call_id"], "c1");
+        assert!(call.get("id").is_none() && call.get("input").is_none());
+        let args: Value = serde_json::from_str(call["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args, json!({ "input": "text(\"a\")" }));
+        let out = &body["input"][2];
+        assert_eq!(out["type"], "function_call_output");
+        assert_eq!(out["output"][0]["text"], "a");
+        assert_eq!(body["input"][0]["type"], "message");
+    }
+
+    #[test]
+    fn codex_redeclaring_a_tool_mid_turn_keeps_the_latest() {
+        let exec = |d: &str| json!({ "type": "custom", "name": "exec", "description": d });
+        let mut body = json!({
+            "tools": [{ "type": "function", "name": "top" }],
+            "input": [
+                { "type": "additional_tools", "id": "at_1", "tools": [
+                    { "type": "namespace", "name": "functions", "tools": [exec("v1"), { "type": "function", "name": "wait" }] },
+                    { "type": "namespace", "name": "clock", "tools": [{ "type": "function", "name": "sleep" }] }
+                ] },
+                { "type": "message", "role": "user", "content": "hi" },
+                { "type": "custom_tool_call", "name": "exec", "namespace": "functions", "call_id": "c1", "input": "1" },
+                { "type": "additional_tools", "id": "at_2", "tools": [
+                    { "type": "namespace", "name": "functions", "tools": [exec("v2")] }
+                ] },
+                { "type": "additional_tools", "id": "at_3", "tools": [
+                    { "type": "namespace", "name": "functions", "tools": [exec("v3"), { "type": "function", "name": "fresh" }] },
+                    { "type": "function", "name": "top" }
+                ] }
+            ]
+        });
+        dedupe_responses_tools(&mut body);
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0]["tools"], json!([
+            { "type": "namespace", "name": "functions", "tools": [{ "type": "function", "name": "wait" }] },
+            { "type": "namespace", "name": "clock", "tools": [{ "type": "function", "name": "sleep" }] }
+        ]));
+        assert!(input.iter().all(|i| i["id"] != "at_2"), "a declaration left empty goes");
+        let at3 = input.iter().find(|i| i["id"] == "at_3").unwrap();
+        assert_eq!(at3["tools"][0]["tools"][0]["description"], "v3", "the newest definition stays");
+        assert_eq!(body["tools"], json!([]));
+        assert_eq!(input.len(), 4);
+
+        // nothing declared twice: untouched
+        let mut once = json!({ "input": [{ "type": "additional_tools", "tools": [{ "type": "namespace", "name": "f", "tools": [exec("a")] }] }] });
+        let before = once.clone();
+        dedupe_responses_tools(&mut once);
+        assert_eq!(once, before);
+    }
 }

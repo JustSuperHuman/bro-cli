@@ -96,9 +96,17 @@ pub(super) fn build(spec: &LaunchSpec, ctx: &LaunchCtx, r: &Resolved) -> anyhow:
         }
         Target::Provider(p, key) if p.mode == ProviderMode::Anthropic => {
             require_key(p, key)?;
-            cmd.set_env("ANTHROPIC_BASE_URL", p.base_url.clone().unwrap_or_default());
-            cmd.set_env("ANTHROPIC_AUTH_TOKEN", key.clone().unwrap_or_default());
-            cmd.set_env("ANTHROPIC_API_KEY", "");
+            if p.id == crate::jsh::PROVIDER_ID {
+                cmd.set_env("ANTHROPIC_BASE_URL", p.base_url.clone().unwrap_or_default());
+                cmd.set_env("ANTHROPIC_AUTH_TOKEN", key.clone().unwrap_or_default());
+                cmd.set_env("ANTHROPIC_API_KEY", "");
+            } else {
+                // Through bro-proxy unchanged: it counts what each request really holds when the
+                // provider reports too few tokens, names a context overflow the way Claude Code knows,
+                // and refuses a request past the model's window before sending it. Claude Code still
+                // treats the provider as the third party it is (no Claude-only features switched on).
+                wire_proxy(&mut cmd, &p.id, spec, ctx)?;
+            }
             if p.disable_1m_context {
                 cmd.set_env("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
             }
@@ -157,7 +165,17 @@ pub(super) fn build(spec: &LaunchSpec, ctx: &LaunchCtx, r: &Resolved) -> anyhow:
         if !m.to_lowercase().starts_with("claude") {
             let limits = crate::catalogue::KnownLimits::load().get(m, listed_limits(&r.target, m));
             let own_env = |var| matches!(&r.target, Target::Provider(p, _) if p.env.contains_key(var));
-            for (var, value) in [("CLAUDE_CODE_MAX_CONTEXT_TOKENS", limits.context), ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", limits.max_output)] {
+            // and compact early (see [`crate::catalogue::compact_limit`]): Claude Code compacts about
+            // 33k short of its auto-compact window, and takes no window under 100k
+            let compact_window = limits
+                .context
+                .map(|c| (crate::catalogue::compact_limit(c) + CLAUDE_COMPACT_BUFFER).min(c))
+                .filter(|w| *w >= 100_000);
+            for (var, value) in [
+                ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", limits.context),
+                ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", limits.max_output),
+                ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", compact_window),
+            ] {
                 if let Some(v) = value
                     && !own_env(var)
                 {
@@ -425,6 +443,9 @@ fn bro_mod(cmd: &mut CommandSpec, args: &mut Vec<String>, ctx: &LaunchCtx, profi
     cmd.set_env("BRO_VERSION", env!("CARGO_PKG_VERSION"));
     settings.launch_settings()
 }
+
+/// How far short of `CLAUDE_CODE_AUTO_COMPACT_WINDOW` Claude Code compacts (its summary's output and buffer).
+const CLAUDE_COMPACT_BUFFER: u64 = 33_000;
 
 /// What the backend itself lists for `model`: the provider's catalogue, a Gemini sign-in's, or the
 /// models a ChatGPT login reports to Codex.

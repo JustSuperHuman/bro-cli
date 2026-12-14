@@ -70,12 +70,14 @@ Desktop: `mood_of`, `thinking`, `doing`, `header_status` in `gui/focus/mod.rs`, 
 - Captions: "Sending…", "Waiting for the agent…", "Queued · waiting for the agent", "Not sent · check the terminal".
 - Pictures hold their place in the text with an invisible token (U+E0100–E01EF); deleting the token moves the picture to the end.
 - `/` lists the agent's commands. Commands that open their own screen (`opens_screen`) show the terminal while in use.
+- On the phone, type `/` or tap the slash beside the draft. Recent commands in this folder come first. Tap a command to insert it, add any arguments, then tap Send. In an empty chat draft or a bare slash query, the built-in `/model` and `/effort` open the pickers. Hold either to insert it as text.
 - `:` lists the Quips that match, then **New…** (`gui/focus/quips.rs`). New… opens the Quip editor with the typed shortcut filled in; saving puts the new Quip in the draft where the query was, and Esc goes back to the draft. With nothing matching, New… is click-only so Enter still sends.
 - Up on an empty box recalls earlier messages. Esc on an empty box stops a working agent.
 
 ## Desktop dictation
 
-- In a Focus View reply box, the microphone or Ctrl+Shift+D (Command+Shift+D on macOS) starts dictation. If transcription is off, Bro opens the Composer dictation settings.
+- In a Focus View reply box, the microphone or Ctrl+Shift+D (Command+Shift+D on macOS) starts dictation. If dictation is off, Bro opens Settings → Voice at **Dictate with OpenAI**.
+- The voice controls show a timer, microphone levels, Cancel, and Finish in one pill. With **Transcribe while recording** enabled, Bro streams audio to OpenAI and previews the transcript above the draft. A lost realtime connection falls back to transcribing the completed recording.
 - Finish inserts text at the caret or over the selection captured at the start. Bro keeps attachments added during recording and inserts after the selection if the draft changed.
 - Escape or Cancel discards the take. Send finishes the take and sends the combined draft after insertion. If a choice appears before then, the text stays in the draft.
 - The recording belongs to the original session. Closing that session or turning off transcription cancels it. Dictation and optional cleanup run in the desktop app with the configured OpenAI key.
@@ -86,19 +88,38 @@ Desktop: `mood_of`, `thinking`, `doing`, `header_status` in `gui/focus/mod.rs`, 
 - When one chat fills the workspace, its working folder and Git branch sit beside the chat title in the session header, on the same row as the session controls. The breadcrumb trail shortens from the middle as space runs out.
 - Hover the trail for the full path. Clicking it opens the working folder when Bro can resolve it.
 - The session header can open Focus View or return to the terminal. Split chats and headers with too little room keep the folder line inside the conversation.
+- On desktop, clicking the branch in the header or conversation opens the branch and worktree picker. The Git button and Ctrl+Shift+G open the changes panel. It uses the session’s launch folder and keeps linked worktrees separate. Live Git status supplies the focused session’s branch once available.
+- While the Git panel has the keyboard, text and paste go to its active field and the conversation caret stays hidden. Click the conversation to return to the draft. A Git confirmation stays with its checkout and is dismissed when you switch to another checkout.
+- In the desktop Git panel, a blank commit message asks Bro’s subscription proxy for a draft based on the staged changes. The confirmation shows the draft before any commit, push or pull request. **Edit** returns it to the message field. Shift+Enter adds a line. Closing the panel or changing checkouts dismisses a pending draft.
+
+## Desktop pane sizing
+
+- Ctrl+click the header, conversation, or reply box to grow the session. Ctrl+click it again to restore the layout, or Ctrl+click another session to grow that one. Ctrl+click on a conversation link still opens the link.
+
+## Desktop search
+
+- Ctrl+F (or Command+F on macOS) finds literal text in the active desktop pane, ignoring case. Enter and Shift+Enter move between matches and wrap around. Escape closes search.
+- Focus View searches the full retained conversation, including earlier items and collapsed messages, code and tool steps. Finding an earlier match loads it into view. In a subagent's conversation, search uses that conversation's history.
+- The terminal searches the screen and its retained scrollback, up to 10,000 lines. It searches a snapshot in the background and refreshes it as output changes.
 
 ## Choices
 
 - Read from the live terminal screen, not the transcript: `bro_core::terminal_prompt::choice` (numbered single-select). Other interactive forms stay in the terminal.
+- Desktop reuses the live rows and prompt checks until the session receives output or resizes. Scrolling through history leaves the live prompt alone. Bro checks the live screen again before sending a choice or opening queued questions.
 - Desktop draws the options as buttons; keys go to the session's own menu. Phone gets the same choice from `crates/bro-bridge/src/prompt.rs` (plus `prompt/codex.rs`).
 - A visible choice takes priority over the reply box; the draft is kept and never sent into a choice.
+- When a phone or web client starts Codex in a folder it selected, Bro accepts the folder access prompt during startup. Codex saves the trust decision.
+
+- The phone’s **Browser needs you** banner opens the pending request for that chat and keeps the original browser tab through reconnects. **Return control** lets you finish from the banner without opening a viewer. Bro checks the tab and request IDs before dismissing it. An active viewer on another screen keeps control.
 
 ## Model and thinking
 
 - Shown from the transcript's `model` and `effort`. A picked change shows at once and is typed into the session when it is free.
 - Claude: `/model`, `/effort`. Codex: `/model <model> --reasoning=<level>` when its turn ends, 0.165+ only.
 - Model list depends on what the session was launched on (`model_source` in `app/focus.rs`).
-- Claude's list is the newest model of each family Anthropic lists for your Claude login (`GET /v1/models`, cached in `~/.bro/claude-models.cache.json`, asked again after 3 hours; `catalogue::claude_choices_from`). A new model shows on desktop and phone without an update; bro's own list stands in until it has asked. Codex's comes from the login's `models_cache.json`.
+- Claude's list is the newest model of each family Anthropic lists for your Claude login (`GET /v1/models`, cached in `~/.bro/claude-models.cache.json`, asked again after 3 hours; `catalogue::claude_choices_from`). A new model shows on desktop and phone without an update. Bro's own list stands in until it has asked.
+- Codex uses the session login's `models_cache.json` while Bro asks that login's app server for `model/list`. Bro checks for cache changes every 10 seconds while in use and queries Codex every 15 minutes or on refresh. A failed refresh keeps the last good list. Thinking shows the selected model's own levels and default. Before the first turn it uses Codex's recommended model.
+- The phone can request `GET /api/sessions/{id}/focus-controls?refresh=true`. The response includes `defaultModel` and `catalogState` (loading, refreshing, ready, stale or unavailable for a Codex login). Model changes use a supported level on the new model.
 - Phone: `GET/POST /api/sessions/{id}/focus-controls` → `app/focus/remote.rs`. Refused while a choice is showing.
 
 ## Subagents and background tasks
@@ -111,11 +132,16 @@ Desktop: `mood_of`, `thinking`, `doing`, `header_status` in `gui/focus/mod.rs`, 
 
 ## Media, apps and links
 
+- On the phone, the paperclip opens Photos, Files and clipboard images. With Photos access, a fresh screenshot offers **Add** and a separate dismiss action. No picture leaves the phone until selected. A failed upload stays with its draft for retry or removal. Send waits until every attachment is ready.
+- The bridge streams uploads to disk under its own filenames (32 MB per image, 512 MB per video). In chat, images go into the CLI as before. Videos travel as quoted host paths with the caption so agents can use file tools. The phone displays these paths as playable attachments in the conversation. In a raw terminal, attaching inserts the path without pressing Enter.
+
 - Pictures in messages and steps show as thumbnails; sound files show a card with waveform (`gui/focus/sound.rs`, `SoundCard.tsx`, `/api/sessions/{id}/waveform`).
 - MCP Apps: a result naming a page (`_meta.ui.resourceUri` or `openai/outputTemplate`) renders that page under its step. Phone loads it from `/api/sessions/{id}/apps/{call}`. Not on Linux.
 - Links and file paths open as in the terminal; a step about a file opens it at its line.
+
 - The desktop conversation menu shows **Copy** when text is selected, **Paste**, and **Fork conversation** for the main conversation. Use the arrow keys and Enter to pick an action, or Esc to close the menu.
 - **Fork conversation** is also in the session header and tab menus. Once Bro has loaded the history, it opens a new tab with a copy of the current Claude Code or Codex conversation. The original session keeps running.
+- Right-click an agent session header, tab, or main conversation to set up or manage its Watchdog. An active Watchdog also offers Wake now when available and Pause or Resume.
 - Desktop imported T3 themes use `messageSurface`/`messageForeground` for sent bubbles and
   `codeBackground`/`codeForeground` for code; terminal colors remain separate. Other themes keep the existing
   colors. Embedded browser CSS is retained on export but is never executed by the native renderer. The bundled
@@ -125,6 +151,12 @@ Desktop: `mood_of`, `thinking`, `doing`, `header_status` in `gui/focus/mod.rs`, 
 - The floating theme editor previews unsaved palettes across the app. Its semantic inspector can target sent
   bubbles and code blocks without activating their links. A focused editor field takes typing/paste and hides
   the reply box's caret; Cancel restores the starting theme. These editor controls are desktop-only.
+
+## Markdown replies
+
+- Desktop and phone render CommonMark in native views. Reply prose and headings use the interface font. Code and tables keep the monospaced font. Hard line breaks, nested emphasis, reference links, ordered and task lists, block quotes, GitHub callouts, and aligned table columns keep their meaning.
+- A Markdown file link keeps the agent’s label and opens the destination at its line. Markup stays inert. Code fences preserve their text and use the file viewer’s syntax colors. The phone can copy a whole code block or show more lines without leaving the reply.
+- Source transcripts stay intact. Desktop uses `gui/focus/markdown.rs` to adapt the parser and caches syntax colors for recently visible fences. The phone uses `src/lib/markdown.ts` for replies and file previews, keeps the source lines for file navigation, and reuses views for unchanged reply blocks as new text arrives.
 
 ## Wire contract (phone and web)
 

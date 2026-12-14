@@ -51,6 +51,7 @@ mod recents;
 mod rune;
 mod services;
 mod sidebar;
+mod session_list;
 mod team_board;
 mod skin;
 mod skills_cmd;

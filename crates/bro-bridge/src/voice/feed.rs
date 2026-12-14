@@ -3,7 +3,7 @@
 //! One watcher runs while any call is up. It diffs the session registry (agent activity is detected
 //! by the bridge itself, so this works whatever bro's insight settings are) and turns transitions
 //! into [`Notice`]s: an agent finished a turn, an agent needs the user, a session opened or closed.
-//! Hugh's answers to a call's `ask_orchestrator` come back through the orchestrator's update sink,
+//! Replies to a call's `ask_orchestrator` come back through the orchestrator's update sink,
 //! addressed to that call. Each call decides what to say out loud ([`Notice::speak_for`]).
 
 use super::{Announce, Call, Input, brain};
@@ -120,8 +120,8 @@ pub(crate) fn ensure_running(app: &AppState) {
 
 fn orchestrator_update(app: &AppState, update: OrchestratorUpdate) {
     let (tag, notice) = match update {
-        OrchestratorUpdate::Reply { text, tag } => (tag, Some(format!("Hugh answered: {}", brain::clip(&text, 1200)))),
-        OrchestratorUpdate::Failed { message, tag } => (tag, Some(format!("Hugh couldn't finish: {}", brain::clip(&message, 400)))),
+        OrchestratorUpdate::Reply { text, tag } => (tag, Some(format!("Orchestrator reply: {}", brain::clip(&text, 1200)))),
+        OrchestratorUpdate::Failed { message, tag } => (tag, Some(format!("The orchestrator couldn't finish: {}", brain::clip(&message, 400)))),
         OrchestratorUpdate::Step { summary, tag } => {
             if let Some(call) = tag.as_deref().and_then(|tag| call_for_tag(app, tag)) {
                 super::publish(app, &call.id, serde_json::json!({"event":"progress","text":summary}));

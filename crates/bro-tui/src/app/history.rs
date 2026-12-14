@@ -1,6 +1,6 @@
 //! Back/forward through what you looked at, like a browser: the mouse's back/forward buttons (and a keyboard's
-//! browser keys) step through recently focused sessions, the grids you tiled (every session, or one project's)
-//! and the new-session screen. A full-screen (zoomed) view stays full screen while you step; in your own stack
+//! browser keys) step through recently focused sessions, the grids you tiled (every session, or one project's),
+//! the list of every session and the new-session screen. A full-screen (zoomed) view stays full screen while you step; in your own stack
 //! of sessions only the stacked ones are stepped through.
 
 use super::App;
@@ -18,6 +18,8 @@ pub(crate) enum Seen {
     Grid(Option<String>, PaneId),
     /// the new-session screen
     NewSession,
+    /// the list of every session
+    SessionList,
 }
 
 #[derive(Default)]
@@ -64,6 +66,9 @@ impl App {
         if matches!(self.overlay, Overlay::Launcher(_)) {
             return Some(Seen::NewSession);
         }
+        if self.session_list_open() {
+            return Some(Seen::SessionList);
+        }
         let focus = self.focused()?;
         Some(if self.tile_all { Seen::Grid(self.tile_project.clone(), focus) } else { Seen::Pane(focus) })
     }
@@ -86,7 +91,7 @@ impl App {
     /// The mouse's back (`true`) or forward button.
     pub(crate) fn navigate(&mut self, back: bool) {
         // other overlays (a file preview, the palette…) close first, like a dialog in a browser
-        if self.overlay.is_open() && !matches!(self.overlay, Overlay::Launcher(_)) {
+        if self.overlay.is_open() && !self.overlay.fills_body() {
             self.overlay = Overlay::None;
             return;
         }
@@ -95,6 +100,7 @@ impl App {
         let stacked = self.stacked() && !self.stack_zoom && !self.tile_all;
         let ok = |seen: &Seen| match seen {
             Seen::NewSession => true,
+            Seen::SessionList => !stacked && self.panes.values().any(|p| p.is_terminal()),
             Seen::Pane(id) => self.panes.contains_key(id) && (!stacked || self.stack.contains(id)),
             Seen::Grid(_, id) => self.panes.contains_key(id) && !stacked,
         };
@@ -102,8 +108,12 @@ impl App {
         self.history.at = i;
         match self.history.entries[i].clone() {
             Seen::NewSession => self.open_launcher(None, Place::Tab),
+            Seen::SessionList => {
+                self.overlay = Overlay::None;
+                self.open_session_list();
+            }
             Seen::Grid(project, id) => {
-                if matches!(self.overlay, Overlay::Launcher(_)) {
+                if self.overlay.fills_body() {
                     self.overlay = Overlay::None;
                 }
                 self.leave_sidebar();
@@ -121,7 +131,7 @@ impl App {
             }
             Seen::Pane(id) => {
                 let full = self.full_screen();
-                if matches!(self.overlay, Overlay::Launcher(_)) {
+                if self.overlay.fills_body() {
                     self.overlay = Overlay::None;
                 }
                 self.leave_sidebar();

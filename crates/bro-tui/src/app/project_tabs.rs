@@ -39,6 +39,8 @@ const TAB_MIN: u16 = 14;
 const MORE_W: u16 = 6;
 /// The most of the strip the project's name, its heading, takes.
 const HEAD_NAME: usize = 20;
+/// The way back to the list of every session, before the tabs of a session opened from it.
+const BACK: &str = " ← All ";
 /// A trackpad's burst of wheel events switches one tab.
 const WHEEL_GAP: Duration = Duration::from_millis(150);
 
@@ -200,9 +202,9 @@ pub(crate) fn stack_rows(widths: &[f32], first_room: f32, room: f32, gap: f32, m
 
 impl App {
     /// Something is open and the tabs list a project's sessions or the orchestrators: the strip shows. Every
-    /// session (their grid) has none: the sidebar's All sessions is all the heading it needs.
+    /// session (their grid, their list) has none: the sidebar's All sessions is all the heading it needs.
     pub(super) fn strip_on(&self) -> bool {
-        !self.tabs.is_empty() && self.scope != StripTab::All
+        !self.tabs.is_empty() && self.scope != StripTab::All && !self.session_list_open()
     }
 
     /// Projects with running sessions, in sidebar order, with the order and names the phone / web gave them.
@@ -405,14 +407,9 @@ impl App {
         }
     }
 
-    /// The session counter under usage: every session, tiled (All); a lone one on its own; with none, the launcher.
+    /// The session counter under usage: every session, as a list; with none, the launcher.
     pub(crate) fn show_every_session(&mut self) {
-        let mut ids = self.panes.iter().filter(|(_, p)| p.is_terminal()).map(|(id, _)| *id);
-        match (ids.next(), ids.next()) {
-            (None, _) => self.open_launcher(None, Place::Tab),
-            (Some(id), None) => self.go_session(id),
-            _ => self.show_tab(StripTab::All),
-        }
+        self.open_session_list();
     }
 
     /// A click (or ⏎) on a tab of the strip: a session's shows it on its own; All tiles the scope, and again goes
@@ -603,6 +600,12 @@ impl App {
             }
         }
         let end = end.saturating_sub(1);
+        // opened from the list of every session: the way back to it, before everything
+        let back = (self.list_back() && end > r.x + 30).then(|| Rect { x: r.x, width: ui::width(BACK) as u16, ..r });
+        let r = match back {
+            Some(b) => Rect { x: b.right() + 1, width: r.right().saturating_sub(b.right() + 1), ..r },
+            None => r,
+        };
         // what the tabs list first, then a rule
         let heading = self.scope_heading().map(|(name, project)| {
             let text = match &project {
@@ -624,7 +627,7 @@ impl App {
             Some((b, _)) => (end.saturating_sub(b.right()) >= 3).then_some(b.right() + 3),
             None => (end > x0).then_some(x0),
         };
-        Ends { plus, minimized, end, heading, grid, start }
+        Ends { plus, minimized, end, back, heading, grid, start }
     }
 
     /// Where the session tabs go, from column `start` of the strip's first row `r` to `end` (and the full width of
@@ -750,6 +753,12 @@ impl App {
             self.side_hits.push((*b, SideHit::Strip(StripHit::Minimized)));
         }
 
+        // back to the list this session was opened from
+        if let Some(b) = ends.back {
+            let style = if b.contains(hover) { ui::band_style(t.accent, false, &t).add_modifier(Modifier::BOLD) } else { ui::bold_accent(&t) };
+            ui::line(f, b, vec![Span::styled(BACK, style)]);
+            self.side_hits.push((b, SideHit::Sessions));
+        }
         // what the tabs list: the project's name in its colour (the orchestrators' ★ in gold), then a rule
         if let Some((b, text, color)) = &ends.heading
             && b.width > 0
@@ -876,6 +885,8 @@ struct Ends {
     minimized: Option<(Rect, String)>,
     /// where the tabs stop on the first row
     end: u16,
+    /// the way back to the list of every session, when the session on screen was opened from it
+    back: Option<Rect>,
     /// what the tabs list (the project, or the orchestrators): where, its label, its colour
     heading: Option<(Rect, String, Color)>,
     /// the scope's All, once it has two sessions: where, and its label

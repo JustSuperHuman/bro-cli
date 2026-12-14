@@ -41,6 +41,10 @@ impl App {
             self.toast(Kind::Info, "focus an agent session first: a watchdog keeps one session going");
             return;
         };
+        self.open_watchdog_for(id);
+    }
+
+    pub(crate) fn open_watchdog_for(&mut self, id: PaneId) {
         let Some(t) = self.panes.get(&id).and_then(|p| p.as_term_ref()).filter(|t| t.meta.harness.is_some()) else {
             self.toast(Kind::Info, "watchdogs watch agent sessions: focus a Claude or Codex session and try again");
             return;
@@ -104,10 +108,7 @@ impl App {
                 self.toast(Kind::Info, format!("{name} · watchdog plan saved · the next reviewer works from it"));
             }
             Out::Wake => self.wake_watchdog(pane, "the user asked for a review now".into(), true),
-            Out::Pause(paused) => {
-                self.svc.watchdog_pause(&sid, paused);
-                self.toast(Kind::Info, if paused { format!("{name} · watchdog paused") } else { format!("{name} · watchdog watching again") });
-            }
+            Out::Pause(paused) => self.set_watchdog_paused(pane, paused),
             Out::Stop => {
                 self.svc.watchdog_stop(&sid);
                 self.watch.remove(&pane);
@@ -115,6 +116,17 @@ impl App {
                 self.toast(Kind::Info, format!("{name} · watchdog stopped · the session carries on as it is"));
             }
         }
+    }
+
+    pub(crate) fn set_watchdog_paused(&mut self, pane: PaneId, paused: bool) {
+        let Some(term) = self.panes.get(&pane).and_then(|p| p.as_term_ref()) else { return };
+        let sid = &term.meta.sid;
+        if self.svc.watchdog(sid).is_none_or(|dog| dog.paused == paused) {
+            return;
+        }
+        let name = self.watched_name(pane);
+        self.svc.watchdog_pause(sid, paused);
+        self.toast(Kind::Info, if paused { format!("{name} · watchdog paused") } else { format!("{name} · watchdog watching again") });
     }
 
     pub(super) fn watchdog_prompt_key(&mut self, k: KeyEvent) {

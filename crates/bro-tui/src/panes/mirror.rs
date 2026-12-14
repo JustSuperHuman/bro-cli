@@ -48,6 +48,7 @@ pub fn active() -> bool {
 pub enum Request {
     /// show or hide the media panel
     MediaPanel,
+    GitPanel,
 }
 
 static REQUESTS: std::sync::Mutex<Vec<Request>> = std::sync::Mutex::new(Vec::new());

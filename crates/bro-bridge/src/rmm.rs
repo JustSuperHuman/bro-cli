@@ -835,8 +835,29 @@ pub(crate) fn paired_request(headers: &HeaderMap, uri: &Uri, token: &str) -> boo
     true
 }
 
-async fn status(State(state): State<AppState>) -> Json<Status> {
-    Json(state.rmm.status())
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PhoneStatus {
+    #[serde(flatten)]
+    status: Status,
+    platform: &'static str,
+    input_blocked: bool,
+    // A lookup hint only. A paired phone never gets an account ticket here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_computer_id: Option<String>,
+}
+
+fn phone_status(status: Status, connection: bro_core::justconnect::Connection) -> PhoneStatus {
+    PhoneStatus {
+        platform: std::env::consts::OS,
+        input_blocked: status.enabled && status.active_viewers > 0 && package::input_blocked(),
+        system_computer_id: (!status.read_only && connection.managed()).then_some(connection.computer_id),
+        status,
+    }
+}
+
+async fn status(State(state): State<AppState>) -> Json<PhoneStatus> {
+    Json(phone_status(state.rmm.status(), bro_core::justconnect::load()))
 }
 
 #[derive(Deserialize)]
@@ -1252,6 +1273,33 @@ mod tests {
         assert!(mac.contains(&"--display=2".to_string()) && has(&mac, "--max-capture-pixels") && !has(&mac, "--max-capture-width"));
         // Linux streams $DISPLAY: no display index
         assert!(!has(&host_args_for("linux", 1, 2), "--display"));
+    }
+
+    #[test]
+    fn system_desktop_is_a_hint_only_for_managed_computers() {
+        let root = tempfile::tempdir().unwrap();
+        let rmm = Rmm::new(root.path().to_owned());
+        let mut status = rmm.status();
+        status.read_only = false;
+        let mut account = bro_core::justconnect::Connection {
+            computer_id: "ce8fe7bf-ff9b-41f2-8cf2-5dec3a53640e".into(),
+            enabled: true, sessions_only: true, ..Default::default()
+        };
+        let body = |s: &Status, c: &bro_core::justconnect::Connection| {
+            serde_json::to_value(phone_status(s.clone(), c.clone())).unwrap()
+        };
+        assert!(body(&status, &account).get("systemComputerId").is_none());
+        account.sessions_only = false;
+        let json = body(&status, &account);
+        assert_eq!(json["systemComputerId"], account.computer_id);
+        assert_eq!(json["inputBlocked"], false);
+        assert_eq!(json["phase"], "disabled");
+        assert!(json.get("accountId").is_none());
+        status.read_only = true;
+        assert!(body(&status, &account).get("systemComputerId").is_none());
+        status.read_only = false;
+        account.enabled = false;
+        assert!(body(&status, &account).get("systemComputerId").is_none());
     }
 
     #[test]

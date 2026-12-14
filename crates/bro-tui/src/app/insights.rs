@@ -286,6 +286,11 @@ impl App {
         }
     }
 
+    /// How long pane `id`'s agent has been in the state it's in (working, waiting on you, idle), in seconds.
+    pub(crate) fn state_secs(&self, id: PaneId) -> Option<u64> {
+        self.tracks.get(&id).map(|t| Instant::now().saturating_duration_since(t.since).as_secs())
+    }
+
     /// The reason and recap text for pane `id` right now (toasts).
     pub(crate) fn pane_view(&self, id: PaneId) -> Option<View> {
         let p = self.panes.get(&id)?;

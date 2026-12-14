@@ -91,6 +91,26 @@ pub async fn mock_handler(
             json!({"error": {"message": "Rate limit reached for requests", "type": "requests", "code": "rate_limit_exceeded"}}),
         );
     }
+    if path.starts_with("/overflow/") {
+        // OpenRouter's wording, numeric code and all
+        return json_resp(
+            400,
+            json!({"error": {"message": "This endpoint's maximum context length is 1048576 tokens. However, you requested about 1052296 tokens (1047087 of text input, 5209 of tool input). Please reduce the length of the input, or use the context-compression plugin to compress your prompt automatically.", "code": 400, "metadata": {"provider_name": null}}}),
+        );
+    }
+    if path.starts_with("/lingers/") {
+        // the reply finishes, then the connection stays open a while (as OpenRouter's can)
+        let done = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_l\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":321,\"output_tokens\":7,\"total_tokens\":328}}}\n\n";
+        let body = futures_util::StreamExt::chain(futures_util::stream::once(async move { Ok::<_, std::convert::Infallible>(Bytes::from(done)) }),
+            futures_util::StreamExt::boxed(futures_util::stream::once(async {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok(Bytes::new())
+            })));
+        return Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from_stream(body))
+            .unwrap();
+    }
     if path.starts_with("/err529/") {
         return json_resp(
             529,
@@ -245,6 +265,8 @@ pub async fn env_with(token: Option<&str>) -> Env {
                 project: "proj-7".into(),
             })
         })),
+        context_window: Some(Arc::new(|model: &str| (model == "small/ctx").then_some(8_192))),
+        learn_context_window: Some(Arc::new(|_: &str, _| {})),
         keepalive: Duration::from_secs(15),
         ..ProxyOptions::default()
     };

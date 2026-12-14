@@ -109,6 +109,32 @@ fn model_catalog(p: &crate::providers::Provider, launched: Option<&str>, home: &
     Some(path)
 }
 
+/// `-c model_auto_compact_token_limit=…` for a provider model whose window bro knows (its catalogue,
+/// OpenRouter's, or the provider's own `model_context_window`): Codex compacts at
+/// [`crate::catalogue::compact_limit`] instead of near the very end of the window, leaving room
+/// for tokenizers that count differently and one big tool output. A provider's own setting wins
+/// (its overrides come after).
+/// ChatGPT apps (`codex_apps`: about 180 connector tools, some 90k tokens) ride along on every
+/// request once Codex is signed in to ChatGPT. On another provider's model they only eat its window,
+/// so provider sessions start without them; a provider's `codex` settings or your own `-c` can turn
+/// them back on.
+fn no_chatgpt_apps() -> [String; 2] {
+    ["-c".into(), "features.apps=false".into()]
+}
+
+fn compact_args(p: &crate::providers::Provider, model: Option<&str>) -> Vec<String> {
+    let model = model.filter(|m| !m.is_empty());
+    let known = model.and_then(|m| crate::catalogue::KnownLimits::load().get(m, p.model(m).map(Into::into)).context);
+    let stated = || match p.extra.get("codex").and_then(|c| c.get("model_context_window")) {
+        Some(serde_json::Value::Number(n)) => n.as_u64(),
+        _ => None,
+    };
+    match known.or_else(stated) {
+        Some(context) => vec!["-c".into(), format!("model_auto_compact_token_limit={}", crate::catalogue::compact_limit(context))],
+        None => vec![],
+    }
+}
+
 /// TOML-quote a value so codex parses it as a string.
 fn toml_str(v: &str) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\""))
@@ -165,18 +191,20 @@ pub(super) fn build(spec: &LaunchSpec, ctx: &LaunchCtx, r: &Resolved) -> anyhow:
             login.map(|p| p.name.clone()).unwrap_or_else(|| "local".into())
         }
         Target::Provider(p, key) => match p.responses_base() {
-            Some(base) => {
+            Some(_) => {
                 require_key(p, key)?;
-                provider = provider_args(p.display_name(), &base, key.is_some());
+                // Through bro-proxy unchanged (see `RESPONSES_SUFFIX`): it counts what each request really
+                // holds when the provider reports too few tokens, names a context overflow the way Codex
+                // knows, and refuses a request past the model's window before sending it.
+                provider = wire_proxy(&mut cmd, &format!("{}{}", p.id, super::RESPONSES_SUFFIX), spec, ctx)?;
                 if let Some(cat) = model_catalog(p, spec.model.as_deref(), &home) {
                     provider.extend(["-c".into(), format!("model_catalog_json={}", toml_str(&cat.to_string_lossy()))]);
                 }
+                provider.extend(compact_args(p, spec.model.as_deref()));
+                provider.extend(no_chatgpt_apps());
                 // before your own args, so a `-c` of yours still wins
                 for setting in p.codex_overrides() {
                     provider.extend(["-c".into(), setting]);
-                }
-                if let Some(k) = key {
-                    cmd.set_env(CODEX_KEY_ENV, k.clone());
                 }
                 p.id.clone()
             }
@@ -197,6 +225,10 @@ pub(super) fn build(spec: &LaunchSpec, ctx: &LaunchCtx, r: &Resolved) -> anyhow:
                 {
                     provider.extend(["-c".into(), format!("model_catalog_json={}", toml_str(&cat.to_string_lossy()))]);
                 }
+                if p.mode != ProviderMode::Native {
+                    provider.extend(compact_args(p, spec.model.as_deref()));
+                }
+                provider.extend(no_chatgpt_apps());
                 for setting in p.codex_overrides() {
                     provider.extend(["-c".into(), setting]);
                 }
@@ -331,7 +363,8 @@ pub(super) fn build(spec: &LaunchSpec, ctx: &LaunchCtx, r: &Resolved) -> anyhow:
 fn wire_proxy(cmd: &mut CommandSpec, upstream: &str, spec: &LaunchSpec, ctx: &LaunchCtx) -> anyhow::Result<Vec<String>> {
     let route = proxy_route(upstream, spec.model.as_deref(), ctx)?;
     cmd.set_env(CODEX_KEY_ENV, route.token.clone());
-    let args = provider_args(&format!("bro-proxy ({upstream})"), &format!("{}/v1", route.base), true);
+    let name = upstream.strip_suffix(super::RESPONSES_SUFFIX).unwrap_or(upstream);
+    let args = provider_args(&format!("bro-proxy ({name})"), &format!("{}/v1", route.base), true);
     cmd.route = Some(route.request);
     Ok(args)
 }

@@ -26,7 +26,7 @@ pub(crate) fn label(act: Act) -> String {
         Act::SwitchLogin => "Move session to another login…".into(),
         Act::OpenedFile => "Last opened file".into(),
         Act::Jump(n) => format!("Jump to session {n}"),
-        Act::ShowTab(0) => "All projects".into(),
+        Act::ShowTab(0) => "All sessions".into(),
         Act::ShowTab(n) => format!("Project {n}"),
         _ => {
             let mut text = act.name().replace('_', " ");

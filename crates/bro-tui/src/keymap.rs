@@ -47,7 +47,7 @@ pub enum Act {
     PrevProject,
     NextTab,
     PrevTab,
-    /// Show a scope: 0 is All (every session tiled), 1–9 the projects with sessions, in order.
+    /// Show a scope: 0 is All (every session, in a list), 1–9 the projects with sessions, in order.
     ShowTab(u8),
     /// Back to the sessions you were looking at before these.
     LastTab,
@@ -114,6 +114,8 @@ pub enum Act {
     WatchdogPrompt,
     /// The desktop app's media panel (the pictures and videos beside the sessions), show / hide.
     Media,
+    /// Git status, changes, branches and remotes in the desktop app.
+    Git,
     /// Replace bro's session server with a fresh one (its sessions end; agents come back resumed).
     RestartServer,
     Quit,
@@ -151,7 +153,7 @@ impl Act {
         v.extend((0..=9).map(ShowTab));
         v.extend([LastTab, NextTab, PrevTab, FocusSidebar, ToggleSidebar]);
         v.extend([Split, SplitRight, SplitDown, TileAll, Zoom, Grow, Shrink, Flip, FlipAll, Focus, FocusLeft, FocusRight, FocusUp, FocusDown, ResizeLeft, ResizeRight, ResizeUp, ResizeDown]);
-        v.extend([Tasks, Usage, UsageDetails, Stats, Profiles, Proxy, ToggleProxyMode, ToggleTrim, Bridge, Computers, Settings, WatchdogPrompt, QuickInstall, Sounds, Quips, Skills, Setup, RefreshUsage, Media]);
+        v.extend([Tasks, Usage, UsageDetails, Stats, Profiles, Proxy, ToggleProxyMode, ToggleTrim, Bridge, Computers, Settings, WatchdogPrompt, QuickInstall, Sounds, Quips, Skills, Setup, RefreshUsage, Media, Git]);
         v.extend([Palette, Help, Themes, ToggleIcons, ToggleAutoResume, ToggleCaveman, RestartServer, Quit]);
         v
     }
@@ -233,6 +235,7 @@ impl Act {
             Watchdog => "watchdog".into(),
             WatchdogPrompt => "watchdog_prompt".into(),
             Media => "media".into(),
+            Git => "git".into(),
             RestartServer => "restart_server".into(),
             Quit => "quit".into(),
         }
@@ -248,7 +251,7 @@ impl Act {
         use Act::*;
         match self {
             Jump(n) => format!("jump to live session {n}"),
-            ShowTab(0) => "All sessions — every session tiled".into(),
+            ShowTab(0) => "All sessions — every session in a list, to open one and come back".into(),
             ShowTab(n) => format!("project {n} — its sessions tiled, in the session tabs"),
             LastTab => "back to the sessions you were looking at before".into(),
             NewSession => "launch an agent session…".into(),
@@ -320,6 +323,7 @@ impl Act {
             Watchdog => "watchdog: keep this session working through your milestones while you're away".into(),
             WatchdogPrompt => "watchdog prompt: edit what every reviewer is told".into(),
             Media => "media panel: the pictures and videos your agents open, send or make (desktop app)".into(),
+            Git => "Git changes, branches and pull requests (desktop app)".into(),
             RestartServer => "session server: restart it (its sessions end; Claude and Codex come back resumed)".into(),
             Quit => "quit bro".into(),
         }
@@ -331,7 +335,7 @@ impl Act {
             NewSession | QuickAgent | NewShell | Rename | Close | Attention | Continue | Reload | ForkConversation | Orchestrator | CreateSlop | SwitchLogin | CloseProject | OpenClipboardFolder | OpenedFile | AgentFiles | Team | Watchdog => Group::Sessions,
             NextSession | PrevSession | NextProject | PrevProject | Jump(_) | ShowTab(_) | LastTab | NextTab | PrevTab | FocusSidebar | ToggleSidebar => Group::Navigate,
             Split | SplitRight | SplitDown | TileAll | Zoom | Grow | Shrink | Flip | FlipAll | Focus | FocusLeft | FocusRight | FocusUp | FocusDown | ResizeLeft | ResizeRight | ResizeUp | ResizeDown => Group::Panes,
-            Tasks | Usage | UsageDetails | Stats | Profiles | Proxy | ToggleProxyMode | ToggleTrim | Bridge | Computers | Settings | WatchdogPrompt | QuickInstall | Sounds | Quips | Skills | Setup | RefreshUsage | Media => Group::Views,
+            Tasks | Usage | UsageDetails | Stats | Profiles | Proxy | ToggleProxyMode | ToggleTrim | Bridge | Computers | Settings | WatchdogPrompt | QuickInstall | Sounds | Quips | Skills | Setup | RefreshUsage | Media | Git => Group::Views,
             Palette | Help | Themes | ToggleIcons | ToggleAutoResume | ToggleCaveman | RestartServer | Quit => Group::App,
         }
     }
@@ -385,6 +389,7 @@ impl Act {
             Bridge => vec!["alt+g"],
             Settings => vec!["alt+,"],
             Media => vec!["alt+m"],
+            Git => vec!["ctrl+shift+g"],
             Help => vec!["f1"],
             _ => vec![],
         }
@@ -454,6 +459,7 @@ impl Act {
             QuickInstall => vec!["I"],
             Setup => vec!["e"],
             Media => vec!["m"],
+            Git => vec!["G"],
             Split | Focus | ShowTab(_) | ToggleProxyMode | ToggleTrim | ToggleAutoResume | ToggleCaveman | WatchdogPrompt | OpenClipboardFolder | Sounds | Quips | Skills | Computers | RestartServer | ForkConversation => vec![],
         }
     }

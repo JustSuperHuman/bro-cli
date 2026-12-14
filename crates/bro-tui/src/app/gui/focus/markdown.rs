@@ -1,17 +1,18 @@
-//! The Markdown agents write, as blocks focus mode lays out in reflowing type: headings, paragraphs, list items
-//! (bullets, numbers, task boxes), quotes, fenced code, rules and tables; inside them bold, italic, code,
-//! strikethrough and links. Unclosed marks stay as written. Not CommonMark: what agents actually write.
+//! Adapts CommonMark and the GitHub extensions into the native Focus View blocks.
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+pub use pulldown_cmark::{Alignment, BlockQuoteKind};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Block {
     Heading(u8, Vec<Span>),
     Para(Vec<Span>),
     Item { depth: usize, mark: Mark, spans: Vec<Span> },
     Quote(Vec<Span>),
+    Callout { kind: BlockQuoteKind, spans: Vec<Span> },
     Code { lang: String, lines: Vec<String> },
     Rule,
-    /// rows of cells; the first row is the header when `header`
-    Table { rows: Vec<Vec<Vec<Span>>>, header: bool },
+    Table { rows: Vec<Vec<Vec<Span>>>, header: bool, alignment: Vec<Alignment> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,9 +20,9 @@ pub enum Mark {
     Bullet,
     Number(String),
     Check(bool),
+    Continuation,
 }
 
-/// A run of text with one style.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Span {
     pub text: String,
@@ -32,309 +33,258 @@ pub struct Span {
     pub link: Option<String>,
 }
 
-impl Span {
-    fn plain(text: &str) -> Span {
-        Span { text: text.to_string(), ..Span::default() }
-    }
-}
-
-/// The text of `spans`, marks gone.
 pub fn plain(spans: &[Span]) -> String {
     spans.iter().map(|s| s.text.as_str()).collect()
 }
 
-fn fence(line: &str) -> Option<(&'static str, &str)> {
-    let t = line.trim_start();
-    ["```", "~~~"].into_iter().find(|m| t.starts_with(m)).map(|m| (m, t[m.len()..].trim()))
+fn options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES | Options::ENABLE_GFM
 }
 
-fn heading(line: &str) -> Option<(u8, &str)> {
-    let t = line.trim_start();
-    let n = t.chars().take_while(|c| *c == '#').count();
-    if !(1..=6).contains(&n) {
+/// Explicit destinations can also be local paths. HTML and other URI schemes
+/// are never interpreted by the native renderer.
+fn destination(href: &str) -> Option<String> {
+    if href.is_empty() || href.starts_with('#') || href.chars().any(char::is_control) {
         return None;
     }
-    let rest = &t[n..];
-    (rest.is_empty() || rest.starts_with(' ')).then(|| (n as u8, rest.trim().trim_end_matches('#').trim_end()))
-}
-
-fn is_rule(line: &str) -> bool {
-    let t: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-    t.len() >= 3 && (t.chars().all(|c| c == '-') || t.chars().all(|c| c == '*') || t.chars().all(|c| c == '_'))
-}
-
-/// A list item: (indent, mark, text).
-fn item(line: &str) -> Option<(usize, Mark, &str)> {
-    let indent = line.chars().take_while(|c| *c == ' ' || *c == '\t').map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>();
-    let t = line.trim_start();
-    let (mark, rest) = if let Some(r) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).or_else(|| t.strip_prefix("+ ")).or_else(|| t.strip_prefix("• ")) {
-        (Mark::Bullet, r)
-    } else {
-        let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty() || digits.len() > 3 {
+    if let Some((scheme, rest)) = href.split_once(':')
+        && scheme.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+        && !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "mailto" | "file")
+        && !(scheme.len() == 1 && rest.starts_with(['/', '\\']))
+    {
+        // Bro's path links also use a numeric suffix for line numbers.
+        if rest.is_empty() || !rest.bytes().all(|c| c.is_ascii_digit() || c == b':') {
             return None;
         }
-        let after = &t[digits.len()..];
-        let r = after.strip_prefix(". ").or_else(|| after.strip_prefix(") "))?;
-        (Mark::Number(digits), r)
-    };
-    let rest = rest.trim_start();
-    if mark == Mark::Bullet {
-        for (box_, done) in [("[ ] ", false), ("[x] ", true), ("[X] ", true)] {
-            if let Some(r) = rest.strip_prefix(box_) {
-                return Some((indent, Mark::Check(done), r));
-            }
-        }
     }
-    Some((indent, mark, rest))
+    Some(href.to_owned())
 }
 
-fn table_row(line: &str) -> Option<Vec<String>> {
-    let t = line.trim();
-    if !t.starts_with('|') {
-        return None;
-    }
-    let inner = t.trim_start_matches('|').trim_end_matches('|');
-    Some(inner.split('|').map(|c| c.trim().to_string()).collect())
-}
-
-fn is_table_rule(cells: &[String]) -> bool {
-    !cells.is_empty() && cells.iter().all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
-}
-
-/// Parse `text` into blocks.
-pub fn parse(text: &str) -> Vec<Block> {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut out: Vec<Block> = vec![];
-    let mut para: Vec<String> = vec![];
-    // list item indents in force, to tell their depth
-    let mut indents: Vec<usize> = vec![];
-    let flush = |para: &mut Vec<String>, out: &mut Vec<Block>| {
-        if !para.is_empty() {
-            out.push(Block::Para(inline(&para.join(" "))));
-            para.clear();
-        }
-    };
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        if let Some((m, lang)) = fence(line) {
-            flush(&mut para, &mut out);
-            let mut code = vec![];
-            i += 1;
-            while i < lines.len() && !lines[i].trim_start().starts_with(m) {
-                code.push(lines[i].trim_end().to_string());
-                i += 1;
-            }
-            out.push(Block::Code { lang: lang.to_string(), lines: code });
-            i += 1;
-            continue;
-        }
-        if line.trim().is_empty() {
-            flush(&mut para, &mut out);
-            i += 1;
-            continue;
-        }
-        if let Some((level, title)) = heading(line) {
-            flush(&mut para, &mut out);
-            indents.clear();
-            out.push(Block::Heading(level, inline(title)));
-            i += 1;
-            continue;
-        }
-        if is_rule(line) && para.is_empty() {
-            indents.clear();
-            out.push(Block::Rule);
-            i += 1;
-            continue;
-        }
-        if let Some(first) = table_row(line)
-            && let Some(second) = lines.get(i + 1).and_then(|l| table_row(l))
-            && is_table_rule(&second)
-        {
-            flush(&mut para, &mut out);
-            let mut rows = vec![first.iter().map(|c| inline(c)).collect::<Vec<_>>()];
-            i += 2;
-            while let Some(r) = lines.get(i).and_then(|l| table_row(l)) {
-                rows.push(r.iter().map(|c| inline(c)).collect());
-                i += 1;
-            }
-            out.push(Block::Table { rows, header: true });
-            continue;
-        }
-        if let Some((indent, mark, rest)) = item(line) {
-            flush(&mut para, &mut out);
-            while indents.last().is_some_and(|&d| d > indent) {
-                indents.pop();
-            }
-            if indents.last() != Some(&indent) {
-                indents.push(indent);
-            }
-            let depth = indents.len() - 1;
-            // lines indented under it carry on its text
-            let mut text = rest.to_string();
-            while let Some(next) = lines.get(i + 1)
-                && !next.trim().is_empty()
-                && item(next).is_none()
-                && fence(next).is_none()
-                && next.starts_with([' ', '\t'])
-            {
-                text.push(' ');
-                text.push_str(next.trim());
-                i += 1;
-            }
-            out.push(Block::Item { depth, mark, spans: inline(&text) });
-            i += 1;
-            continue;
-        }
-        if let Some(rest) = line.trim_start().strip_prefix('>') {
-            flush(&mut para, &mut out);
-            let mut text = vec![rest.trim().to_string()];
-            while let Some(next) = lines.get(i + 1).and_then(|l| l.trim_start().strip_prefix('>')) {
-                text.push(next.trim().to_string());
-                i += 1;
-            }
-            out.push(Block::Quote(inline(&text.join(" "))));
-            i += 1;
-            continue;
-        }
-        indents.clear();
-        para.push(line.trim().to_string());
-        i += 1;
-    }
-    flush(&mut para, &mut out);
-    out
-}
-
-/// Where the closing `mark` after byte `from` is (None: the mark is literal).
-fn closes(text: &str, from: usize, mark: &str) -> Option<usize> {
-    text[from..].find(mark).map(|j| from + j).filter(|&j| j > from)
-}
-
-fn url_end(text: &str, from: usize) -> usize {
-    let rest = &text[from..];
-    let mut end = rest.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`')).unwrap_or(rest.len());
-    // closing punctuation isn't part of the address
-    while end > 0 && rest[..end].ends_with(['.', ',', ';', ':', '!', '?', ')', '\'']) {
-        if rest[..end].ends_with(')') && rest[..end].matches('(').count() >= rest[..end].matches(')').count() {
+fn url_end(text: &str) -> usize {
+    let mut end = text.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\x60')).unwrap_or(text.len());
+    while end > 0 && text[..end].ends_with(['.', ',', ';', ':', '!', '?', ')', '\'']) {
+        if text[..end].ends_with(')') && text[..end].matches('(').count() >= text[..end].matches(')').count() {
             break;
         }
         end -= 1;
     }
-    from + end
+    end
 }
 
-/// Inline marks: `code`, **bold**, *italic* / _italic_, ~~strike~~, [links](url), bare https:// addresses.
-pub fn inline(text: &str) -> Vec<Span> {
-    let mut out: Vec<Span> = vec![];
-    let mut cur = Span::default();
-    let (mut bold, mut italic, mut strike) = (false, false, false);
-    let mut i = 0;
-    let push = |out: &mut Vec<Span>, cur: &mut Span| {
-        if !cur.text.is_empty() {
-            out.push(std::mem::take(cur));
+#[derive(Default)]
+struct Inline {
+    spans: Vec<Span>,
+    bold: usize,
+    italic: usize,
+    strike: usize,
+    links: Vec<Option<String>>,
+}
+
+impl Inline {
+    fn push(&mut self, text: &str, code: bool, link: Option<String>) {
+        if text.is_empty() {
+            return;
         }
-    };
-    let style = |bold, italic, strike| Span { bold, italic, strike, ..Span::default() };
-    while i < text.len() {
-        let rest = &text[i..];
-        let c = rest.chars().next().unwrap_or(' ');
-        // escapes
-        if c == '\\' && let Some(n) = rest[1..].chars().next() && n.is_ascii_punctuation() {
-            cur.text.push(n);
-            i += 1 + n.len_utf8();
-            continue;
-        }
-        if c == '`' {
-            let ticks = rest.chars().take_while(|c| *c == '`').count();
-            let mark = &rest[..ticks];
-            if let Some(j) = closes(text, i + ticks, mark) {
-                push(&mut out, &mut cur);
-                let code = text[i + ticks..j].trim();
-                out.push(Span { text: code.to_string(), code: true, bold, italic, strike, link: None });
-                cur = style(bold, italic, strike);
-                i = j + ticks;
-                continue;
-            }
-        }
-        if rest.starts_with("**") || rest.starts_with("__") {
-            let mark = &rest[..2];
-            if bold || closes(text, i + 2, mark).is_some() {
-                push(&mut out, &mut cur);
-                bold = !bold;
-                cur = style(bold, italic, strike);
-                i += 2;
-                continue;
-            }
-        }
-        if rest.starts_with("~~") && (strike || closes(text, i + 2, "~~").is_some()) {
-            push(&mut out, &mut cur);
-            strike = !strike;
-            cur = style(bold, italic, strike);
-            i += 2;
-            continue;
-        }
-        // *italic*, and _italic_ only at word edges (snake_case stays as it is)
-        if c == '*' || c == '_' {
-            let before = text[..i].chars().next_back();
-            let after = rest[1..].chars().next();
-            let opens = !italic && after.is_some_and(|a| !a.is_whitespace()) && (c == '*' || before.is_none_or(|b| !b.is_alphanumeric())) && closes(text, i + 1, &c.to_string()).is_some();
-            let shuts = italic && before.is_some_and(|b| !b.is_whitespace()) && (c == '*' || after.is_none_or(|a| !a.is_alphanumeric()));
-            if opens || shuts {
-                push(&mut out, &mut cur);
-                italic = !italic;
-                cur = style(bold, italic, strike);
-                i += 1;
-                continue;
-            }
-        }
-        // [label](url)
-        if c == '['
-            && let Some(close) = rest.find("](")
-            && let Some(end) = rest[close + 2..].find(')')
-            && !rest[..close].contains('\n')
+        let span = Span { text: text.to_owned(), code, link, bold: self.bold > 0, italic: self.italic > 0, strike: self.strike > 0 };
+        if let Some(last) = self.spans.last_mut()
+            && last.bold == span.bold && last.italic == span.italic && last.strike == span.strike && last.code == span.code && last.link == span.link
         {
-            let label = &rest[1..close];
-            let url = rest[close + 2..close + 2 + end].trim();
-            push(&mut out, &mut cur);
-            for mut s in inline(label) {
-                s.bold |= bold;
-                s.italic |= italic;
-                s.link = Some(url.to_string());
-                out.push(s);
-            }
-            cur = style(bold, italic, strike);
-            i += close + 2 + end + 1;
-            continue;
+            last.text.push_str(text);
+        } else {
+            self.spans.push(span);
         }
-        // <https://…> and bare addresses
-        if (rest.starts_with("https://") || rest.starts_with("http://")) && text[..i].chars().next_back().is_none_or(|b| !b.is_alphanumeric()) {
-            let end = url_end(text, i);
-            if end > i + 8 {
-                push(&mut out, &mut cur);
-                let url = &text[i..end];
-                out.push(Span { text: url.to_string(), link: Some(url.to_string()), bold, italic, strike, code: false });
-                cur = style(bold, italic, strike);
-                i = end;
+    }
+
+    fn text(&mut self, text: &str) {
+        if let Some(link) = self.links.last() {
+            self.push(text, false, link.clone());
+            return;
+        }
+        let mut at = 0;
+        for (start, _) in text.match_indices("http") {
+            if start < at || text[..start].ends_with(char::is_alphanumeric) {
                 continue;
             }
+            let tail = &text[start..];
+            if !(tail.starts_with("https://") || tail.starts_with("http://")) {
+                continue;
+            }
+            let end = start + url_end(tail);
+            if end <= start + 8 {
+                continue;
+            }
+            self.push(&text[at..start], false, None);
+            let url = &text[start..end];
+            self.push(url, false, Some(url.to_owned()));
+            at = end;
         }
-        if c == '<' && let Some(end) = rest.find('>') && (rest[1..end].starts_with("http://") || rest[1..end].starts_with("https://")) {
-            push(&mut out, &mut cur);
-            let url = &rest[1..end];
-            out.push(Span { text: url.to_string(), link: Some(url.to_string()), bold, italic, strike, code: false });
-            cur = style(bold, italic, strike);
-            i += end + 1;
-            continue;
+        self.push(&text[at..], false, None);
+    }
+
+    fn event(&mut self, event: Event<'_>) {
+        match event {
+            Event::Start(Tag::Strong) => self.bold += 1,
+            Event::End(TagEnd::Strong) => self.bold -= 1,
+            Event::Start(Tag::Emphasis) => self.italic += 1,
+            Event::End(TagEnd::Emphasis) => self.italic -= 1,
+            Event::Start(Tag::Strikethrough) => self.strike += 1,
+            Event::End(TagEnd::Strikethrough) => self.strike -= 1,
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => self.links.push(destination(&dest_url)),
+            Event::End(TagEnd::Link | TagEnd::Image) => { self.links.pop(); }
+            Event::Text(text) => self.text(&text),
+            Event::Code(text) => self.push(&text, true, self.links.last().cloned().flatten()),
+            Event::InlineHtml(html) if matches!(html.to_ascii_lowercase().as_str(), "<br>" | "<br/>" | "<br />") => self.push("\n", false, None),
+            Event::Html(html) | Event::InlineHtml(html) => self.push(&html, false, None),
+            Event::SoftBreak => self.push(" ", false, self.links.last().cloned().flatten()),
+            Event::HardBreak => self.push("\n", false, self.links.last().cloned().flatten()),
+            Event::FootnoteReference(name) => self.push(&format!("[{name}]"), false, None),
+            _ => {}
         }
-        cur.text.push(c);
-        i += c.len_utf8();
     }
-    push(&mut out, &mut cur);
-    if out.is_empty() {
-        out.push(Span::plain(""));
+}
+
+struct ListItem {
+    depth: usize,
+    mark: Mark,
+    started: bool,
+}
+
+#[derive(Default)]
+struct Table {
+    rows: Vec<Vec<Vec<Span>>>,
+    row: Vec<Vec<Span>>,
+    alignment: Vec<Alignment>,
+    header: bool,
+}
+
+#[derive(Default)]
+struct Document {
+    blocks: Vec<Block>,
+    inline: Inline,
+    heading: Option<u8>,
+    quotes: Vec<Option<BlockQuoteKind>>,
+    lists: Vec<Option<u64>>,
+    items: Vec<ListItem>,
+    code: Option<(String, String)>,
+    table: Option<Table>,
+}
+
+impl Document {
+    fn flush(&mut self) {
+        let spans = std::mem::take(&mut self.inline.spans);
+        if spans.is_empty() {
+            return;
+        }
+        let block = if let Some(level) = self.heading {
+            Block::Heading(level, spans)
+        } else if let Some(item) = self.items.last_mut() {
+            let mark = if item.started { Mark::Continuation } else { item.mark.clone() };
+            item.started = true;
+            Block::Item { depth: item.depth, mark, spans }
+        } else {
+            match self.quotes.last_mut() {
+                Some(kind) => match kind.take() {
+                    Some(kind) => Block::Callout { kind, spans },
+                    None => Block::Quote(spans),
+                },
+                None => Block::Para(spans),
+            }
+        };
+        self.blocks.push(block);
     }
-    out
+
+    fn event(&mut self, event: Event<'_>) {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                self.flush();
+                self.heading = Some(level as u8);
+            }
+            Event::End(TagEnd::Heading(_)) => { self.flush(); self.heading = None; }
+            Event::End(TagEnd::Paragraph | TagEnd::HtmlBlock) => self.flush(),
+            Event::Start(Tag::BlockQuote(kind)) => { self.flush(); self.quotes.push(kind); }
+            Event::End(TagEnd::BlockQuote(_)) => { self.flush(); self.quotes.pop(); }
+            Event::Start(Tag::List(number)) => { self.flush(); self.lists.push(number); }
+            Event::End(TagEnd::List(_)) => { self.flush(); self.lists.pop(); }
+            Event::Start(Tag::Item) => {
+                let mark = self.lists.last_mut().and_then(Option::as_mut).map_or(Mark::Bullet, |number| {
+                    let mark = Mark::Number(number.to_string());
+                    *number = number.saturating_add(1);
+                    mark
+                });
+                self.items.push(ListItem { depth: self.lists.len().saturating_sub(1), mark, started: false });
+            }
+            Event::End(TagEnd::Item) => { self.flush(); self.items.pop(); }
+            Event::TaskListMarker(checked) => {
+                if let Some(item) = self.items.last_mut() {
+                    item.mark = Mark::Check(checked);
+                }
+            }
+            Event::Start(Tag::CodeBlock(kind)) => {
+                self.flush();
+                let lang = match kind {
+                    CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("").to_owned(),
+                    CodeBlockKind::Indented => String::new(),
+                };
+                self.code = Some((lang, String::new()));
+            }
+            Event::Text(text) if self.code.is_some() => {
+                if let Some((_, body)) = &mut self.code {
+                    body.push_str(&text);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some((lang, text)) = self.code.take() {
+                    self.blocks.push(Block::Code { lang, lines: text.lines().map(str::to_owned).collect() });
+                }
+            }
+            Event::Rule => { self.flush(); self.blocks.push(Block::Rule); }
+            Event::Start(Tag::Table(alignment)) => {
+                self.flush();
+                self.table = Some(Table { alignment, ..Table::default() });
+            }
+            Event::End(TagEnd::TableCell) => {
+                if let Some(table) = &mut self.table {
+                    table.row.push(std::mem::take(&mut self.inline.spans));
+                }
+            }
+            Event::End(end @ (TagEnd::TableHead | TagEnd::TableRow)) => {
+                if let Some(table) = &mut self.table {
+                    table.header |= end == TagEnd::TableHead;
+                    table.rows.push(std::mem::take(&mut table.row));
+                }
+            }
+            Event::End(TagEnd::Table) => {
+                if let Some(table) = self.table.take() {
+                    self.blocks.push(Block::Table { rows: table.rows, header: table.header, alignment: table.alignment });
+                }
+            }
+            Event::Start(Tag::FootnoteDefinition(name)) => {
+                self.flush();
+                self.inline.push(&format!("[{name}] "), false, None);
+            }
+            Event::End(TagEnd::FootnoteDefinition) => self.flush(),
+            event => self.inline.event(event),
+        }
+    }
+}
+
+pub fn parse(text: &str) -> Vec<Block> {
+    let mut doc = Document::default();
+    for event in Parser::new_ext(text, options()) {
+        doc.event(event);
+    }
+    doc.flush();
+    doc.blocks
+}
+
+#[cfg(test)]
+pub fn inline(text: &str) -> Vec<Span> {
+    let mut inline = Inline::default();
+    for event in Parser::new_ext(text, options()) {
+        inline.event(event);
+    }
+    inline.spans
 }
 
 #[cfg(test)]
@@ -358,7 +308,7 @@ mod tests {
         assert!(matches!(&b[6], Block::Code { lang, lines } if lang == "rust" && lines == &["fn a() {}".to_string()]));
         assert!(matches!(&b[7], Block::Quote(s) if plain(s) == "a quote"));
         assert_eq!(b[8], Block::Rule);
-        assert!(matches!(&b[9], Block::Table { rows, header: true } if rows.len() == 2 && plain(&rows[1][1]) == "2"));
+        assert!(matches!(&b[9], Block::Table { rows, header: true, .. } if rows.len() == 2 && plain(&rows[1][1]) == "2"));
         assert!(matches!(&b[10], Block::Item { mark: Mark::Check(true), spans, .. } if plain(spans) == "done"));
     }
 
@@ -373,5 +323,30 @@ mod tests {
         assert_eq!(l[3].text, "https://example.com/a");
         assert_eq!(l[4].text, ".", "the full stop isn't part of the address");
         assert_eq!(plain(&inline("\\*not italic\\*")), "*not italic*");
+    }
+
+    #[test]
+    fn rich_agent_reply() {
+        let source = concat!(
+            "Report\n======\n\n***Strong emphasis*** and [the report][report].  \nNext line.\n\n",
+            "> [!TIP]\n> Check the output first.\n\n7. One\n8. Two\n\n",
+            "| Name | Result |\n| :--- | ---: |\n| a\\|b | 3 |\n\n",
+            "````ts\n  ```  \n````\n\n[report]: <docs/my report.md#L12>\n\n",
+            "<button onclick=\"alert(1)\">literal markup</button>"
+        );
+        let reply = parse(source);
+        assert_eq!(reply.len(), 8, "{reply:#?}");
+        assert!(matches!(&reply[0], Block::Heading(1, title) if plain(title) == "Report"));
+        let Block::Para(spans) = &reply[1] else { panic!("expected a paragraph") };
+        assert!(spans[0].bold && spans[0].italic);
+        assert!(spans.iter().any(|s| s.text == "the report" && s.link.as_deref() == Some("docs/my report.md#L12")));
+        assert!(plain(spans).contains("\nNext line."));
+        assert!(matches!(&reply[2], Block::Callout { kind: BlockQuoteKind::Tip, spans } if plain(spans) == "Check the output first."));
+        assert!(matches!(&reply[3], Block::Item { mark: Mark::Number(n), .. } if n == "7"));
+        assert!(matches!(&reply[4], Block::Item { mark: Mark::Number(n), .. } if n == "8"));
+        assert!(matches!(&reply[5], Block::Table { alignment, rows, .. } if alignment == &[Alignment::Left, Alignment::Right] && plain(&rows[1][0]) == "a|b"));
+        assert!(matches!(&reply[6], Block::Code { lang, lines } if lang == "ts" && lines == &["  ```  "]));
+        assert!(matches!(&reply[7], Block::Para(spans) if plain(spans).contains("<button")));
+        assert!(inline("[unsafe](javascript:alert%281%29)").iter().all(|span| span.link.is_none()));
     }
 }

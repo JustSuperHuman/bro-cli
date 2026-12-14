@@ -200,6 +200,9 @@ pub struct CreateRequest {
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub project_id: Option<String>,
+    /// Launch came from the bridge's session-create endpoint, with a folder chosen by the client.
+    #[serde(default)]
+    pub trust_folder: bool,
     /// Model for an agent session ("opus"); None = the login's default.
     #[serde(default)]
     pub model: Option<String>,
@@ -228,6 +231,7 @@ pub enum BridgeCommand {
     FocusControls {
         id: String,
         change: Option<FocusControlChange>,
+        refresh: bool,
         reply: tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
     },
     Seen { id: String, event_id: String },
@@ -768,10 +772,11 @@ impl Bridge {
         runtime.spawn(async move {
             let result = browser::call(&serde_json::json!({"action":"resume", "tabId":tab_id, "handoffId":id})).await
                 .map(|_| ()).map_err(|(_, body)| body.0["message"].as_str().unwrap_or("Could not return browser control. Try again.").to_owned());
-            {
+            if result.is_ok() {
+                browser::completed(&state, tab_id, &id);
+            } else {
                 let mut pending = state.browser_handoff_pending.lock();
-                if result.is_ok() { pending.retain(|h| h.id != id); }
-                else if let Some(handoff) = pending.iter_mut().find(|h| h.id == id) { handoff.returning = false; }
+                if let Some(handoff) = pending.iter_mut().find(|h| h.id == id) { handoff.returning = false; }
             }
             state.browser_handoff_changed.notify_one();
             state.send_command(BridgeCommand::BrowserHandoffsChanged);

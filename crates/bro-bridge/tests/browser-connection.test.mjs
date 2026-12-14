@@ -26,7 +26,7 @@ function fixture(overrides = {}) {
   const connection = connectBrowser({
     url: "ws://host/api/browser/stream", session: { tabId: 42, lease: "ws-lease" },
     take: { action: "take", tabId: 42, mobile: true }, request,
-    onLease: next => leases.push(next.lease), timeoutMs: 30,
+    onLease: next => leases.push(next.lease), timeoutMs: 30, idleMs: overrides.idleMs,
     socketFactory: overrides.socketFactory || (() => socket),
   });
   connection.onmessage = event => messages.push(typeof event.data === "string" ? JSON.parse(event.data) : event.data);
@@ -37,13 +37,41 @@ test("WebSocket stays the primary transport and authenticates the exact lease", 
   const f = fixture(); t.after(() => f.connection.close());
   await until(() => f.socket.onopen);
   f.socket.onopen();
-  assert.deepEqual(f.socket.sent[0], { tabId: 42, lease: "ws-lease" });
+  assert.deepEqual(f.socket.sent[0], { tabId: 42, lease: "ws-lease", watch: true });
   f.socket.onmessage({ data: new ArrayBuffer(1) });
   await new Promise(r => setTimeout(r, 50));
   assert.equal(f.calls.length, 0);
   assert.equal(f.connection.readyState, 1);
   f.connection.send(JSON.stringify({ type: "ack", sequence: 1 }));
   assert.deepEqual(f.socket.sent[1], { type: "ack", sequence: 1 });
+});
+
+test("a quiet page replies to the bridge, then drops a silent stream even after a frame", async t => {
+  const f = fixture({ idleMs: 80 }); t.after(() => f.connection.close());
+  await until(() => f.socket.onopen);
+  f.socket.onopen();
+  f.socket.onmessage({ data: new ArrayBuffer(1) });
+  const ping = JSON.stringify({ type: "heartbeat" });
+  for (let i = 0; i < 4; ++i) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+    f.socket.onmessage({ data: ping });
+  }
+  assert.equal(f.socket.sent.filter(m => m.type === "heartbeat").length, 4);
+  assert.equal(f.messages.length, 1);
+  await until(() => f.connection.readyState === 3);
+  assert.deepEqual(f.calls, [{ action: "release", tabId: 42, lease: "ws-lease" }]);
+});
+
+test("a temporary frame failure on HTTP keeps the existing lease", async t => {
+  let attempts = 0;
+  const f = fixture({ socketFactory() { throw Error("blocked"); }, frame() {
+    if (++attempts === 1) throw Error("transient");
+    return { frame: { sequence: 1, data: btoa("image") } };
+  } });
+  t.after(() => f.connection.close());
+  await until(() => f.messages.some(m => m instanceof ArrayBuffer));
+  assert.deepEqual(f.leases, ["http-lease"]);
+  assert.equal(attempts, 2);
 });
 
 test("an upgrade rejected by the network falls back with a fresh exclusive lease", async t => {
@@ -118,4 +146,20 @@ test("HTTP input queues remain bounded when the host stalls", async t => {
   assert.equal(f.connection.readyState, 3);
   assert.ok(f.messages.some(m => m.type === "error" && /catching up/.test(m.message)));
   assert.equal(f.calls.some(c => c.resume === true), false);
+});
+
+test("the HTTP transport reports a page that cannot paint instead of going quiet", async t => {
+  let polls = 0;
+  const f = fixture({
+    socketFactory() { throw Error("Upgrade blocked"); },
+    frame: () => ++polls === 1
+      ? { frame: null, dialog: { type: "confirm", message: "Leave without saving?" }, stalled: false }
+      : { frame: null, dialog: null, stalled: true },
+  });
+  t.after(() => f.connection.close());
+  await until(() => f.messages.filter(m => m.type === "state").length >= 2);
+  const [first, second] = f.messages.filter(m => m.type === "state");
+  assert.deepEqual(first, { type: "state", dialog: { type: "confirm", message: "Leave without saving?" }, stalled: false });
+  assert.deepEqual(second, { type: "state", dialog: null, stalled: true });
+  assert.equal(f.connection.readyState, 1, "a page that cannot paint keeps its connection");
 });

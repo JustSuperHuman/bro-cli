@@ -138,6 +138,26 @@ header {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+#done {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 14px;
+}
+body:has(#stage[data-live="true"]) #status {
+  color: var(--accent);
+}
+#stage[data-live="false"] #frame {
+  opacity: 0.5;
+}
+#connecting p {
+  margin: 0;
+}
+body:has(#manual-handoff:not([hidden])) :is(#gesture-hint, #address-form, footer button:not(#desktop)) {
+  display: none;
+}
+body:has(#manual-handoff:not([hidden])) #desktop span {
+  display: inline;
+}
 #address-form {
   display: flex;
   align-items: center;
@@ -384,8 +404,41 @@ footer button {
   flex: 1;
 }
 #notice[hidden],
+#page-dialog[hidden],
+#page-dialog [hidden],
 #keyboard-row[hidden] {
   display: none;
+}
+#page-dialog {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  background: var(--raised);
+  border-top: 1px solid var(--accent);
+  font-size: 14px;
+  line-height: 1.45;
+}
+.page-dialog-text {
+  flex: 1 1 240px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+#page-dialog-message {
+  color: var(--muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 6.5em;
+  overflow: auto;
+}
+#page-dialog-prompt {
+  flex: 1 1 200px;
+}
+#page-dialog-cancel {
+  background: var(--hover);
 }
 #keyboard-row {
   display: flex;
@@ -566,6 +619,13 @@ h2 {
   }
 }
 @media (max-width: 480px) {
+  header {
+    padding: 5px 8px;
+    gap: 4px;
+  }
+  #done {
+    padding-inline: 12px;
+  }
   footer {
     gap: 2px;
     padding-left: 6px;
@@ -573,6 +633,8 @@ h2 {
   }
   footer button {
     padding: 8px;
+    flex: 1;
+    min-width: 0;
   }
   footer button span {
     display: none;
@@ -582,5 +644,13 @@ h2 {
   }
   .leave {
     padding: 10px;
+  }
+}
+@media (max-height: 480px) {
+  #gesture-hint, body:has(#keyboard-row:not([hidden])) #address-form {
+    display: none;
+  }
+  header, footer, #address-form {
+    padding-block: 2px;
   }
 }

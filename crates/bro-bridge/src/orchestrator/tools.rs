@@ -775,7 +775,7 @@ pub async fn execute(app: &AppState, name: &str, args: &Value) -> Result<String,
                 "cwd": string_arg(args, "cwd"),
                 "profileId": string_arg(args, "profileId")
             });
-            let session = launch_terminal(app, body).await?;
+            let session = launch_terminal(app, body, false).await?;
             Ok(serde_json::to_string_pretty(&json!({
                 "id": session.id,
                 "title": session.title,
@@ -1277,6 +1277,7 @@ async fn open_session(app: &AppState, args: &Value) -> Result<String, String> {
     let session = launch_terminal(
         app,
         json!({ "title": title, "cwd": folder_path, "profileId": agent, "model": string_arg(args, "model"), "effort": string_arg(args, "effort"), "permission": args.get("permission") }),
+        false,
     )
     .await?;
     let id = session.id.clone();

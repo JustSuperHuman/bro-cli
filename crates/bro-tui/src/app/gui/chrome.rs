@@ -265,12 +265,15 @@ fn draw_card(app: &mut App, ui: &mut Ui, layout: &Layout, b: &PaneBox, at: Rect,
     if b.folded {
         // folded out of the way of a grown session: just its name, down the sliver when it's narrow (the program
         // keeps its size until it unfolds)
+        ui.hit_with(content, Action::Pane(id, PaneAct::Header), Cursor::Default);
         draw_folded(app, ui, b, content);
         ui.unclip();
         return;
     }
     let waker = app_waker(app, id);
     let is_term = app.panes.get(&id).is_some_and(|p| p.as_term_ref().is_some());
+    let bar = panes.get(&id).and_then(|st| st.find.as_ref()).filter(|_| !back && b.focused && !app.overlay.is_open())
+        .map(|_| Rect { h: super::find::BAR_HEIGHT.min(content.h), ..content });
     if back {
         draw_back(app, ui, id, content, accent, canvas, out);
     } else if is_term {
@@ -301,13 +304,15 @@ fn draw_card(app: &mut App, ui: &mut Ui, layout: &Layout, b: &PaneBox, at: Rect,
             }
             let st = panes.entry(id).or_default();
             st.drawn = Default::default();
-            super::focus::draw(app, ui, id, content, b.focused && focused_window, location, &mut st.focus, media, apps);
+            let chat = bar.map_or(content, |bar| Rect { y: bar.bottom(), h: (content.h - bar.h).max(0.0), ..content });
+            let editing_find = bar.is_some() && st.find.as_ref().is_some_and(|f| f.editing);
+            super::focus::draw(app, ui, id, chat, b.focused && focused_window && !editing_find, location, &mut st.focus, media, apps, st.find.as_mut().filter(|_| bar.is_some()));
             app.perf.pane_rendered(id, started.elapsed());
         } else {
             let tags = super::focus::terminal_quips_height(app, id);
             if let Some(term) = app.panes.get_mut(&id).and_then(|p| p.as_term()) {
                 let started = Instant::now();
-                draw_terminal(waker, ui, term, b, Rect { h: (content.h - tags).max(40.0), ..content }, panes, pal, focused_window, accent);
+                draw_terminal(waker, ui, term, b, Rect { h: (content.h - tags).max(40.0), ..content }, panes, pal, focused_window, accent, bar);
                 app.perf.pane_rendered(id, started.elapsed());
             }
             let state = panes.entry(id).or_default();
@@ -337,6 +342,9 @@ fn draw_card(app: &mut App, ui: &mut Ui, layout: &Layout, b: &PaneBox, at: Rect,
                 let _ = app.tx.send(crate::pane::Event::Tick);
             }
         }
+    }
+    if let Some(bar) = bar && let Some(find) = panes.get_mut(&id).and_then(|st| st.find.as_mut()) {
+        find.draw(ui, bar, focused_window);
     }
     // nearly edge-on while it turns: the face dims, as the terminal UI's squash does
     if cover < 0.6 {
@@ -449,7 +457,15 @@ fn draw_header_inner(app: &mut App, ui: &mut Ui, b: &PaneBox, r: Rect, accent: C
     if let Some(term) = p.as_term_ref() {
         let dictating = app.dictation.phase(id);
         if !app.focus_view(id) && (dictating.is_some() || (r.w > 260.0 && show_buttons && !app.dictation.active() && app.can_dictate(id))) {
-            right = super::focus::dictation_controls(ui, id, right, mid, dictating);
+            right = super::focus::dictation_controls(ui, id, right, mid, (right - r.x - 100.0).max(56.0), &app.dictation);
+            if let Some(preview) = app.dictation.preview(id) {
+                let room = (right - r.x - 180.0).min(280.0);
+                if room >= 72.0 {
+                    let preview = ui.line(&preview.replace(['\r', '\n'], " "), Style::new(size::SMALL, weight::MEDIUM, t.muted), Some(room));
+                    ui.draw(&preview, Point::new(right - preview.w, mid - preview.h / 2.0));
+                    right -= preview.w + 12.0;
+                }
+            }
         }
         // status: the indicator alone (spinner, alert); the header never says "done" (the sidebar and the tabs do).
         // In focus mode it says what the agent is doing in words, since the terminal that shows it is out of sight.
@@ -469,6 +485,42 @@ fn draw_header_inner(app: &mut App, ui: &mut Ui, b: &PaneBox, r: Rect, accent: C
             }
         } else if let Some(w) = status_pill(ui, Point::new(right, mid), p.activity(), false, false) {
             right -= w + 6.0;
+        }
+        if show_buttons && right - r.x > 220.0 {
+            let badge = view.and_then(|v| v.git.as_ref());
+            use super::actions::GitEntry;
+            if right - r.x > 740.0 && badge.is_some_and(|g| !g.open && g.changed > 0) {
+                let split = Rect::new(right - 100.0, mid - 12.0, 100.0, 24.0);
+                let (commit, menu) = split.split_right(24.0);
+                widgets::control(ui, split, t.control);
+                for button in [commit, menu] {
+                    if ui.hovered(button) { ui.round(button, 5.0, t.control_hover); }
+                }
+                ui.label_in(commit, "Commit", Style::new(size::SMALL, weight::SEMIBOLD, t.text), Align::Center);
+                ui.vline(menu.x, menu.y + 4.0, 16.0, t.stroke);
+                ui.icon(menu, "\u{F0140}", 14.0, t.muted);
+                ui.hit(commit, Action::GitToggle(Some(id), GitEntry::Commit));
+                ui.hit(menu, Action::GitToggle(Some(id), GitEntry::Actions));
+                if ui.hovered(menu) { widgets::tooltip(ui, menu, "Git actions"); }
+                right = split.x - 5.0;
+            }
+            let details = badge.map(|g| format!("{}   ↑ {}   ↓ {}", g.changed, g.ahead, g.behind));
+            let text = details.as_deref().filter(|_| right - r.x > 520.0);
+            let ink = if badge.is_some_and(|g| g.open) { t.accent } else { t.muted };
+            let style = Style::new(size::SMALL, weight::MEDIUM, ink);
+            let w = text.map_or(26.0, |s| ui.measure(s, style) + 34.0);
+            let br = Rect::new(right - w, mid - 12.0, w, 24.0);
+            if ui.hovered(br) {
+                ui.round(br, 6.0, t.hover);
+                let key = app.keymap.primary(crate::keymap::Act::Git);
+                let what = badge.map_or_else(|| "Git".to_owned(), |g| format!("{} · {} changes · {} ahead · {} behind", g.branch,g.changed,g.ahead,g.behind));
+                widgets::tooltip(ui, br, &format!("{what} · {key}"));
+            }
+            let (glyph, rest) = br.split_left(26.0);
+            ui.icon(glyph, "\u{F062C}", 15.0, ink);
+            if let Some(text) = text { ui.label_in(rest, text, style, Align::Left); }
+            ui.hit(br, Action::GitToggle(Some(id), GitEntry::Panel));
+            right = br.x - 6.0;
         }
         // badges: watchdog, auto-resume, remote size, scrollback
         let mut badges: Vec<(String, Color)> = vec![];
@@ -663,7 +715,7 @@ fn view_icon(name: &str) -> &'static str {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_terminal(waker: crate::pane::Waker, ui: &mut Ui, term: &mut crate::panes::term::Term, b: &PaneBox, content: Rect, panes: &mut HashMap<PaneId, PaneState>, pal: &Palette, focused_window: bool, accent: Color) {
+fn draw_terminal(waker: crate::pane::Waker, ui: &mut Ui, term: &mut crate::panes::term::Term, b: &PaneBox, content: Rect, panes: &mut HashMap<PaneId, PaneState>, pal: &Palette, focused_window: bool, accent: Color, bar: Option<Rect>) {
     let id = b.id;
     let t = ui.t;
     if let Some(q) = term.queued {
@@ -687,6 +739,15 @@ fn draw_terminal(waker: crate::pane::Waker, ui: &mut Ui, term: &mut crate::panes
     let Some(mirror) = term.mirror().cloned() else { return };
     let Some(m) = Mirror::of(mirror.as_ref()) else { return };
     let st = panes.entry(id).or_default();
+    // Finding changes the viewport, so the PTY keeps its dimensions and does not reflow.
+    let area = bar.map_or(area, |bar| Rect { y: area.y + bar.h, h: (area.h - bar.h).max(0.0), ..area });
+    let visible_rows = tdraw::fit(ui, area).0;
+    let mut search_top = None;
+    let mut editing_find = false;
+    if let Some(find) = st.find.as_mut().filter(|_| bar.is_some()) {
+        editing_find = find.editing;
+        search_top = find.terminal.update(&mirror, &link_waker, ui, term, visible_rows as usize);
+    }
     // links follow the screen: recompute when it changed or scrolled, or when the paths on it have been checked
     let seq = m.seq.load(std::sync::atomic::Ordering::Relaxed);
     let checked = st.links_pending && !term.file_cache().busy();
@@ -706,14 +767,14 @@ fn draw_terminal(waker: crate::pane::Waker, ui: &mut Ui, term: &mut crate::panes
     }
     // a remote viewer grew the pty past the tile: show its bottom-left
     let (pty_rows, _) = term.pty_size();
-    let view_top = if pty_rows > rows && term.scroll_offset() == 0 {
+    let view_top = if let Some(top) = search_top { top } else if pty_rows > visible_rows && term.scroll_offset() == 0 {
         let screen = m.lock();
         let text = tdraw::screen_text(&screen);
         let last = text.iter().rposition(|l| !l.is_empty()).unwrap_or(0);
         let cursor = screen.term.grid().cursor.point.line.0.max(0) as usize;
         drop(screen);
         let end = last.max(cursor) + 1;
-        end.saturating_sub(rows as usize).min((pty_rows - rows) as usize)
+        end.saturating_sub(visible_rows as usize).min((pty_rows - visible_rows) as usize)
     } else {
         0
     };
@@ -725,13 +786,16 @@ fn draw_terminal(waker: crate::pane::Waker, ui: &mut Ui, term: &mut crate::panes
     let view = tdraw::View {
         area,
         scroll: term.scroll_offset(),
-        focused: b.focused && focused_window,
-        cursor: true,
+        focused: b.focused && focused_window && !editing_find,
+        cursor: !editing_find,
         links: &st.links,
         hover_link: hover_link.as_ref(),
         view_top,
     };
     st.drawn = tdraw::draw(ui, m, pal, &view);
+    if let Some(find) = st.find.as_ref().filter(|_| bar.is_some()) {
+        find.terminal.highlight(ui, &st.drawn, view_top);
+    }
     draw_booting(ui, term, m, area);
     // the program's own mouse use decides the pointer; prompt options light up under it
     let body = Rect::new(content.x, content.y, content.w, content.h);

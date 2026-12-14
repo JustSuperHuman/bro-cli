@@ -6,6 +6,7 @@
 use crate::audio::{self, Capture, Resampler, TARGET_RATE};
 use crate::live::{self, LIVE_RATE, Out};
 use crate::playback::Player;
+use crate::realtime_dictation;
 use crate::hotkey::machine::Signal;
 use crate::transcribe::{self, Request};
 use crate::{DEFAULT_MODEL, Shared, VoiceEvent};
@@ -32,7 +33,10 @@ struct Take {
     id: u64,
     capture: Capture,
     resampler: Resampler,
+    rate: u32,
     pcm: Vec<i16>,
+    realtime: Option<realtime_dictation::Stream>,
+    streamed: usize,
     /// Start of the current level window in `pcm`.
     window: usize,
     last_level: Instant,
@@ -40,8 +44,15 @@ struct Take {
 }
 
 impl Take {
-    fn push(&mut self, chunk: &[f32]) -> Option<f32> {
+    fn push(&mut self, chunk: &[f32], limit: usize) -> Option<f32> {
         self.resampler.push(chunk, &mut self.pcm);
+        self.pcm.truncate(limit);
+        if let Some(stream) = &self.realtime
+            && self.pcm.len() - self.streamed >= self.rate as usize / 12
+        {
+            stream.push(&self.pcm[self.streamed..]);
+            self.streamed = self.pcm.len();
+        }
         if self.last_level.elapsed() < LEVEL_EVERY || self.window >= self.pcm.len() {
             return None;
         }
@@ -53,7 +64,7 @@ impl Take {
     }
 }
 
-pub fn run(shared: Arc<Shared>, tx: Sender<Msg>, rx: Receiver<Msg>) {
+pub fn run(shared: Arc<Shared>, tx: Sender<Msg>, rx: Receiver<Msg>, realtime: bool) {
     if let Some(cfg) = shared.cfg.live.clone() {
         return run_live(shared, cfg, tx, rx);
     }
@@ -64,7 +75,8 @@ pub fn run(shared: Arc<Shared>, tx: Sender<Msg>, rx: Receiver<Msg>) {
         use cpal::traits::{DeviceTrait, HostTrait};
         let _ = host.default_input_device().map(|d| d.default_input_config());
     }
-    let cap = shared.cfg.max_secs.max(1) as usize * TARGET_RATE as usize;
+    let rate = if realtime { realtime_dictation::RATE } else { TARGET_RATE };
+    let cap = shared.cfg.max_secs.max(1) as usize * rate as usize;
     let mut take: Option<Take> = None;
     let mut next_id = 0u64;
     while let Ok(msg) = rx.recv() {
@@ -86,12 +98,19 @@ pub fn run(shared: Arc<Shared>, tx: Sender<Msg>, rx: Receiver<Msg>) {
                 });
                 match audio::open(&host, sink) {
                     Ok(capture) => {
-                        let resampler = Resampler::new(capture.rate);
+                        let resampler = if realtime {
+                            Resampler::with_rates(capture.rate, rate)
+                        } else {
+                            Resampler::new(capture.rate)
+                        };
                         take = Some(Take {
                             id,
                             capture,
                             resampler,
-                            pcm: Vec::with_capacity(TARGET_RATE as usize * 10),
+                            rate,
+                            pcm: Vec::with_capacity(rate as usize * 10),
+                            realtime: if realtime { realtime_dictation::Stream::start(shared.clone()) } else { None },
+                            streamed: 0,
                             window: 0,
                             last_level: Instant::now(),
                             loudest: 0.0,
@@ -130,7 +149,7 @@ pub fn run(shared: Arc<Shared>, tx: Sender<Msg>, rx: Receiver<Msg>) {
                     }
                     Ok(samples) => {
                         let t = take.as_mut().expect("checked above");
-                        if let Some(level) = t.push(&samples) {
+                        if let Some(level) = t.push(&samples, cap) {
                             shared.emit(VoiceEvent::Level(level));
                         }
                         if t.pcm.len() >= cap {
@@ -146,11 +165,10 @@ pub fn run(shared: Arc<Shared>, tx: Sender<Msg>, rx: Receiver<Msg>) {
 }
 
 fn finish(shared: &Arc<Shared>, t: Take) {
-    let Take { capture, mut pcm, window, loudest, .. } = t;
+    let Take { capture, pcm, rate, realtime, streamed, window, loudest, .. } = t;
     drop(capture);
     let loudest = loudest.max(audio::rms(&pcm[window.min(pcm.len())..]));
-    pcm.truncate(shared.cfg.max_secs.max(1) as usize * TARGET_RATE as usize);
-    if pcm.len() < shared.cfg.min_ms as usize * TARGET_RATE as usize / 1000 {
+    if pcm.len() < shared.cfg.min_ms as usize * rate as usize / 1000 {
         return shared.emit(VoiceEvent::Cancelled);
     }
     if pcm.iter().all(|&s| s == 0) {
@@ -163,6 +181,14 @@ fn finish(shared: &Arc<Shared>, t: Take) {
     let owned = shared.clone();
     let spawned = std::thread::Builder::new().name("bro-voice-transcribe".into()).spawn(move || {
         let shared = owned;
+        if shared.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(stream) = realtime
+            && let Some(text) = stream.finish(&pcm[streamed..], &shared)
+        {
+            return shared.emit(if text.is_empty() { VoiceEvent::Cancelled } else { VoiceEvent::Transcript(text) });
+        }
         if shared.stopped.load(Ordering::Acquire) {
             return;
         }
@@ -179,7 +205,7 @@ fn finish(shared: &Arc<Shared>, t: Take) {
             prompt: shared.prompt.lock().unwrap_or_else(|p| p.into_inner()).clone(),
             keywords: shared.keywords.lock().unwrap_or_else(|p| p.into_inner()).clone(),
         };
-        let wav = audio::wav(&pcm, TARGET_RATE);
+        let wav = audio::wav(&pcm, rate);
         let fallback = cfg.model == DEFAULT_MODEL;
         match transcribe::transcribe(&cfg.base_url, &key, &cfg.api_key_env, &req, &wav, fallback) {
             Ok(text) if text.is_empty() => shared.emit(VoiceEvent::Cancelled),

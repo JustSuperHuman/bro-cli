@@ -173,7 +173,7 @@ pub fn of_computer(computer: &Value, service: Option<&str>, now_ms: i64, own_ver
             format!("Remote access is turned off on {name}."),
             "access turned off",
             vec![
-                format!("On {name}, open Bro's Settings, go to Remote Control and turn on \"Reach this computer from your account\"."),
+                format!("On {name}, open Bro's Settings → Remote Control → JustConnect and check the access switches."),
                 "Or run `bro computers enable` in a terminal there. Nothing is reinstalled: access comes back at once.".into(),
             ],
         );
@@ -319,7 +319,7 @@ pub fn of_failure(error: &anyhow::Error, name: Option<&str>) -> Diagnosis {
                 "not on your account",
                 vec![
                     "Run `bro computers list` to see the computers you can reach.".into(),
-                    "If it should be there, turn on \"Reach this computer from your account\" in its Bro settings.".into(),
+                    "Check the JustConnect switches in Bro’s Remote Control settings on that computer.".into(),
                 ],
             ),
             409 if r.message.to_ascii_lowercase().contains("offline") => stop(

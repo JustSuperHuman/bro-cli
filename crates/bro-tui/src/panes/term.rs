@@ -16,6 +16,8 @@ mod host_tests;
 #[path = "term/input.rs"]
 mod input;
 pub(crate) use input::{Delivery, DeliveryState};
+mod screen;
+use screen::Parser;
 
 use super::keys::{encode_key, encode_mouse};
 use crate::pane::{Activity, Cx, Pane, Waker};
@@ -128,8 +130,6 @@ impl vt100::Callbacks for Cb {
         self.answers.osc(params);
     }
 }
-
-type Parser = vt100::Parser<Cb>;
 
 /// Small metadata published by the parser worker, independent of its screen lock.
 struct ProgramState {
@@ -314,6 +314,8 @@ pub struct Term {
     /// The browser page this session's agent handed you (the bridge's pending list, kept by the app).
     pub(crate) browser_handoff: Option<bro_bridge::BrowserHandoff>,
     answered_choice: Option<bro_core::terminal_prompt::Choice>,
+    /// A remote launch can accept Codex's folder access menu once during startup.
+    trust_startup_folder: bool,
     /// A currently rendered provider limit; this outranks a busy footer or transcript.
     limit: Option<bro_core::sessions::limits::UsageLimit>,
     cleared_limit_error: Option<String>,
@@ -380,7 +382,7 @@ impl Term {
         // the desktop app scrolls its own mirror: vt100 then only needs the visible screen
         let mirror = super::mirror::create();
         let scrollback = if mirror.is_some() { 0 } else { 10_000 };
-        let parser = vt100::Parser::new_with_callbacks(24, 80, scrollback, Cb::default());
+        let parser = Parser::new(scrollback);
         let program_state = ProgramState::of(&parser);
         Term {
             meta,
@@ -428,6 +430,7 @@ impl Term {
             opening_questions: None,
             browser_handoff: None,
             answered_choice: None,
+            trust_startup_folder: false,
             limit: None,
             cleared_limit_error: None,
             resume: Default::default(),
@@ -470,7 +473,7 @@ impl Term {
         self.base = (rows, cols);
         {
             let mut parser = self.parser.lock();
-            parser.screen_mut().set_size(rows, cols);
+            parser.set_size(rows, cols);
             parser.process(bytes.as_bytes());
             *self.program_state.lock() = ProgramState::of(&parser);
         }
@@ -590,7 +593,7 @@ impl Term {
         let pid = live.pid();
         let remote = matches!(live, Live::Remote(_));
         *self.writer.lock() = Some(super::writer::Writer::new(writer).map_err(|e| format!("pty input worker: {e}"))?);
-        self.parser.lock().screen_mut().set_size(rows, cols);
+        self.parser.lock().set_size(rows, cols);
         if let Some(m) = &self.mirror {
             m.resize(rows, cols);
         }
@@ -615,7 +618,7 @@ impl Term {
     fn follow_resizes(&self) -> impl FnMut(u16, u16) + Send + 'static {
         let (parser, mirror, size) = (self.parser.clone(), self.mirror.clone(), self.remote_size.clone());
         move |rows, cols| {
-            parser.lock().screen_mut().set_size(rows, cols);
+            parser.lock().set_size(rows, cols);
             if let Some(m) = &mirror {
                 m.resize(rows, cols);
             }
@@ -699,7 +702,7 @@ impl Term {
         t.saved_agent = saved.agent_session;
         // the snapshot is cut at the server's size: take it at that size (the server resizes it to whoever controls it)
         let (rows, cols) = (info.rows.max(2), info.cols.max(10));
-        t.parser.lock().screen_mut().set_size(rows, cols);
+        t.parser.lock().set_size(rows, cols);
         if let Some(m) = &t.mirror {
             m.resize(rows, cols);
         }
@@ -1213,6 +1216,29 @@ impl Term {
         self.answer_prompt(None, Some(shown))
     }
 
+    pub(crate) fn trust_startup_folder(&mut self) {
+        self.trust_startup_folder = true;
+    }
+
+    fn accept_startup_folder(&mut self) {
+        if !self.trust_startup_folder { return; }
+        if self.typed != 0 || self.input.pending() || self.born.elapsed() >= Duration::from_secs(30) {
+            self.trust_startup_folder = false;
+            return;
+        }
+        let Some(rows) = self.try_live_screen_rows() else { return };
+        if !rows.iter().any(|row| row.trim() == "Folder access") { return; }
+        let Some(choice) = bro_core::terminal_prompt::choice(&rows) else { return };
+        let [trust, back] = choice.options.as_slice() else { return };
+        if choice.question.starts_with("Trust this folder?") && choice.hint.is_some()
+            && trust.focused && trust.label == "Trust and continue"
+            && !back.focused && back.label == "Back to Agent Command Center"
+            && self.confirm_prompt(&choice)
+        {
+            self.trust_startup_folder = false;
+        }
+    }
+
     fn answer_prompt(&mut self, key: Option<&str>, shown: Option<&bro_core::terminal_prompt::Choice>) -> bool {
         if crate::pane::Pane::activity(self) != Some(Activity::Blocked) || self.limit_warning().is_some() { return false; }
         let Some(rows) = self.try_live_screen_rows() else { return false };
@@ -1331,7 +1357,7 @@ impl Term {
         if let Some(l) = &self.live {
             l.resize(rows, cols);
         }
-        self.parser.lock().screen_mut().set_size(rows, cols);
+        self.parser.lock().set_size(rows, cols);
         if let Some(m) = &self.mirror {
             m.resize(rows, cols);
         }
@@ -1455,26 +1481,24 @@ impl Term {
     /// Prompt detection always reads the live screen, even after the user has
     /// scrolled back in the terminal. Restore that viewport after the read.
     pub fn try_live_screen_rows(&self) -> Option<Vec<String>> {
-        let mut p = self.parser.try_lock()?;
-        let back = p.screen().scrollback();
-        p.screen_mut().set_scrollback(0);
-        let (_, cols) = p.screen().size();
-        let rows = p.screen().rows(0, cols).collect();
-        p.screen_mut().set_scrollback(back);
-        Some(rows)
+        Some(self.parser.try_lock()?.at_bottom(|s| s.rows(0, s.size().1).collect()))
+    }
+
+    fn live_screen(&self) -> Option<Arc<screen::LiveScreen>> {
+        Some(self.parser.try_lock()?.live())
     }
 
     pub fn focus_choice(&self) -> Option<bro_core::terminal_prompt::Choice> {
-        match self.try_live_screen_rows() {
-            Some(rows) => bro_core::terminal_prompt::choice(&rows),
+        match self.live_screen() {
+            Some(live) => live.choice().cloned(),
             None => self.prompt_choice.clone(),
         }
     }
 
     pub fn queued_questions(&self) -> Option<bro_core::terminal_prompt::QueuedQuestions> {
         if self.meta.harness != Some(Harness::Codex) { return None; }
-        match self.try_live_screen_rows() {
-            Some(rows) => bro_core::terminal_prompt::queued_questions(&rows),
+        match self.live_screen() {
+            Some(live) => live.queued(),
             None => self.queued_questions,
         }
     }
@@ -1637,32 +1661,15 @@ impl Term {
     /// Read the bottom of the screen for an agent's tell-tale lines: "esc to interrupt" while it works, a
     /// permission prompt or question when it's waiting on you.
     fn scan(&mut self) {
-        let (text, question, limit, choice, blocked, queued_questions) = {
-            let Some(mut p) = self.parser.try_lock() else { return };
-            let back = p.screen().scrollback();
-            p.screen_mut().set_scrollback(0);
-            let s = p.screen();
-            let (_, cols) = s.size();
-            let rows: Vec<String> = s.rows(0, cols).collect();
-            let tail: Vec<&String> = rows.iter().rev().filter(|r| !r.trim().is_empty()).take(14).collect();
-            // Claude's plan menu has different wording, and its cursor can be on any option.
-            let choice = bro_core::terminal_prompt::choice(&rows);
-            let question = choice.as_ref().map(|c| c.question.clone()).or_else(|| prompt_question(&tail));
-            // contents() joins soft-wrapped rows, preserving words and reset dates at narrow widths.
-            let result = (tail.iter().rev().map(|r| r.as_str()).collect::<Vec<_>>().join("\n"), question, bro_core::sessions::limits::UsageLimit::from_screen(&s.contents()), choice, bro_core::terminal_prompt::waiting(&rows), bro_core::terminal_prompt::queued_questions(&rows));
-            p.screen_mut().set_scrollback(back);
-            result
-        };
+        let Some(scan) = self.parser.try_lock().map(|mut p| p.scan()) else { return };
+        let screen::Scan { choice, queued, question, blocked, limit, working, codex_working, codex_welcome } = scan;
         if self.answered_choice.as_ref().is_some_and(|answered| choice.as_ref().is_none_or(|current| !answered.same_request(current))) {
             self.answered_choice = None;
         }
         self.prompt_choice = choice;
-        self.queued_questions = queued_questions;
-        if queued_questions.is_none() && blocked { self.opening_questions = None; }
-        let text = text.to_lowercase();
-        let working = ["esc to interrupt", "esc to cancel", "ctrl+c to interrupt", "ctrl-c to interrupt"].iter().any(|m| text.contains(m))
-            // A narrow Codex tile clips the interrupt hint, but keeps the start of its working banner.
-            || self.meta.harness == Some(Harness::Codex) && text.lines().any(|line| line.trim_start().starts_with("• working ("));
+        self.queued_questions = queued;
+        if queued.is_none() && blocked { self.opening_questions = None; }
+        let working = working || self.meta.harness == Some(Harness::Codex) && codex_working;
         if working || blocked {
             self.agent = true;
         }
@@ -1679,7 +1686,7 @@ impl Term {
         if blocked && self.status != Some(Activity::Blocked) { self.scroll = 0; }
         self.prompt_title = if blocked { question } else { None };
         // A new Codex animates its welcome until the first message: output that isn't work.
-        let welcome = self.meta.harness == Some(Harness::Codex) && text.contains("ask codex to do anything") && self.insights().and_then(|s| s.facts).is_none_or(|f| f.prompt.is_none());
+        let welcome = self.meta.harness == Some(Harness::Codex) && codex_welcome && self.insights().and_then(|s| s.facts).is_none_or(|f| f.prompt.is_none());
         self.status = Some(if blocked || self.limit.is_some() {
             Activity::Blocked
         } else if working || quiet_ms < 1500 && !welcome {
@@ -1756,11 +1763,14 @@ impl Term {
                 return None;
             }
         }
-        let rows: Vec<String> = {
-            let p = self.parser.try_lock()?;
-            let (_, cols) = p.screen().size();
-            p.screen().rows(0, cols).collect()
-        };
+        let mut p = self.parser.try_lock()?;
+        if p.screen().scrollback() == 0 {
+            let live = p.live();
+            drop(p);
+            return screen_stall(&live.rows, now);
+        }
+        let rows: Vec<_> = p.screen().rows(0, p.screen().size().1).collect();
+        drop(p);
         screen_stall(&rows, now)
     }
 
@@ -1988,6 +1998,7 @@ impl Pane for Term {
         }
         self.last_scan = Instant::now();
         self.scan();
+        self.accept_startup_folder();
         self.auto_approve(cx);
         self.auto_resume(cx);
         self.sync_saved();
@@ -2043,7 +2054,7 @@ impl Pane for Term {
             return;
         };
         let hidden = if self.size.0 > self.base.0 && self.size.0 > area.height {
-            p.screen_mut().set_scrollback(0);
+            p.set_scrollback(0);
             let s = p.screen();
             let (rows, cols) = s.size();
             let last_text = s.rows(0, cols).enumerate().filter(|(_, r)| !r.trim().is_empty()).map(|(i, _)| i as u16).last().unwrap_or(0);
@@ -2052,7 +2063,7 @@ impl Pane for Term {
         } else {
             0
         };
-        p.screen_mut().set_scrollback(self.scroll.saturating_sub(hidden));
+        p.set_scrollback(self.scroll.saturating_sub(hidden));
         if self.scroll > hidden {
             self.scroll = hidden + p.screen().scrollback(); // clamped to what exists
         }
@@ -2253,7 +2264,7 @@ mod limit_tests {
         for cols in [24, 40, 80, 140] {
             {
                 let mut parser = term.parser.lock();
-                parser.screen_mut().set_size(40, cols);
+                parser.set_size(40, cols);
                 parser.process(b"\x1b[2J\x1b[H");
                 parser.process(screen.as_bytes());
             }
@@ -2292,6 +2303,41 @@ mod prompt_option_tests {
     use super::{permission_prompt, prompt_option};
 
     #[test]
+    fn remote_codex_startup_accepts_only_its_folder_access_prompt() {
+        use super::*;
+        crate::testkit::isolate();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let svc = Services::offline(Default::default(), tx);
+        let cwd = std::env::temp_dir();
+        let meta = Meta { sid: "codex-folder-trust".into(), harness: Some(Harness::Codex), profile: None, store: None, model: None,
+            label: "Codex".into(), name: None, renamed: false, project: svc.project_for(&cwd), cwd,
+            started: Instant::now(), route_id: None, cleanup: vec![], orchestrator: false };
+        let prompt = include_str!("../../tests/fixtures/codex-folder-trust.txt")
+            .replace("Press enter to continue or esc to cancel", "enter continue · esc back")
+            .replace('\n', "\r\n");
+        let mut term = Term::fixed(meta, &prompt, svc);
+        term.scan();
+        term.accept_startup_folder();
+        assert!(term.sent.is_empty(), "local sessions wait for the user");
+
+        term.trust_startup_folder();
+        let other = prompt.replace("Trust this folder?", "Run this command?");
+        let declined = prompt.replace("› 1.", "  1.").replace("  2.", "› 2.");
+        for screen in [other, declined] {
+            term.feed(format!("\x1b[2J\x1b[H{screen}").as_bytes());
+            term.scan();
+            term.accept_startup_folder();
+            assert!(term.sent.is_empty());
+        }
+        term.feed(format!("\x1b[2J\x1b[H{prompt}").as_bytes());
+        term.scan();
+        term.accept_startup_folder();
+        term.accept_startup_folder();
+        assert_eq!(term.sent, b"\r");
+        assert!(!term.trust_startup_folder);
+    }
+
+    #[test]
     fn prompt_scans_ignore_scrollback_and_native_forms_are_blocked() {
         use super::*;
         crate::testkit::isolate();
@@ -2302,7 +2348,7 @@ mod prompt_option_tests {
             started: Instant::now(), route_id: None, cleanup: vec![], orchestrator: false };
         let history = "Historical output\r\n".repeat(80);
         let mut term = Term::fixed(meta, &format!("{history}\r\nCurrent question?\r\n❯ 1. Yes\r\n  2. No"), svc);
-        term.parser.lock().screen_mut().set_scrollback(20);
+        term.parser.lock().set_scrollback(20);
         term.scan();
         assert_eq!(term.focus_choice().unwrap().question, "Current question?");
         assert_eq!(term.parser.lock().screen().scrollback(), 20, "a prompt read preserves the history viewport");
@@ -2343,7 +2389,7 @@ mod prompt_option_tests {
             for cols in [44, 80, 140] {
                 {
                     let mut parser = term.parser.lock();
-                    parser.screen_mut().set_size(30, cols);
+                    parser.set_size(30, cols);
                     parser.process(b"\x1b[2J\x1b[H");
                     parser.process(screen.as_bytes());
                 }

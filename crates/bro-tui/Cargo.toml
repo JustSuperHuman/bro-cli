@@ -60,6 +60,7 @@ alacritty_terminal = { version = "0.26", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 # image-data: the media panel's Copy puts pictures on the clipboard (macOS and Linux; Windows writes its own)
 arboard = { version = "3.7", default-features = false, features = ["image-data"], optional = true }
+pulldown-cmark = { version = "0.13", default-features = false }
 
 # the desktop app's HTML previews: the system's web view (WebView2, WKWebView) over the preview card. Linux keeps
 # the source: WebKitGTK would need a GTK loop beside winit's.

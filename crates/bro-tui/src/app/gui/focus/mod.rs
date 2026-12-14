@@ -16,6 +16,9 @@
 
 mod arrive;
 mod markdown;
+mod search;
+pub(super) use search::Search;
+use search::{Part as FindPart, Piece as FindPiece};
 mod pixels;
 mod sound;
 mod quips;
@@ -41,7 +44,7 @@ use bro_core::sessions::tasks::Task;
 use subagents::Subs;
 use bro_gfx::text::{Align, Span as GSpan, TextOpts};
 use bro_gfx::{Color, Fill, Point, Quad, Rect};
-use markdown::{Block, Mark, Span};
+use markdown::{Alignment, Block, BlockQuoteKind, Mark, Span};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -124,6 +127,7 @@ pub enum Mood {
 /// What the window keeps per session in focus mode: layout and motion (the text is the conversation's, the
 /// reply box the app's).
 pub struct View {
+    pub(super) git: Option<super::git::Badge>,
     /// px scrolled from the top of the conversation
     top: f32,
     /// new messages scroll into view (you're at the bottom)
@@ -264,6 +268,7 @@ impl Sel {
 impl Default for View {
     fn default() -> View {
         View {
+            git: None,
             top: 0.0,
             follow: true,
             total: 0.0,
@@ -593,8 +598,9 @@ pub fn header_status(app: &App, ui: &mut Ui, id: PaneId, view: Option<&View>, ri
 
 /// Draw `id`'s conversation in `content` (the card under its header).
 #[allow(clippy::too_many_arguments)]
-pub fn draw(app: &mut App, ui: &mut Ui, id: PaneId, content: Rect, focused: bool, session_location: Option<Rect>, v: &mut View, media: &mut Media, apps: &mut Apps) {
-    let Some(seen) = seen(app, id) else { return };
+pub fn draw(app: &mut App, ui: &mut Ui, id: PaneId, content: Rect, focused: bool, session_location: Option<Rect>, v: &mut View, media: &mut Media, apps: &mut Apps, find: Option<&mut super::find::Find>) {
+    let Some(mut seen) = seen(app, id) else { return };
+    if let Some(git) = &v.git { seen.branch = Some(git.branch.clone()); }
     super::backdrop::aurora(ui,content);
     v.quip_preview.hovered = None;
     // the choice on screen: read when the screen is free, kept while it waits on you
@@ -672,7 +678,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, id: PaneId, content: Rect, focused: bool
     let bottom = bottom - dock_h;
     // a little room under the header: the text scrolls away under a fade, not against its line
     let area = Rect::new(content.x, content.y + 6.0, content.w, (bottom - 8.0 - content.y - 6.0).max(0.0));
-    conversation(app, ui, id, area, Rect::new(mx, area.y, measure, area.h), if lens.is_some() { &lc } else { &c }, &seen, v, mood, media, apps, &subs, lens.as_ref(), session_location.is_some());
+    conversation(app, ui, id, area, Rect::new(mx, area.y, measure, area.h), if lens.is_some() { &lc } else { &c }, &seen, v, mood, media, apps, &subs, lens.as_ref(), session_location.is_some(), find);
     // the strip keeps what it last held while it fades away
     if at_work {
         v.dock_last = Some((running.clone(), seen.tasks.clone()));
@@ -740,6 +746,7 @@ struct Paint<'a> {
     apps: AppPaint<'a>,
     /// the text drawn can be selected (the conversation's items, not the header or what's on its way)
     text: TextPaint,
+    find: search::Paint<'a>,
     /// the subagents the frame knows (the steps that started them get cards), and those a click opens
     subs: Option<&'a Subs>,
     opened: Vec<String>,
@@ -757,6 +764,8 @@ struct TextPaint {
     lead: String,
     runs: Vec<Run>,
     sel: Option<(Pos, Pos)>,
+    part: FindPart,
+    cells: Vec<(FindPart, usize)>,
 }
 
 impl TextPaint {
@@ -766,6 +775,8 @@ impl TextPaint {
         self.seq = 0;
         self.gap = "\n\n";
         self.lead.clear();
+        self.part = FindPart::Message;
+        self.cells.clear();
     }
 }
 
@@ -801,7 +812,8 @@ fn selection_rects(layout: &bro_gfx::text::Layout, at: Point, scale: f32, range:
     let mut out = vec![];
     let sliver = (layout.lines.first().map_or(16.0, |l| l.height) * 0.3).max(3.0);
     let n = layout.lines.len();
-    for (i, line) in layout.lines.iter().enumerate() {
+    let first = layout.lines.partition_point(|line| line.text.end < range.start);
+    for (i, line) in layout.lines.iter().enumerate().skip(first).take_while(|(_, l)| l.text.start <= range.end) {
         let lt = &line.text;
         let a = range.start.max(lt.start);
         let b = range.end.min(lt.end);
@@ -851,7 +863,7 @@ struct Card {
 
 impl Paint<'_> {
     fn measuring<'b>(id: PaneId) -> Paint<'b> {
-        Paint { draw: false, id, links: vec![], pictures: vec![], sounds: vec![], media: None, resolve: None, apps: AppPaint::default(), text: TextPaint::default(), subs: None, opened: vec![], quip_hover: None }
+        Paint { draw: false, id, links: vec![], pictures: vec![], sounds: vec![], media: None, resolve: None, apps: AppPaint::default(), text: TextPaint::default(), find: search::Paint::default(), subs: None, opened: vec![], quip_hover: None }
     }
 
     /// Laid-out text about to be drawn at `at`: the selection goes under it, and a drag can land on it.
@@ -865,6 +877,11 @@ impl Paint<'_> {
         // the pieces after the first in a block (a code block's lines, a table's rows) follow on the next line
         let gap = std::mem::replace(&mut tp.gap, "\n");
         let lead = std::mem::take(&mut tp.lead);
+        if tp.cells.is_empty() {
+            self.find.text(ui, tp.part, b, at, 0);
+        } else {
+            for (part, base) in tp.cells.drain(..) { self.find.text(ui, part, b, at, base); }
+        }
         if let Some(sel) = tp.sel
             && let Some(range) = covered(sel, key, b.layout.text.len())
         {
@@ -1115,13 +1132,25 @@ fn history_cache_follows_edits_and_turn_boundaries() {
 /// The conversation, scrolled, in `area` (`col` the text column inside it): the session's, or the subagent's in
 /// `lens` (its own head, its own turn, and none of what you sent).
 #[allow(clippy::too_many_arguments)]
-fn conversation(app: &mut App, ui: &mut Ui, id: PaneId, area: Rect, col: Rect, c: &Typo, seen: &Seen, v: &mut View, mood: Mood, media: &mut Media, apps: &mut Apps, subs: &Subs, lens: Option<&Arc<Subagent>>, header_has_location: bool) {
+fn conversation(app: &mut App, ui: &mut Ui, id: PaneId, area: Rect, col: Rect, c: &Typo, seen: &Seen, v: &mut View, mood: Mood, media: &mut Media, apps: &mut Apps, subs: &Subs, lens: Option<&Arc<Subagent>>, header_has_location: bool, find: Option<&mut super::find::Find>) {
     let t = ui.t;
     let shown: Option<Arc<Conversation>> = match lens {
         Some(s) => Some(lens_conversation(v, s, seen.harness)),
         None => seen.conv.clone(),
     };
     let items = shown.as_ref().map(|c| c.items.as_slice()).unwrap_or_default();
+    let (search, jump) = if let Some(find) = find {
+        find.conversation.update(shown.as_ref(), find.matcher.as_ref());
+        let jump = std::mem::take(&mut find.conversation.matches.reveal);
+        (find.matcher.as_ref().map(|_| &find.conversation), jump)
+    } else { (None, false) };
+    let target = search.and_then(Search::current).map(|hit| hit.item);
+    if let Some(i) = target {
+        v.shown = v.shown.max(items.len() - i);
+        if matches!(items[i].as_ref(), Item::You { .. } | Item::Did { .. }) {
+            v.open.insert(Arc::as_ptr(&items[i]) as usize);
+        }
+    }
     // going into a subagent's conversation or back: what shows is new, so it fades in (the first frame is just there)
     let lens_name = lens.map(|s| s.call.as_str());
     let switched = v.shown_lens.as_ref().is_none_or(|l| l.as_deref() != lens_name);
@@ -1177,9 +1206,13 @@ fn conversation(app: &mut App, ui: &mut Ui, id: PaneId, area: Rect, col: Rect, c
     for (i, it) in items.iter().enumerate().skip(skip) {
         let k = Arc::as_ptr(it) as usize;
         let open = v.open.contains(&k);
+        let mut find_paint = search::Paint { search, item: i, ..search::Paint::default() };
+        let searching_code = matches!(find_paint.current(), Some(FindPart::Markdown(_, FindPiece::Code(_))));
         if matches!(it.as_ref(), Item::Did { .. }) {
             let want = if open { 1.0 } else { 0.0 };
-            let now = ui.spring(("focus-open", id, lens_name, k), want, arrive::FOLD, want);
+            let key = ("focus-open", id, lens_name, k);
+            if jump && target == Some(i) { ui.spring_set(key, want); }
+            let now = ui.spring(key, want, arrive::FOLD, want);
             if now != want {
                 reveals.insert(i, now.clamp(0.0, 1.0));
             }
@@ -1189,16 +1222,17 @@ fn conversation(app: &mut App, ui: &mut Ui, id: PaneId, area: Rect, col: Rect, c
         // known (no height kept)
         let app = matches!(it.as_ref(), Item::Did { steps } if steps.iter().any(|s| s.app.is_some() || subs.get(&s.id).is_some()));
         let moving = reveals.contains_key(&i);
-        let h = match e.and_then(|e| e.h).filter(|_| !moving) {
+        let h = match e.and_then(|e| e.h).filter(|_| !moving && !searching_code) {
             Some((w, s, o, n, h)) if !app && (w - col.w).abs() < 0.5 && (s - c.body).abs() < 0.01 && o == open && n == narration[i] => h,
             _ => {
                 let blocks = e.and_then(|e| e.blocks.clone());
                 let mut p = Paint::measuring(id);
+                p.find = std::mem::take(&mut find_paint);
                 p.apps.cards = Some(&cards);
                 p.apps.reveal = reveals.get(&i).copied();
                 p.subs = Some(subs);
                 let h = item(ui, c, it, blocks.as_deref(), &pics[i], i, Point::new(col.x, 0.0), col.w, open, narration[i], &mut p);
-                if !moving && let Some(e) = v.cache.get_mut(&k) {
+                if !moving && !searching_code && let Some(e) = v.cache.get_mut(&k) {
                     e.h = Some((col.w, c.body, open, narration[i], h));
                 }
                 h
@@ -1244,13 +1278,19 @@ fn conversation(app: &mut App, ui: &mut Ui, id: PaneId, area: Rect, col: Rect, c
     if v.follow {
         v.top = max;
     }
+    if jump && let Some(i) = target {
+        let before = heights[..i - skip].iter().filter(|h| **h > 0.0).map(|h| h + gap).sum::<f32>();
+        let pending = sent_hs.iter().zip(&sent_at).filter(|(_, at)| **at <= i).map(|(h, _)| h + gap).sum::<f32>();
+        v.top = (top_pad + before + pending - room * 0.30).max(0.0);
+        v.follow = false;
+    }
     v.top = v.top.clamp(0.0, max);
     v.total = total;
     v.room = room;
     // each conversation (the session's, each subagent's) scrolls on its own, on a spring: a wheel notch while it's
     // still moving carries on from its speed, and what lands at the bottom lifts the text up rather than jumping
     let scroll_key = ("focus-scroll", id, lens_name);
-    if switched {
+    if switched || jump {
         ui.spring_set(scroll_key, v.top);
     }
     let offset = ui.spring(scroll_key, v.top, arrive::SCROLL, v.top);
@@ -1283,7 +1323,7 @@ fn conversation(app: &mut App, ui: &mut Ui, id: PaneId, area: Rect, col: Rect, c
         v.sel = None;
     }
     let selectable = TextPaint { sel: v.sel.as_ref().and_then(Sel::span), ..TextPaint::default() };
-    let mut p = Paint { draw: true, id, links: vec![], pictures: vec![], sounds: vec![], media: Some(media), resolve: Some(&mut resolve), apps: AppPaint { cards: Some(&cards), ..AppPaint::default() }, text: selectable, subs: Some(subs), opened: vec![], quip_hover: None };
+    let mut p = Paint { draw: true, id, links: vec![], pictures: vec![], sounds: vec![], media: Some(media), resolve: Some(&mut resolve), apps: AppPaint { cards: Some(&cards), ..AppPaint::default() }, text: selectable, find: search::Paint { search, viewport: search.map(|_| area), ..search::Paint::default() }, subs: Some(subs), opened: vec![], quip_hover: None };
     ui.clip(area, 0.0);
     let mut y = area.y + 18.0 - offset + (1.0 - lens_in) * arrive::RISE;
     match lens {
@@ -1325,6 +1365,7 @@ fn conversation(app: &mut App, ui: &mut Ui, id: PaneId, area: Rect, col: Rect, c
             // its words can be selected
             p.text.collect = true;
             p.text.item(i);
+            p.find.item = i;
             let (born, reveal) = (arrive.get(&i).copied(), reveals.get(&i).copied());
             let dy = born.map_or(0.0, |k| (1.0 - k) * arrive::RISE);
             p.apps.reveal = reveal;
@@ -1366,6 +1407,14 @@ fn conversation(app: &mut App, ui: &mut Ui, id: PaneId, area: Rect, col: Rect, c
     let runs = std::mem::take(&mut p.text.runs);
     v.opened = std::mem::take(&mut p.opened);
     v.quip_preview.hovered = p.quip_hover.take();
+    if jump && let Some(y) = p.find.target_y {
+        let top = (v.top + y - area.y - room * 0.30).clamp(0.0, max);
+        if (v.top - top).abs() > 1.0 {
+            v.top = top;
+            ui.spring_set(scroll_key, top);
+            ui.wake_after(std::time::Duration::ZERO);
+        }
+    }
     drop(p);
     v.cards = drawn;
     v.retry = retry;
@@ -1460,10 +1509,10 @@ fn draw_session_location(app: &App, ui: &mut Ui, id: PaneId, r: Rect, v: &mut Vi
         Action::Focus(id, target)
     });
     lookup.finish(Some(crate::pane::Waker::new(id, app.tx.clone())));
-    breadcrumb_bar(ui, seen, r, &full, action);
+    breadcrumb_bar(ui, id, seen, r, &full, action);
 }
 
-fn breadcrumb_bar(ui: &mut Ui, seen: &Seen, r: Rect, full: &str, action: Option<Action>) {
+fn breadcrumb_bar(ui: &mut Ui, id: PaneId, seen: &Seen, r: Rect, full: &str, action: Option<Action>) {
     let t = ui.t;
     let mid = r.y + r.h / 2.0;
     let branch = seen.branch.as_deref().filter(|b| !b.is_empty()).map(|branch| {
@@ -1514,8 +1563,9 @@ fn breadcrumb_bar(ui: &mut Ui, seen: &Seen, r: Rect, full: &str, action: Option<
         ui.panel(chip, 12.0, t.text.with_alpha(0.04), t.hairline);
         ui.icon(Rect::new(chip.x + 7.0, chip.y, 14.0, chip.h), "\u{F062C}", 12.0, t.muted);
         ui.draw(&text, Point::new(chip.x + 22.0, mid - text.h / 2.0));
-        if text.layout.truncated && ui.hovered(chip) {
-            widgets::tooltip_under(ui, chip, label, (ui.screen.w - 32.0).min(360.0));
+        ui.hit(chip, Action::GitToggle(Some(id), super::actions::GitEntry::Branches));
+        if ui.hovered(chip) {
+            widgets::tooltip_under(ui, chip, &format!("Branches and worktrees · {label}"), (ui.screen.w - 32.0).min(360.0));
         }
     }
 }
@@ -1548,6 +1598,7 @@ fn intro(ui: &mut Ui, c: &Typo, seen: &Seen, at: Point, w: f32, p: &mut Paint) {
         ui.icon(Rect::new(bx, mid - 8.0, 16.0, 16.0), "\u{E725}", c.small + 1.0, c.faint);
         let bb = ui.line(branch, st, Some((at.x + w - bx - 22.0).max(20.0)));
         ui.draw(&bb, Point::new(bx + 20.0, mid - bb.h / 2.0));
+        ui.hit(Rect::new(bx, mid - 10.0, bb.w + 20.0, 20.0), Action::GitToggle(Some(p.id), super::actions::GitEntry::Branches));
     }
     ui.hline(at.x, at.y + row_h + 8.0, w, t.hairline);
 }
@@ -1612,7 +1663,9 @@ fn item_body(ui: &mut Ui, c: &Typo, it: &Item, blocks: Option<&Vec<Block>>, pics
             let h = (c.small * 1.8).round();
             if p.draw {
                 let b = ui.line(&setting(text).unwrap_or_default(), Style::mono(c.small, c.faint), Some(w));
-                ui.draw(&b, Point::new(at.x, at.y + (h - b.h) / 2.0));
+                let at = Point::new(at.x, at.y + (h - b.h) / 2.0);
+                p.find.text(ui, FindPart::Message, &b, at, 0);
+                ui.draw(&b, at);
             }
             h
         }
@@ -1656,7 +1709,7 @@ fn item_body(ui: &mut Ui, c: &Typo, it: &Item, blocks: Option<&Vec<Block>>, pics
         }
         Item::Did { steps } => did(ui, c, steps, i, at, w, open, p),
         Item::Note { kind: NoteKind::Subagent, text, .. } => subagents::note(ui, c, text, i, at, w, p),
-        Item::Note { kind, text, .. } => note(ui, c, *kind, text, at, w, p.draw),
+        Item::Note { kind, text, .. } => note(ui, c, *kind, text, at, w, p),
     }
 }
 
@@ -1790,13 +1843,30 @@ fn links_over(ui: &mut Ui, c: &Typo, b: &TextBox, spans: &[Span], at: Point, p: 
 
 /// Wrapped text at `at`: its height. Links get an underline and a target.
 #[allow(clippy::too_many_arguments)]
-fn text_block(ui: &mut Ui, c: &Typo, spans: &[Span], at: Point, w: f32, size: f32, ink: Color, w8: u16, italic: bool, p: &mut Paint) -> f32 {
-    let runs = styled(c, spans, size, ink, w8, italic);
+fn text_block(ui: &mut Ui, c: &Typo, spans: &[Span], at: Point, w: f32, size: f32, ink: Color, w8: u16, mono: bool, p: &mut Paint) -> f32 {
+    let mut runs = styled(c, spans, size, ink, w8, false);
+    if !mono {
+        for (span, (_, run)) in spans.iter().zip(&mut runs) {
+            if !span.code {
+                run.face = Style::new(size, run.weight, run.color).face;
+            }
+        }
+    }
     let b = lay(ui, &runs, size, LINE, w, None);
     if p.draw {
         p.run(ui, &b, at);
         ui.draw(&b, at);
         links_over(ui, c, &b, spans, at, p);
+        let mut offset = 0;
+        for span in spans {
+            let end = offset + span.text.len();
+            if span.strike {
+                for r in range_rects(&b, at, &(offset..end), ui.scale) {
+                    ui.hline(r.x, r.y + r.h * 0.52, r.w, c.muted);
+                }
+            }
+            offset = end;
+        }
     }
     b.h
 }
@@ -1806,7 +1876,8 @@ fn text_block(ui: &mut Ui, c: &Typo, spans: &[Span], at: Point, w: f32, size: f3
 fn said(ui: &mut Ui, c: &Typo, blocks: &[Block], at: Point, w: f32, ink: Color, narration: bool, p: &mut Paint) -> f32 {
     let mut y = at.y;
     let mut prev: Option<&Block> = None;
-    for b in blocks {
+    for (block, b) in blocks.iter().enumerate() {
+        p.text.part = FindPart::Markdown(block, FindPiece::Text);
         // headings breathe above; list items sit close together
         y += match (prev, b) {
             (None, _) => 0.0,
@@ -1824,10 +1895,11 @@ fn said(ui: &mut Ui, c: &Typo, blocks: &[Block], at: Point, w: f32, ink: Color, 
                     Mark::Bullet => "-".to_string(),
                     Mark::Number(n) => format!("{n}."),
                     Mark::Check(done) => (if *done { "- [x]" } else { "- [ ]" }).to_string(),
+                    Mark::Continuation => String::new(),
                 };
                 format!("{}{mark} ", "  ".repeat(*depth))
             }
-            Block::Quote(_) => "> ".to_string(),
+            Block::Quote(_) | Block::Callout { .. } => "> ".to_string(),
             _ => String::new(),
         };
         let h = match b {
@@ -1842,11 +1914,12 @@ fn said(ui: &mut Ui, c: &Typo, blocks: &[Block], at: Point, w: f32, ink: Color, 
                 text_block(ui, c, spans, Point::new(at.x, y), w, s.round(), if narration { ink } else { c.text }, weight::BOLD, false, p)
             }
             Block::Item { depth, mark, spans } => {
-                let indent = *depth as f32 * c.adv * 2.0;
+                let indent = (*depth).min(8) as f32 * c.adv * 2.0;
                 let (glyph, cells) = match mark {
                     Mark::Bullet => ("›".to_string(), 2.0),
                     Mark::Number(n) => (format!("{n}."), n.len() as f32 + 2.0),
                     Mark::Check(done) => ((if *done { "[x]" } else { "[ ]" }).to_string(), 4.0),
+                    Mark::Continuation => (String::new(), 2.0),
                 };
                 let mark_w = c.adv * cells;
                 if p.draw {
@@ -1856,15 +1929,16 @@ fn said(ui: &mut Ui, c: &Typo, blocks: &[Block], at: Point, w: f32, ink: Color, 
                 let done = matches!(mark, Mark::Check(true));
                 text_block(ui, c, spans, Point::new(at.x + indent + mark_w, y), (w - indent - mark_w).max(40.0), c.body, if done { c.muted } else { ink }, weight::REGULAR, false, p)
             }
-            Block::Quote(spans) => text_block(ui, c, spans, Point::new(at.x + c.adv * 2.0, y), (w - c.adv * 2.0).max(40.0), c.body, c.muted, weight::REGULAR, true, p),
-            Block::Code { lang, lines } => code(ui, c, lang, lines, Point::new(at.x, y), w, p),
+            Block::Quote(spans) => quote(ui, c, spans, None, Point::new(at.x, y), w, p),
+            Block::Callout { kind, spans } => quote(ui, c, spans, Some(*kind), Point::new(at.x, y), w, p),
+            Block::Code { lang, lines } => code(ui, c, lang, lines, Point::new(at.x, y), w, block, p),
             Block::Rule => {
                 if p.draw {
                     ui.hline(at.x, y + c.lh / 2.0, w, ui.t.hairline);
                 }
                 c.lh
             }
-            Block::Table { rows, header } => table(ui, c, rows, *header, Point::new(at.x, y), w, ink, p),
+            Block::Table { rows, header, alignment } => table(ui, c, rows, *header, alignment, Point::new(at.x, y), w, ink, block, p),
         };
         y += h;
         prev = Some(b);
@@ -1872,34 +1946,126 @@ fn said(ui: &mut Ui, c: &Typo, blocks: &[Block], at: Point, w: f32, ink: Color, 
     y - at.y
 }
 
-fn code(ui: &mut Ui, c: &Typo, lang: &str, lines: &[String], at: Point, w: f32, p: &mut Paint) -> f32 {
+fn quote(ui: &mut Ui, c: &Typo, spans: &[Span], kind: Option<BlockQuoteKind>, at: Point, w: f32, p: &mut Paint) -> f32 {
+    let label = kind.map(|kind| match kind {
+        BlockQuoteKind::Note => "Note",
+        BlockQuoteKind::Tip => "Tip",
+        BlockQuoteKind::Important => "Important",
+        BlockQuoteKind::Warning => "Warning",
+        BlockQuoteKind::Caution => "Caution",
+    });
+    let top = if label.is_some() { c.lh } else { 0.0 };
+    let inset = c.adv * 2.0;
+    let h = top + text_block(ui, c, spans, Point::new(at.x + inset, at.y + top), (w - inset).max(40.0), c.body, c.text, weight::REGULAR, false, p);
+    if p.draw {
+        let border = if label.is_some() { c.link } else { c.faint };
+        ui.top_fill(Rect::new(at.x, at.y + 2.0, 1.0, (h - 4.0).max(1.0)), 0.0, border);
+        if let Some(label) = label {
+            let heading = ui.line(label, Style::mono(c.small, c.link).weight(weight::BOLD), None);
+            ui.draw(&heading, Point::new(at.x + inset, at.y));
+        }
+    }
+    h
+}
+
+thread_local! {
+    static CODE_COLORS: std::cell::RefCell<std::collections::VecDeque<(u64, Arc<Vec<crate::file_view::Styled>>)>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+fn highlighted_code(lang: &str, lines: &[String], theme: &crate::theme::Theme) -> Option<Arc<Vec<crate::file_view::Styled>>> {
+    if lang.is_empty() || lines.iter().map(String::len).sum::<usize>() > 24_000 {
+        return None;
+    }
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    (lang, lines, theme.fg, theme.muted, theme.good, theme.inline, theme.accent, theme.shine, theme.danger).hash(&mut hash);
+    let key = hash.finish();
+    CODE_COLORS.with_borrow_mut(|cache| {
+        if let Some(index) = cache.iter().position(|&(id, _)| id == key) {
+            let entry = cache.remove(index)?;
+            let result = Some(entry.1.clone());
+            cache.push_back(entry);
+            return result;
+        }
+        let result = Arc::new(crate::file_view::highlight(&lines.join("\n"), Path::new(""), lang, theme));
+        if cache.len() >= 24 {
+            cache.pop_front();
+        }
+        cache.push_back((key, result.clone()));
+        Some(result)
+    })
+}
+
+fn code(ui: &mut Ui, c: &Typo, lang: &str, lines: &[String], at: Point, w: f32, block: usize, p: &mut Paint) -> f32 {
     let size = (c.body * 0.86).round();
     let lh = (size * 1.5).round();
-    let shown = lines.len().min(CODE_LINES);
+    let target = match p.find.current() {
+        Some(FindPart::Markdown(found, FindPiece::Code(line))) if found == block => Some(line),
+        _ => None,
+    };
+    let shown = lines.len().min(CODE_LINES.max(target.map_or(0, |line| line + 1)));
     let more = lines.len() - shown;
     let pad = 14.0;
-    let h = shown.max(1) as f32 * lh + 2.0 * pad + if more > 0 { lh } else { 0.0 };
+    let st = Style::mono(size, ui.t.role("codeForeground", c.text.mix(c.code, 0.25)));
+    let inner = (w - 2.0 * pad).max(20.0);
+    let wrapped = target.and_then(|line| lines.get(line)).map(|line| ui.para(line, st, inner, None));
+    let extra = wrapped.as_ref().map_or(0.0, |b| (b.h - lh).max(0.0));
+    let header = if lang.is_empty() { 0.0 } else { lh };
+    let h = shown.max(1) as f32 * lh + extra + 2.0 * pad + header + if more > 0 { lh } else { 0.0 };
     if p.draw {
+        let colors = highlighted_code(lang, &lines[..shown.min(CODE_LINES)], ui.theme);
         let r = Rect::new(at.x, at.y, w, h);
         ui.round(r, radius::OVERLAY, c.well);
         ui.theme_region(r,"codeBackground");
         if ui.theme.aurora(){ui.outline(r,16.0,1.0,ui.t.border);}
         ui.clip(r, radius::OVERLAY);
-        let st = Style::mono(size, ui.t.role("codeForeground", c.text.mix(c.code, 0.25)));
+        let mut y = r.y + pad + header;
         for (i, l) in lines.iter().take(shown).enumerate() {
-            let b = ui.line(l, st, Some(w - 2.0 * pad));
-            let at = Point::new(r.x + pad, r.y + pad + i as f32 * lh + (lh - b.h) / 2.0);
+            let selected = Some(i) == target;
+            let height = lh + if selected { extra } else { 0.0 };
+            if !selected && p.find.viewport.is_some_and(|v| y + height < v.y || y > v.bottom()) {
+                // Selection's run keys stay stable even when a long block is drawn in slices.
+                if p.text.collect { p.text.seq += 1; }
+                y += height;
+                continue;
+            }
+            let single;
+            let b = if let Some(b) = wrapped.as_ref().filter(|_| selected) { b } else {
+                let colored = colors.as_ref().and_then(|colors| colors.get(i))
+                    .filter(|segments| !segments.is_empty() && segments.iter().map(|(_, text)| text.as_str()).collect::<String>() == *l);
+                single = if let Some(colored) = colored {
+                    use ratatui::style::Modifier;
+                    let runs = colored.iter().map(|(style, text)| {
+                        let ink = style.fg.filter(|&fg| fg != ui.theme.fg)
+                            .map_or(st.color, |fg| super::kit::color(fg, st.color, &ui.t.ansi));
+                        let mut run = st.color(ink);
+                        if style.add_modifier.contains(Modifier::BOLD) {
+                            run.weight = weight::BOLD;
+                        }
+                        run.italic = style.add_modifier.contains(Modifier::ITALIC);
+                        (text.clone(), run)
+                    }).collect::<Vec<_>>();
+                    lay(ui, &runs, size, 1.5, inner, Some(1))
+                } else {
+                    ui.line(l, st, Some(inner))
+                };
+                &single
+            };
+            let at = Point::new(r.x + pad, y + (height - b.h) / 2.0);
             // each line selects on its own, and copies on a line of its own
-            p.run(ui, &b, at);
-            ui.draw(&b, at);
+            p.text.part = FindPart::Markdown(block, FindPiece::Code(i));
+            p.run(ui, b, at);
+            ui.draw(b, at);
+            y += height;
         }
         if more > 0 {
             let b = ui.line(&format!("… {more} more line{}", if more == 1 { "" } else { "s" }), Style::mono(size, c.faint), None);
-            ui.draw(&b, Point::new(r.x + pad, r.y + pad + shown as f32 * lh + (lh - b.h) / 2.0));
+            ui.draw(&b, Point::new(r.x + pad, y + (lh - b.h) / 2.0));
         }
         if !lang.is_empty() {
-            let b = ui.line(lang, Style::mono(c.small, c.faint), None);
-            ui.draw(&b, Point::new(r.right() - pad - b.w, r.y + 8.0));
+            let b = ui.line(lang, Style::mono(c.small, c.muted), Some(inner));
+            ui.draw(&b, Point::new(r.x + pad, r.y + 8.0));
         }
         ui.unclip();
     }
@@ -1908,7 +2074,7 @@ fn code(ui: &mut Ui, c: &Typo, lang: &str, lines: &[String], at: Point, w: f32, 
 
 /// A table: its columns lined up on the terminal font's grid when they fit, else a row per line.
 #[allow(clippy::too_many_arguments)]
-fn table(ui: &mut Ui, c: &Typo, rows: &[Vec<Vec<Span>>], header: bool, at: Point, w: f32, ink: Color, p: &mut Paint) -> f32 {
+fn table(ui: &mut Ui, c: &Typo, rows: &[Vec<Vec<Span>>], header: bool, alignment: &[Alignment], at: Point, w: f32, ink: Color, block: usize, p: &mut Paint) -> f32 {
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut widths = vec![0usize; cols];
     for r in rows {
@@ -1921,18 +2087,35 @@ fn table(ui: &mut Ui, c: &Typo, rows: &[Vec<Vec<Span>>], header: bool, at: Point
     if (total as f32) * c.adv <= w {
         for (ri, r) in rows.iter().enumerate() {
             let mut spans: Vec<Span> = vec![];
+            let mut offset = 0;
             for (i, cell) in r.iter().enumerate() {
                 let len = markdown::plain(cell).chars().count();
+                let spare = widths[i].saturating_sub(len);
+                let left = match alignment.get(i) {
+                    Some(Alignment::Right) => spare,
+                    Some(Alignment::Center) => spare / 2,
+                    _ => 0,
+                };
+                if left > 0 {
+                    spans.push(Span { text: " ".repeat(left), ..Span::default() });
+                    offset += left;
+                }
+                if p.draw && p.text.collect && p.find.search.is_some() {
+                    p.text.cells.push((FindPart::Markdown(block, FindPiece::Cell(ri, i)), offset));
+                }
                 for s in cell {
+                    offset += s.text.len();
                     let mut s = s.clone();
                     s.bold |= header && ri == 0;
                     spans.push(s);
                 }
                 if i + 1 < cols {
-                    spans.push(Span { text: " ".repeat(widths[i].saturating_sub(len) + 3), ..Span::default() });
+                    let pad = spare - left + 3;
+                    spans.push(Span { text: " ".repeat(pad), ..Span::default() });
+                    offset += pad;
                 }
             }
-            let h = text_block(ui, c, &spans, Point::new(at.x, y), w + c.adv * 4.0, c.body, ink, weight::REGULAR, false, p);
+            let h = text_block(ui, c, &spans, Point::new(at.x, y), w + c.adv * 4.0, c.body, ink, weight::REGULAR, true, p);
             y += h;
             if header && ri == 0 {
                 if p.draw {
@@ -1944,17 +2127,24 @@ fn table(ui: &mut Ui, c: &Typo, rows: &[Vec<Vec<Span>>], header: bool, at: Point
     } else {
         for (ri, r) in rows.iter().enumerate() {
             let mut spans: Vec<Span> = vec![];
+            let mut offset = 0;
             for (i, cell) in r.iter().enumerate() {
                 if i > 0 {
-                    spans.push(Span { text: "  ·  ".into(), ..Span::default() });
+                    let delimiter = "  ·  ";
+                    spans.push(Span { text: delimiter.into(), ..Span::default() });
+                    offset += delimiter.len();
+                }
+                if p.draw && p.text.collect && p.find.search.is_some() {
+                    p.text.cells.push((FindPart::Markdown(block, FindPiece::Cell(ri, i)), offset));
                 }
                 for s in cell {
+                    offset += s.text.len();
                     let mut s = s.clone();
                     s.bold |= header && ri == 0;
                     spans.push(s);
                 }
             }
-            y += text_block(ui, c, &spans, Point::new(at.x, y), w, c.body, ink, weight::REGULAR, false, p) + 4.0;
+            y += text_block(ui, c, &spans, Point::new(at.x, y), w, c.body, ink, weight::REGULAR, true, p) + 4.0;
         }
     }
     y - at.y
@@ -2230,7 +2420,7 @@ fn did(ui: &mut Ui, c: &Typo, steps: &[Step], i: usize, at: Point, w: f32, open:
         if k < 1.0 {
             ui.clip(block, 0.0);
         }
-        for s in steps {
+        for (step, s) in steps.iter().enumerate() {
             let m = y + row_h / 2.0;
             let sr = Rect::new(at.x + 18.0, y, w - 18.0, row_h);
             let file = step_file(s, p);
@@ -2273,16 +2463,31 @@ fn did(ui: &mut Ui, c: &Typo, steps: &[Step], i: usize, at: Point, w: f32, open:
             let ink = if s.kind == StepKind::Skill { c.text } else { c.text.mix(c.muted, 0.3) };
             let mut runs = label_runs(&s.label, ink, c.muted, c.small);
             // what it was done to, after it (a server's name is the tag)
-            let detail = if s.kind == StepKind::Mcp { None } else { s.detail.as_deref() };
-            if let Some(d) = detail.map(|d| d.lines().next().unwrap_or_default()).filter(|d| !d.is_empty() && !s.label.contains(*d)) {
+            if let Some(d) = search::step_detail(s) {
                 let d = match s.line.filter(|_| file.is_some()) {
                     Some(l) => format!("{d}:{l}"),
                     None => d.to_string(),
                 };
                 runs.push((format!("   {d}"), Style::mono(c.small, c.faint)));
             }
-            let b = ui.rich(&runs, c.small, Some((right - 8.0 - lx).max(20.0)), false, Some(1));
-            ui.draw(&b, Point::new(lx, m - b.h / 2.0));
+            let part = FindPart::Step(step);
+            let width = (right - 8.0 - lx).max(20.0);
+            if let Some(bytes) = p.find.current_bytes(part) {
+                let b = ui.rich(&runs, c.small, None, false, Some(1));
+                let start = b.layout.caret_x(bytes.start) / ui.scale;
+                let end = b.layout.caret_x(bytes.end) / ui.scale;
+                let shift = (end - width + 4.0).clamp(0.0, start.max(0.0));
+                let origin = Point::new(lx - shift, m - b.h / 2.0);
+                ui.clip(Rect::new(lx, origin.y, width, b.h), 0.0);
+                p.find.text(ui, part, &b, origin, 0);
+                ui.draw(&b, origin);
+                ui.unclip();
+            } else {
+                let b = ui.rich(&runs, c.small, Some(width), false, Some(1));
+                let origin = Point::new(lx, m - b.h / 2.0);
+                p.find.text(ui, part, &b, origin, 0);
+                ui.draw(&b, origin);
+            }
             y += row_h;
         }
         if k < 1.0 {
@@ -2359,33 +2564,32 @@ fn app_card(ui: &mut Ui, c: &Typo, p: &mut Paint, s: &Step, card: &Card, r: Rect
     }
 }
 
-fn note(ui: &mut Ui, c: &Typo, kind: NoteKind, text: &str, at: Point, w: f32, draw: bool) -> f32 {
+fn note(ui: &mut Ui, c: &Typo, kind: NoteKind, text: &str, at: Point, w: f32, p: &mut Paint) -> f32 {
+    let Some(text) = search::note_text(kind, text) else { return 0.0 };
     let t = ui.t;
     let st = Style::mono(c.small, c.faint);
     match kind {
         // drawn with the subagents ([`subagents::note`]), which know who reported back
         NoteKind::Subagent => 0.0,
         NoteKind::Worked => {
-            // only turns that took a while say how long
-            let long = text.contains('m') || text.contains('h') || text.trim_end_matches('s').parse::<u32>().is_ok_and(|s| s >= 20);
-            if !long {
-                return 0.0;
-            }
             let h = (c.small * 1.6).round();
-            if draw {
-                let b = ui.line(&format!("Worked {text}"), st, None);
-                ui.draw(&b, Point::new(at.x, at.y + (h - b.h) / 2.0));
+            if p.draw {
+                let b = ui.line(&text, st, None);
+                let at = Point::new(at.x, at.y + (h - b.h) / 2.0);
+                p.find.text(ui, FindPart::Note, &b, at, 0);
+                ui.draw(&b, at);
             }
             h
         }
         NoteKind::Interrupted | NoteKind::Compacted => {
-            let label = if kind == NoteKind::Interrupted { "Stopped" } else { "Earlier conversation summarised" };
             let h = (c.small * 1.8).round();
-            if draw {
-                let b = ui.line(label, st, None);
+            if p.draw {
+                let b = ui.line(&text, st, None);
                 let x = at.x + (w - b.w) / 2.0;
                 let mid = at.y + h / 2.0;
-                ui.draw(&b, Point::new(x, mid - b.h / 2.0));
+                let at = Point::new(x, mid - b.h / 2.0);
+                p.find.text(ui, FindPart::Note, &b, at, 0);
+                ui.draw(&b, at);
                 let line_w = ((w - b.w) / 2.0 - 16.0).clamp(0.0, 120.0);
                 ui.hline(x - 12.0 - line_w, mid, line_w, t.hairline);
                 ui.hline(x + b.w + 12.0, mid, line_w, t.hairline);
@@ -2393,11 +2597,12 @@ fn note(ui: &mut Ui, c: &Typo, kind: NoteKind, text: &str, at: Point, w: f32, dr
             h
         }
         NoteKind::Error => {
-            let text = if text.is_empty() { "The turn stopped on an error" } else { text };
-            let b = lay(ui, &[(text.to_string(), Style::mono(c.small, t.danger))], c.small, 1.5, w - 26.0, Some(4));
-            if draw {
+            let b = lay(ui, &[(text.into_owned(), Style::mono(c.small, t.danger))], c.small, 1.5, w - 26.0, (p.find.current() != Some(FindPart::Note)).then_some(4));
+            if p.draw {
                 ui.icon(Rect::new(at.x, at.y + 1.0, 16.0, 16.0), "\u{F0026}", c.small + 1.0, t.danger);
-                ui.draw(&b, Point::new(at.x + 26.0, at.y));
+                let at = Point::new(at.x + 26.0, at.y);
+                p.find.text(ui, FindPart::Note, &b, at, 0);
+                ui.draw(&b, at);
             }
             b.h
         }
@@ -2495,17 +2700,19 @@ const FOOTER: f32 = 48.0;
 const BOX_RADIUS: f32 = 16.0;
 /// The send / stop button.
 const SEND_D: f32 = 30.0;
+const VOICE_PREVIEW_H: f32 = 36.0;
 /// A picture waiting in the composer.
 const THUMB_RADIUS: f32 = 10.0;
 
 /// How tall the reply box is: the pictures going with it, up to eight rows of text, its footer.
 fn reply_height(app: &mut App, id: PaneId, c: &Typo, w: f32) -> f32 {
     let cols = (((w - 2.0 * BOX_PAD.0) / c.adv).floor() as usize).max(8);
+    let preview = if app.dictation.preview(id).is_some() { VOICE_PREVIEW_H } else { 0.0 };
     let d = app.focus.draft(id);
     d.cols = cols;
     let rows = d.area.rows(cols).len().clamp(1, 8);
     let pics = if d.attachments.is_empty() { 0.0 } else { ATTACHED + 10.0 };
-    BOX_PAD.1 + pics + rows as f32 * c.lh + FOOTER
+    BOX_PAD.1 + pics + preview + rows as f32 * c.lh + FOOTER
 }
 
 /// The reply box: the pictures going with the message (a popover over the one under the pointer), what you're
@@ -2576,7 +2783,7 @@ fn reply_box(app: &mut App, ui: &mut Ui, id: PaneId, r: Rect, focused: bool, c: 
     }
     let mut thumbs: Vec<Rect> = vec![];
     if !attachments.is_empty() {
-        let mut p = Paint { draw: true, id, links: vec![], pictures: std::mem::take(&mut v.pictures), sounds: vec![], media: Some(&mut *media), resolve: None, apps: AppPaint::default(), text: TextPaint::default(), subs: None, opened: vec![], quip_hover: None };
+        let mut p = Paint { draw: true, id, links: vec![], pictures: std::mem::take(&mut v.pictures), sounds: vec![], media: Some(&mut *media), resolve: None, apps: AppPaint::default(), text: TextPaint::default(), find: search::Paint::default(), subs: None, opened: vec![], quip_hover: None };
         for (n, path) in attachments.iter().enumerate() {
             let pr = Rect::new(r.x + pad_x + n as f32 * (ATTACHED + 8.0), top, ATTACHED, ATTACHED);
             if pr.right() > r.right() - pad_x {
@@ -2592,6 +2799,17 @@ fn reply_box(app: &mut App, ui: &mut Ui, id: PaneId, r: Rect, focused: bool, c: 
     let over = thumbs.iter().position(|pr| ui.hovered(*pr));
     let stays = v.pop_rect.is_some_and(|pr| ui.hovered(pr.outset(12.0)));
     v.pop = over.or(v.pop.filter(|n| stays && *n < thumbs.len()));
+    if let Some(preview) = app.dictation.preview(id) {
+        let band = Rect::new(r.x + pad_x, top, r.w - 2.0 * pad_x, VOICE_PREVIEW_H - 8.0);
+        ui.round(band, 7.0, t.accent.with_alpha(0.09));
+        ui.round(Rect::new(band.x + 8.0, band.y + 7.0, 2.0, band.h - 14.0), 1.0, t.accent);
+        let room = Rect::new(band.x + 17.0, band.y, (band.w - 25.0).max(1.0), band.h);
+        let words = ui.line(&preview.replace(['\n', '\r'], " "), Style::mono(c.small, t.text), None);
+        ui.clip(room, 0.0);
+        ui.draw(&words, Point::new(room.x.min(room.right() - words.w), room.y + (room.h - words.h) / 2.0));
+        ui.unclip();
+        top += VOICE_PREVIEW_H;
+    }
     // what you're writing
     let room = 8usize;
     let crow = rows.iter().rposition(|&(s, e)| cur >= s && cur <= e).unwrap_or(0);
@@ -2677,7 +2895,7 @@ fn reply_box(app: &mut App, ui: &mut Ui, id: PaneId, r: Rect, focused: bool, c: 
     let send = Rect::new(r.right() - 10.0 - SEND_D, fmid - SEND_D / 2.0, SEND_D, SEND_D);
     send_button(ui, id, send, act);
     let right = if dictating.is_some() || (!choosing && !app.dictation.active()) {
-        dictation_controls(ui, id, send.x - 8.0, fmid, dictating)
+        dictation_controls(ui, id, send.x - 8.0, fmid, (r.w - 65.0).max(56.0), &app.dictation)
     } else {
         send.x - 8.0
     };
@@ -2735,44 +2953,77 @@ fn reply_box(app: &mut App, ui: &mut Ui, id: PaneId, r: Rect, focused: bool, c: 
     v.popup = quip_open || menu.is_some() || !commands.is_empty() || v.pop_rect.is_some();
 }
 
-pub(super) fn dictation_controls(ui: &mut Ui, id: PaneId, right: f32, mid: f32, phase: Option<crate::app::dictation::Phase>) -> f32 {
+pub(super) fn dictation_controls(ui: &mut Ui, id: PaneId, right: f32, mid: f32, room: f32, dictation: &crate::app::dictation::ComposerDictation) -> f32 {
     use crate::app::dictation::Phase;
     let t = ui.t;
     let action = Rect::new(right - 26.0, mid - 13.0, 26.0, 26.0);
-    let Some(phase) = phase else {
+    let Some(phase) = dictation.phase(id) else {
         if widgets::icon_button(ui, action, "\u{F036C}", t.muted, Action::Focus(id, DICTATE)) {
             let label = if cfg!(target_os = "macos") { "Dictate (⌘⇧D)" } else { "Dictate (Ctrl+Shift+D)" };
             widgets::tooltip(ui, action, label);
         }
         return action.x - 8.0;
     };
-    let cancel = Rect::new(action.x - 28.0, action.y, action.w, action.h);
+    let style = Style::new(size::SMALL, weight::MEDIUM, t.muted);
+    let recording = matches!(phase, Phase::Starting | Phase::Recording);
+    let has_action = recording || phase == Phase::Cleaning;
+    let status = match phase {
+        Phase::Starting => "Starting…",
+        Phase::Recording => "",
+        Phase::Transcribing => "Transcribing…",
+        Phase::Cleaning => "Cleaning up…",
+    };
+    let content_width = if recording { 104.0 } else { ui.measure(status, style) + 30.0 };
+    let width = (content_width + if has_action { 58.0 } else { 32.0 }).min(room.max(56.0));
+    let pill = Rect::new(right - width, mid - 15.0, width, 30.0);
+    ui.panel(pill, 15.0, t.raised, t.border);
+    let cancel = Rect::new(pill.x + 2.0, action.y, action.w, action.h);
     if widgets::icon_button(ui, cancel, "\u{F0156}", t.muted, Action::Focus(id, CANCEL_DICTATION)) {
         widgets::tooltip(ui, cancel, "Cancel dictation (Esc)");
     }
-    let label = match phase {
-        Phase::Recording(level) => {
-            if widgets::icon_button(ui, action, "\u{F012C}", t.good, Action::Focus(id, DICTATE)) {
+    let start = cancel.right() + 3.0;
+    let end = if has_action { action.x - 5.0 } else { pill.right() - 8.0 };
+    match phase {
+        Phase::Recording | Phase::Starting => {
+            let finish = Rect { x: action.x - 2.0, ..action };
+            ui.round(finish, 13.0, t.accent.with_alpha(0.15));
+            if widgets::icon_button(ui, finish, "\u{F012C}", t.good, Action::Focus(id, DICTATE)) {
                 widgets::tooltip(ui, action, "Finish recording");
             }
-            for (i, weight) in [0.5, 0.8, 1.0, 0.8, 0.5].into_iter().enumerate() {
-                let height = 3.0 + level * weight * 14.0;
-                ui.round(Rect::new(cancel.x - 24.0 + i as f32 * 4.0, mid - height / 2.0, 2.0, height), 1.0, t.danger);
+            if phase == Phase::Starting {
+                ui.label_in(Rect::new(start, action.y, (end - start).max(0.0), action.h), status, style, Align::Left);
+            } else if let Some((since, levels)) = dictation.meter(id) && end - start > 8.0 {
+                let elapsed = ui.now.saturating_duration_since(since);
+                let seconds = elapsed.as_secs();
+                ui.wake_after(std::time::Duration::from_millis(1000 - u64::from(elapsed.subsec_millis())));
+                ui.round(Rect::new(start, mid - 3.0, 6.0, 6.0), 3.0, t.danger);
+                let clock = format!("{}:{:02}", seconds / 60, seconds % 60);
+                let time = ui.line(&clock, style, Some((end - start - 11.0).max(1.0)));
+                ui.draw(&time, Point::new(start + 11.0, mid - time.h / 2.0));
+                let wave_x = start + 18.0 + time.w;
+                let count = (((end - wave_x) / 4.0).max(0.0) as usize).min(levels.len());
+                for (i, &level) in levels[levels.len() - count..].iter().enumerate() {
+                    let height = 3.0 + 13.0 * level.clamp(0.0, 1.0);
+                    ui.round(Rect::new(wave_x + i as f32 * 4.0, mid - height / 2.0, 2.0, height), 1.0, t.muted);
+                }
             }
-            return cancel.x - 32.0;
         }
-        Phase::Transcribing => "Transcribing…",
-        Phase::Cleaning => {
-            if widgets::icon_button(ui, action, "\u{F04AD}", t.muted, Action::Focus(id, SKIP_CLEANUP)) {
-                widgets::tooltip(ui, action, "Skip cleanup");
+        _ => {
+            if end - start >= 10.0 {
+                ui.spinner(Point::new(start + 4.0, mid), 4.0, 1.2, t.muted);
+                if end - start > 45.0 {
+                    ui.label_in(Rect::new(start + 14.0, action.y, end - start - 14.0, action.h), status, style, Align::Left);
+                }
             }
-            "Cleaning up…"
+            if phase == Phase::Cleaning {
+                let skip = Rect { x: action.x - 2.0, ..action };
+                if widgets::icon_button(ui, skip, "\u{F04AD}", t.muted, Action::Focus(id, SKIP_CLEANUP)) {
+                    widgets::tooltip(ui, skip, "Skip cleanup");
+                }
+            }
         }
-    };
-    let text = ui.line(label, Style::new(size::SMALL, weight::MEDIUM, t.muted), None);
-    let x = cancel.x - text.w - 6.0;
-    ui.draw(&text, Point::new(x, mid - text.h / 2.0));
-    x - 8.0
+    }
+    pill.x - 8.0
 }
 
 /// What the composer's round button does now.
@@ -3437,6 +3688,10 @@ pub(super) fn cursor(g: &Gui, id: PaneId, n: usize, p: Point) -> Option<Cursor> 
     v.runs.iter().any(|r| r.rect().contains(p)).then_some(Cursor::Text)
 }
 
+pub(super) fn is_link(n: usize) -> bool {
+    (LINK..PICTURE).contains(&n)
+}
+
 /// What a click on `id`'s target `n` does once it's known to be a click (it let go where it pressed): show a
 /// long message whole or a turn's steps, open a link.
 fn clicked(g: &mut Gui, id: PaneId, n: usize, _p: Point) {
@@ -3455,7 +3710,7 @@ fn clicked(g: &mut Gui, id: PaneId, n: usize, _p: Point) {
         }
         // a link opens as it does from the terminal: files in the preview (pictures in the media panel), the rest
         // with the system
-        n if (LINK..PICTURE).contains(&n) => {
+        n if is_link(n) => {
             let uri = g.panes.get(&id).and_then(|st| st.focus.links.get(n - LINK).cloned());
             if let Some(uri) = uri {
                 super::mouse::open_link(g, id, &uri);
@@ -3567,7 +3822,7 @@ pub fn click(g: &mut Gui, id: PaneId, n: usize, p: Point, count: u32) {
         }
         // a long message, a turn's steps, a link: the press can start a selection, and is the click when it
         // lets go where it pressed
-        n if (OPEN..COPY).contains(&n) || (LINK..PICTURE).contains(&n) => press_text(g, id, p, count, Some(n)),
+        n if (OPEN..COPY).contains(&n) || is_link(n) => press_text(g, id, p, count, Some(n)),
         n if (COPY..LINK).contains(&n) => {
             let i = n - COPY;
             let text = shown_conversation(g, id).and_then(|c| match c.items.get(i).map(|it| it.as_ref()) {
@@ -3945,7 +4200,7 @@ mod tests {
         let subs = Subs::new(None, &[Some(&conv)]);
         let launch = |id: &str| Step { id: id.into(), ..step(StepKind::Agent, "Started", StepState::Done) };
         let steps = [launch("a1"), launch("a2"), step(StepKind::Read, "Read a.rs", StepState::Done)];
-        let paint = |draw: bool| Paint { draw, id: 7, links: vec![], pictures: vec![], sounds: vec![], media: None, resolve: None, apps: AppPaint::default(), text: TextPaint::default(), subs: Some(&subs), opened: vec![], quip_hover: None };
+        let paint = |draw: bool| Paint { draw, id: 7, links: vec![], pictures: vec![], sounds: vec![], media: None, resolve: None, apps: AppPaint::default(), text: TextPaint::default(), find: search::Paint::default(), subs: Some(&subs), opened: vec![], quip_hover: None };
         let measured = did(&mut ui, &c, &steps, 3, Point::new(20.0, 0.0), 680.0, false, &mut paint(false));
         let mut p = paint(true);
         let drawn = did(&mut ui, &c, &steps, 3, Point::new(20.0, 0.0), 680.0, false, &mut p);
@@ -4060,7 +4315,7 @@ mod tests {
     fn links_are_web_addresses_and_the_files_the_session_finds() {
         let spans = markdown::inline("see [docs](https://docs.rs/x), `src/focus.rs:12` and notes.txt");
         let mut found = |m: &FileLinkMatch| (m.path == "src/focus.rs").then(|| Arc::<str>::from(format!("file:///F:/app/{}#L{}", m.path, m.line.unwrap_or(0)).as_str()));
-        let mut p = Paint { draw: true, id: 1, links: vec![], pictures: vec![], sounds: vec![], media: None, resolve: Some(&mut found), apps: AppPaint::default(), text: TextPaint::default(), subs: None, opened: vec![], quip_hover: None };
+        let mut p = Paint { draw: true, id: 1, links: vec![], pictures: vec![], sounds: vec![], media: None, resolve: Some(&mut found), apps: AppPaint::default(), text: TextPaint::default(), find: search::Paint::default(), subs: None, opened: vec![], quip_hover: None };
         let links = link_ranges(&spans, &mut p);
         let text = markdown::plain(&spans);
         let got: Vec<(&str, &str)> = links.iter().map(|(r, t)| (&text[r.clone()], t.as_str())).collect();

@@ -53,8 +53,8 @@ impl Harness {
                 BridgeCommand::BrowserHandoffsChanged => {}
                 BridgeCommand::BrowserResume { reply, .. } => { let _ = reply.send(Ok(false)); }
                 BridgeCommand::CoordinationWake { .. } => {},
-                BridgeCommand::FocusControls { id, change, reply } => {
-                    let _ = reply.send(Ok(json!({ "sessionId": id, "change": change, "model": null, "effort": null, "models": [], "levels": [{"id":"high"}], "pending": false })));
+                BridgeCommand::FocusControls { id, change, refresh, reply } => {
+                    let _ = reply.send(Ok(json!({ "sessionId": id, "change": change, "refresh": refresh, "model": null, "effort": null, "models": [], "levels": [{"id":"high"}], "pending": false })));
                 }
                 BridgeCommand::Seen { .. } => {},
                 BridgeCommand::OpenOrchestrator { cwd, source, reply } => {
@@ -584,6 +584,9 @@ async fn mobile_focus_controls_roundtrip_before_a_transcript_exists_and_reject_u
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["levels"][0]["id"], "high");
     assert!(body["model"].is_null());
+    assert_eq!(body["refresh"], false);
+    let refreshed: Value = client.get(harness.url("/api/sessions/fresh/focus-controls?refresh=true")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(refreshed["refresh"], true);
     let response = client.post(harness.url("/api/sessions/fresh/focus-controls"))
         .json(&json!({"kind":"thinking","value":"high"})).send().await.unwrap();
     assert!(response.status().is_success());
@@ -2543,6 +2546,53 @@ async fn an_app_step_serves_its_page_to_the_phone_and_its_asks_go_to_the_mod() {
 }
 
 // ----- the phone's gallery (media.rs) ------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn video_attachments_stream_to_the_chat_and_support_playback_without_pasting() {
+    let harness = Harness::start();
+    let _workspace = file_workspace(&harness);
+    let client = reqwest::Client::new();
+    let route = "/api/sessions/files/attachments";
+    let bytes = vec![42u8; crate::rest_sessions::MAX_ATTACHMENT_BYTES + 4096];
+    let upload = client.post(harness.url(&format!("{route}?paste=0&filename=other.exe")))
+        .header("content-type", "video/quicktime; charset=binary")
+        .body(bytes).send().await.unwrap();
+    assert_eq!(upload.status(), 201);
+    let result: Value = upload.json().await.unwrap();
+    assert_eq!(result["pasted"], false);
+    assert!(harness.seen.lock().is_empty());
+    let path = result["path"].as_str().unwrap();
+    assert!(path.ends_with(".mov") && !path.contains("other.exe"));
+    assert_eq!(std::fs::metadata(path).unwrap().len(), (crate::rest_sessions::MAX_ATTACHMENT_BYTES + 4096) as u64);
+    let gallery: Value = client.get(harness.url("/api/media?session=files")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(gallery["items"][0]["kind"], "video");
+    assert_eq!(gallery["items"][0]["source"], "attached");
+    let encoded = url::form_urlencoded::byte_serialize(path.as_bytes()).collect::<String>();
+    let playback = client.get(harness.url(&format!("/api/sessions/files/raw?path={encoded}")))
+        .header("range", "bytes=8-11").send().await.unwrap();
+    assert_eq!(playback.status(), 206);
+    assert_eq!(playback.headers()["content-type"], "video/quicktime");
+    assert_eq!(&playback.bytes().await.unwrap()[..], &[42u8; 4]);
+    std::fs::remove_file(path).unwrap();
+
+    for (mime, body, status) in [
+        ("video/mp4", vec![], 400),
+        ("application/octet-stream", vec![0], 415),
+        ("video/unknown", vec![0], 415),
+        ("image/png", vec![0; crate::rest_sessions::MAX_ATTACHMENT_BYTES + 1], 413),
+    ] {
+        let res = client.post(harness.url(route)).header("content-type", mime).body(body).send().await.unwrap();
+        assert_eq!(res.status(), status);
+    }
+    assert!(harness.seen.lock().is_empty());
+    let paste: Value = client.post(harness.url(&format!("{route}?paste=1")))
+        .header("content-type", "video/mp4").body("movie").send().await.unwrap().json().await.unwrap();
+    let path = paste["path"].as_str().unwrap();
+    assert!(path.ends_with(".mp4"));
+    assert_eq!(paste["pasted"], true);
+    assert!(matches!(&harness.seen.lock()[..], [Seen::Input(id, text)] if id == "files" && text.contains(path)));
+    std::fs::remove_file(path).unwrap();
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_gallery_lists_a_sessions_media_newest_first_and_media_tied_to_the_work_opens() {

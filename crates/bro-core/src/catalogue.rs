@@ -130,14 +130,68 @@ impl From<&crate::providers::Model> for Limits {
     }
 }
 
+/// The most an agent on a model bro doesn't run natively lets its context grow before compacting:
+/// past this, big contexts get slow and models get worse at them, whatever the window says.
+pub const COMPACT_CEILING: u64 = 690_000;
+
+/// When an agent should compact on a model with this window: the window less a reserve (15% of it,
+/// at least 16k) for the reply, token-count differences between tokenizers and one large tool
+/// output, and never past [`COMPACT_CEILING`].
+pub fn compact_limit(context: u64) -> u64 {
+    let reserve = (context * 15 / 100).max(16_384);
+    context.saturating_sub(reserve).min(COMPACT_CEILING)
+}
+
+/// `~/.bro/model-limits.json`: context windows bro learned from providers' own overflow errors
+/// ("maximum context length is N tokens"), which beat any catalogue that claims more.
+pub fn learned_limits_path() -> PathBuf {
+    paths::bro_dir().join("model-limits.json")
+}
+
+/// The windows learned so far, lowercase model id → tokens.
+fn learned_contexts() -> Vec<(String, u64)> {
+    let Some(doc) = read_json(&learned_limits_path()) else { return vec![] };
+    let Some(models) = doc.get("models").and_then(Value::as_object) else { return vec![] };
+    models.iter().filter_map(|(id, v)| Some((id.to_lowercase(), v.get("context")?.as_u64()?))).collect()
+}
+
+/// Remember that `model` takes at most `context` tokens (a provider said so). Only ever lowers what
+/// bro knows; returns whether anything changed. Blocking.
+pub fn learn_context_window(model: &str, context: u64) -> anyhow::Result<bool> {
+    if model.is_empty() || !(4_096..=20_000_000).contains(&context) {
+        return Ok(false);
+    }
+    if KnownLimits::load().get(model, None).context.is_some_and(|known| known <= context) {
+        return Ok(false);
+    }
+    let path = learned_limits_path();
+    let mut doc = read_json(&path).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    if !doc.get("models").is_some_and(Value::is_object) {
+        doc["models"] = json!({});
+    }
+    doc["models"][model.to_lowercase()] = json!({ "context": context, "learned": crate::util::now_secs() });
+    write_json_pretty(&path, &doc)?;
+    Ok(true)
+}
+
+/// The context window bro knows for `model` from anywhere: what a provider learned the hard way, a
+/// provider's own catalogue, then OpenRouter's. Reads config and caches (blocking).
+pub fn context_window_for(model: &str) -> Option<u64> {
+    let cfg = crate::config::Config::load().unwrap_or_default();
+    let listed = crate::providers::load(&cfg).iter().find_map(|p| p.model(model).map(Limits::from));
+    KnownLimits::load().get(model, listed).context
+}
+
 /// Model sizes bro knows without asking anyone: the cached OpenRouter catalogue
-/// (refreshed in the background, see [`refresh_openrouter`]).
-pub struct KnownLimits(Vec<(String, Limits)>);
+/// (refreshed in the background, see [`refresh_openrouter`]), and the windows providers' errors
+/// taught it ([`learn_context_window`]).
+pub struct KnownLimits(Vec<(String, Limits)>, Vec<(String, u64)>);
 
 impl KnownLimits {
     /// Reads the cache; none (or a broken one) knows nothing.
     pub fn load() -> KnownLimits {
-        let Some(Value::Array(rows)) = read_json(&openrouter_cache_path()) else { return KnownLimits(vec![]) };
+        let learned = learned_contexts();
+        let Some(Value::Array(rows)) = read_json(&openrouter_cache_path()) else { return KnownLimits(vec![], learned) };
         KnownLimits(
             rows.iter()
                 .filter_map(|r| {
@@ -145,6 +199,7 @@ impl KnownLimits {
                     Some((r.get("id")?.as_str()?.to_lowercase(), limits))
                 })
                 .collect(),
+            learned,
         )
     }
 
@@ -165,6 +220,12 @@ impl KnownLimits {
         let listed = listed.unwrap_or_default();
         const MAX: u64 = 20_000_000;
         let context = listed.context.or_else(|| smallest(|l| l.context)).filter(|c| (4_096..=MAX).contains(c));
+        // a window a provider's own error named wins over any catalogue that claims more
+        let learned = self.1.iter().filter(|(id, _)| *id == want).map(|(_, c)| *c).min();
+        let context = match (context, learned) {
+            (Some(c), Some(l)) => Some(c.min(l)),
+            (c, l) => c.or(l),
+        };
         let max_output = listed.max_output.or_else(|| smallest(|l| l.max_output)).filter(|o| (256..=context.unwrap_or(MAX)).contains(o));
         Limits { context, max_output }
     }
@@ -358,41 +419,53 @@ pub fn claude_choices_from(rows: &[ModelRow]) -> Vec<ModelChoice> {
         .collect()
 }
 
-/// The models a Codex login can switch to, each with its thinking levels: Codex's own `models_cache.json`
-/// (listed ones), else a small static list.
-pub fn codex_choices(codex_home: &Path) -> Vec<ModelChoice> {
-    let listed: Vec<ModelChoice> = read_json(&codex_home.join("models_cache.json"))
-        .and_then(|v| v.get("models").and_then(Value::as_array).cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter(|m| m.get("visibility").and_then(Value::as_str).is_none_or(|v| v == "list"))
-        .filter_map(|m| {
-            let id = m.get("slug").or_else(|| m.get("id")).and_then(Value::as_str)?.to_string();
-            let levels = m
-                .get("supported_reasoning_levels")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|l| match l {
-                            Value::String(s) => Some(Level { id: s.clone(), detail: None }),
-                            _ => Some(Level { id: l.get("effort")?.as_str()?.to_string(), detail: l.get("description").and_then(Value::as_str).map(str::to_string) }),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            Some(ModelChoice {
-                name: m.get("display_name").and_then(Value::as_str).unwrap_or(&id).to_string(),
-                detail: m.get("description").and_then(Value::as_str).filter(|d| !d.is_empty()).map(str::to_string),
-                levels,
-                default_level: m.get("default_reasoning_level").and_then(Value::as_str).map(str::to_string),
-                id,
-            })
-        })
-        .collect();
-    if !listed.is_empty() {
-        return listed;
+/// The installed app-server and its disk cache use different spellings for the same choices.
+/// Keep Codex's order, ids and level descriptions, including efforts introduced after bro shipped.
+fn codex_choices_from(rows: &[Value]) -> Vec<ModelChoice> {
+    fn field<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
+        keys.iter().find_map(|key| v[*key].as_str().map(str::trim).filter(|s| !s.is_empty()))
     }
-    codex_default_choices()
+    let mut choices = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for m in rows {
+        if m["hidden"] == true || m["visibility"].as_str().is_some_and(|v| v != "list") { continue; }
+        let Some(id) = field(m, &["slug", "model", "id"]) else { continue };
+        if !seen.insert(id) { continue; }
+        let mut levels: Vec<Level> = Vec::new();
+        let offered = m["supportedReasoningEfforts"].as_array().or_else(|| m["supported_reasoning_levels"].as_array());
+        for level in offered.into_iter().flatten() {
+            let Some(effort) = level.as_str().or_else(|| field(level, &["reasoningEffort", "effort"])) else { continue };
+            if effort.is_empty() || levels.iter().any(|l| l.id == effort) { continue; }
+            levels.push(Level { id: effort.to_string(), detail: field(level, &["description"]).map(str::to_string) });
+        }
+        let choice = ModelChoice {
+            id: id.to_string(),
+            name: field(m, &["displayName", "display_name"]).unwrap_or(id).to_string(),
+            detail: field(m, &["description"]).map(str::to_string),
+            default_level: field(m, &["defaultReasoningEffort", "default_reasoning_level"]).map(str::to_string),
+            levels,
+        };
+        if m["isDefault"] == true { choices.insert(0, choice); } else { choices.push(choice); }
+    }
+    choices
+}
+
+/// Read only this login's choices. A missing or partially written cache is never a replacement
+/// for an already populated picker.
+pub fn cached_codex_choices(home: &Path) -> Option<Vec<ModelChoice>> {
+    let doc = read_json(&home.join("models_cache.json"))?;
+    let rows = codex_choices_from(doc["models"].as_array()?);
+    (!rows.is_empty()).then_some(rows)
+}
+
+pub fn live_codex_choices(home: &Path) -> anyhow::Result<Vec<ModelChoice>> {
+    let rows = codex_choices_from(&crate::usage::codex::model_list(home)?);
+    if rows.is_empty() { bail!("Codex listed no visible models"); }
+    Ok(rows)
+}
+
+pub fn codex_choices(codex_home: &Path) -> Vec<ModelChoice> {
+    cached_codex_choices(codex_home).unwrap_or_else(codex_default_choices)
 }
 
 /// Codex's usual models, for a login that hasn't listed its own yet.
@@ -522,6 +595,34 @@ mod tests {
         assert_eq!((choices[2].detail.as_deref(), choices[2].default_level.as_deref()), (Some("For your toughest challenges"), Some("high")));
         assert_eq!((choices[4].detail.as_deref(), choices[4].default_level.as_deref()), (Some("New from Anthropic, out Nov 20, 2026"), None));
         assert!(choices.iter().all(|m| m.levels.len() == 5));
+    }
+
+    #[test]
+    #[ignore = "requires a signed-in local Codex CLI"]
+    fn installed_codex_picker() {
+        let models = live_codex_choices(&crate::paths::codex_local_dir()).unwrap();
+        for m in models {
+            println!("{} {:?}", m.name, m.levels.iter().map(|l| &l.id).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn codex_picker_takes_visible_app_server_choices_and_future_efforts() {
+        let data = json!([
+            {"model":"second","supportedReasoningEfforts":["low"]},
+            {"model":"private","hidden":true},
+            {"id":"picker-id","model":"first","displayName":"First","isDefault":true,
+              "defaultReasoningEffort":"high","supportedReasoningEfforts":[
+                {"reasoningEffort":"high"}, {"reasoningEffort":"ultra","description":"Delegate"},
+                {"reasoningEffort":"persistent"}, {"reasoningEffort":"future"}, {"reasoningEffort":"high"}]},
+            {"model":"second","displayName":"Again"}
+        ]);
+        let choices = codex_choices_from(data.as_array().unwrap());
+        assert_eq!(choices.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+        assert_eq!(choices[0].name, "First");
+        assert_eq!(choices[0].default_level.as_deref(), Some("high"));
+        assert_eq!(choices[0].levels.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["high", "ultra", "persistent", "future"]);
+        assert_eq!(choices[0].levels[1].detail.as_deref(), Some("Delegate"));
     }
 
     #[test]

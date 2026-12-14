@@ -1,9 +1,8 @@
-//! `bro jsh login | status | logout`: the Just Superhuman account behind the `justsuperhuman` provider (Claude Code
-//! on your organization's credits).
+//! `bro jsh login | status | logout`: Just Superhuman sign-in for remote sessions and Claude credits.
 
 use bro_core::jsh;
 
-pub const HELP: &str = "bro jsh: Claude on your Just Superhuman account
+pub const HELP: &str = "bro jsh: connect this computer to your Just Superhuman account
 
 usage
   bro jsh login    sign in in the browser; approve \"bro\" and this computer
@@ -11,8 +10,8 @@ usage
   bro jsh status   who is signed in, the organization and the credits left
   bro jsh logout   revoke this computer's sign-in and forget it
 
-Then pick Just Superhuman in the launcher (alt+n) to run Claude Code on it. BRO_JSH_ORIGIN points bro at another
-accounts server (http://auth.localhost:8790 for local development).
+Keep Bro running and sign in to the same account in the Bro phone app to open this computer's sessions.
+Create a free account at https://justsuperhuman.com/bro. BRO_JSH_ORIGIN overrides the account server.
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +44,7 @@ pub fn run(cmd: JshCmd) -> Result<(), String> {
             let out = jsh::login().sign_out();
             match (out.was_signed_in, out.revoked) {
                 (false, _) => println!("Not signed in to Just Superhuman."),
-                (true, true) => println!("Signed out. This computer can no longer spend your Just Superhuman credits."),
+                (true, true) => println!("Signed out. Account access to this computer and its Just Superhuman credits has ended."),
                 (true, false) => println!("Signed out here, but Just Superhuman couldn't be reached to revoke this computer. Revoke it under Account > Devices on the website."),
             }
             Ok(())
@@ -56,6 +55,7 @@ pub fn run(cmd: JshCmd) -> Result<(), String> {
 fn login(open_browser: bool) -> Result<(), String> {
     if let Some((account, _)) = jsh::cached_account().filter(|_| jsh::signed_in()) {
         println!("Already signed in as {}. `bro jsh logout` first to switch accounts.", account.who());
+        connect_computer();
         return Ok(());
     }
     let (pending, _) = jsh::login().begin().map_err(|e| format!("{e:#}"))?;
@@ -75,12 +75,22 @@ fn login(open_browser: bool) -> Result<(), String> {
             if let Some(a) = &snap.account {
                 println!("{}", a.summary());
             }
-            println!("Pick Just Superhuman in bro's launcher (alt+n) to run Claude Code on it.");
+            connect_computer();
             return Ok(());
         }
         if snap.pending.is_none() {
             return Err(snap.error.unwrap_or_else(|| "the sign-in ended without an approval".into()));
         }
+    }
+}
+
+fn connect_computer() {
+    match bro_core::justconnect::add_for_sessions() {
+        Ok(_) if bro_core::justconnect::load().reachable() => {
+            println!("Keep Bro open here. Sign in to the same account on your phone to open this computer's sessions.");
+        }
+        Ok(_) => println!("Phone access is off. Run `bro computers phone on` to turn it on."),
+        Err(error) => eprintln!("Couldn't connect this computer yet: {error:#}. Bro retries while it runs."),
     }
 }
 

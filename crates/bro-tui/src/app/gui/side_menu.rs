@@ -44,9 +44,13 @@ enum Cmd {
     Fork,
     Rename,
     Reload,
+    Watchdog,
+    WakeWatchdog,
+    PauseWatchdog(bool),
     ClosePane,
     Copy,
     Paste,
+    Find,
     Talk,
     Browser,
     HangUp,
@@ -97,6 +101,25 @@ enum Line {
 
 fn fork_line() -> Line {
     Line::Do("\u{F062C}", "Fork conversation".into(), Cmd::Fork, false)
+}
+
+fn watchdog_lines(app: &App, pane: PaneId, lines: &mut Vec<Line>) {
+    let Some(term) = app.panes.get(&pane).and_then(|p| p.as_term_ref()).filter(|t| t.meta.harness.is_some()) else { return };
+    let dog = app.svc.watchdog(&term.meta.sid);
+    let label = if dog.is_some() { "Manage Watchdog…" } else { "Set up Watchdog…" };
+    lines.push(Line::Head(None));
+    lines.push(Line::Do("\u{F0A43}", label.into(), Cmd::Watchdog, false));
+    if let Some(dog) = dog.filter(|dog| dog.finished.is_none()) {
+        if dog.wakeable() {
+            lines.push(Line::Do("\u{F0241}", "Wake Watchdog now".into(), Cmd::WakeWatchdog, false));
+        }
+        let (icon, label) = if dog.paused {
+            ("\u{F040A}", "Resume Watchdog")
+        } else {
+            ("\u{F03E4}", "Pause Watchdog")
+        };
+        lines.push(Line::Do(icon, label.into(), Cmd::PauseWatchdog(!dog.paused), false));
+    }
 }
 
 /// `p` shown from inside `root` ("public/favicon.svg"), cut from the left when long.
@@ -155,6 +178,7 @@ fn lines(menu: &Menu, app: &App, icons: &Icons) -> Vec<Line> {
             if term.meta.harness.is_some() && term.queued.is_none() && !term.reloading {
                 v.push(Line::Do("\u{F0450}", "Reload session…".into(), Cmd::Reload, false));
             }
+            watchdog_lines(app, *pane, &mut v);
             v.push(Line::Head(None));
             v.push(Line::Do("\u{F0156}", "Close session".into(), Cmd::ClosePane, true));
             v
@@ -166,9 +190,13 @@ fn lines(menu: &Menu, app: &App, icons: &Icons) -> Vec<Line> {
                 v.push(Line::Do("\u{F018F}", "Copy".into(), Cmd::Copy, false));
             }
             v.push(Line::Do("\u{F0192}", "Paste".into(), Cmd::Paste, false));
+            v.push(Line::Do("\u{F0349}", "Find in session".into(), Cmd::Find, false));
             if *can_fork {
                 v.push(Line::Head(None));
                 v.push(fork_line());
+            }
+            if !app.focus_view(*pane) || !app.focus.subagent.contains_key(pane) {
+                watchdog_lines(app, *pane, &mut v);
             }
             v
         }
@@ -245,8 +273,20 @@ pub fn run(g: &mut Gui, n: usize) {
         (Of::Session(pane) | Of::Conversation { pane, .. }, Cmd::Fork) => app.fork_conversation(pane),
         (Of::Session(pane), Cmd::Rename) => app.start_rename(pane),
         (Of::Session(pane), Cmd::Reload) => app.open_reload(pane),
+        (Of::Session(pane) | Of::Conversation { pane, .. }, Cmd::Watchdog) => app.open_watchdog_for(pane),
+        (Of::Session(pane) | Of::Conversation { pane, .. }, Cmd::WakeWatchdog) => {
+            app.wake_watchdog(pane, "the user asked for a review now".into(), true);
+        }
+        (Of::Session(pane) | Of::Conversation { pane, .. }, Cmd::PauseWatchdog(paused)) => {
+            app.set_watchdog_paused(pane, paused);
+        }
         (Of::Session(pane), Cmd::ClosePane) => app.ask_close(pane),
         (Of::Conversation { selection: Some(text), .. }, Cmd::Copy) => super::window::set_clipboard(&text),
+        (Of::Conversation { pane, .. }, Cmd::Find) => {
+            app.focus_pane(pane);
+            app.leave_sidebar();
+            super::find::open(g);
+        }
         (Of::Conversation { pane, .. }, Cmd::Paste) if app.panes.contains_key(&pane) => {
             app.focus_pane(pane);
             app.leave_sidebar();

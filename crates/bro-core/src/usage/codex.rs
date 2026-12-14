@@ -175,9 +175,9 @@ impl Rpc {
     }
 }
 
-/// Fetch a Codex login's rate limits through `codex app-server` (~15 s timeout; the
-/// child is always killed).
-pub fn fetch(home: &Path) -> anyhow::Result<Usage> {
+/// One short-lived app-server for this login. All pages share a deadline and the child
+/// is stopped even if the request fails.
+fn with_rpc<T>(home: &Path, request: impl FnOnce(&mut Rpc) -> anyhow::Result<T>) -> anyhow::Result<T> {
     let (server_home, _temp) = app_server_home(home)?;
     let mut cmd = codex_command()?;
     cmd.env("CODEX_HOME", &server_home).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -201,9 +201,29 @@ pub fn fetch(home: &Path) -> anyhow::Result<Usage> {
     let info = json!({ "clientInfo": { "name": "bro_cli", "title": "bro", "version": env!("CARGO_PKG_VERSION") } });
     rpc.call(0, "initialize", Some(info))?;
     rpc.notify("initialized")?;
-    let result = rpc.call(1, "account/rateLimits/read", None)?;
-    drop(child);
-    Ok(parse(&result))
+    request(&mut rpc)
+}
+
+pub fn fetch(home: &Path) -> anyhow::Result<Usage> {
+    with_rpc(home, |rpc| Ok(parse(&rpc.call(1, "account/rateLimits/read", None)?)))
+}
+
+/// Ask the installed Codex for picker-visible models, without starting a thread or a turn.
+pub(crate) fn model_list(home: &Path) -> anyhow::Result<Vec<Value>> {
+    with_rpc(home, |rpc| {
+        let mut rows = Vec::new();
+        let mut params = json!({ "limit": 100, "includeHidden": false });
+        let mut id = 1;
+        loop {
+            let page = rpc.call(id, "model/list", Some(params.clone()))?;
+            rows.extend(page["data"].as_array().context("Missing Codex model list")?.iter().cloned());
+            let Some(cursor) = page["nextCursor"].as_str().filter(|s| !s.is_empty()) else { break };
+            if params["cursor"] == cursor { bail!("Codex repeated a model list page"); }
+            params["cursor"] = json!(cursor);
+            id += 1;
+        }
+        Ok(rows)
+    })
 }
 
 #[cfg(test)]

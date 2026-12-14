@@ -188,10 +188,14 @@ pub(crate) fn spawn(state: &AppState) {
 }
 
 async fn observe_and_wake(state: &AppState) {
+    let revision = state.browser_handoff_revision.load(std::sync::atomic::Ordering::Acquire);
     let Ok(snapshot) = super::call(&serde_json::json!({"action":"list"})).await else {
         return;
     };
-    super::update_pending(state, &snapshot);
+    if !super::apply_snapshot(state, &snapshot, revision) {
+        state.browser_handoff_changed.notify_one();
+        return;
+    }
     let sessions = state
         .summaries()
         .into_iter()

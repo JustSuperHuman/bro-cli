@@ -247,7 +247,7 @@ impl Pane for ComputersView {
         }
         if c.checked && c.list.is_empty() && c.failure.is_none() {
             let lines: &[&str] = if c.signed_in {
-                &["  Add this computer under Settings, Remote Control, \"Reach this computer from your account\",", "  or run `bro computers enable`. Do the same on each computer you want to reach from here."]
+                &["  Open Settings → Remote Control → JustConnect on the computer you want to reach.", "  Choose phone access to sessions or enable System desktop and commands."]
             } else {
                 &["  Run `bro jsh login`, or sign in from the Profiles view. Computers you add to your account", "  show up here, with their sessions."]
             };

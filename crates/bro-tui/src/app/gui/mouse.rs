@@ -60,6 +60,12 @@ pub fn pressed(g: &mut Gui, p: Point, button: MouseButton) {
     g.app.clipboard_request = None;
     g.link_press = None;
     let hit = hit_at(g, p);
+    if !matches!(hit, Some(Action::Git(_) | Action::GitResize)) { g.git.focused = false; }
+    if let Some(Action::Find(id, target)) = hit {
+        if cb == CButton::Left { super::find::click(g, id, target, p); }
+        return;
+    }
+    super::find::blur(g);
     if g.app.theme_editor.is_some() && !g.app.overlay.is_open() {
         if let Some(Action::ThemeEditor(n))=&hit {
             if cb==CButton::Left {super::theme_editor::click(&mut g.app,*n,p);} return;
@@ -137,7 +143,7 @@ pub fn pressed(g: &mut Gui, p: Point, button: MouseButton) {
         return;
     }
     if cb == CButton::Right && !g.app.overlay.is_open() && g.app.renaming.is_none()
-        && let Some(Action::Pane(id, _)) = &hit
+        && let Some(Action::Pane(id, _) | Action::Focus(id, _)) = &hit
         && g.layout.panes.iter().any(|pane| pane.id == *id && pane.header.contains(p))
     {
         focus(&mut g.app, *id);
@@ -175,7 +181,7 @@ pub fn pressed(g: &mut Gui, p: Point, button: MouseButton) {
     if !matches!(hit, Some(Action::Media(_) | Action::MediaResize)) {
         g.media.focus = false;
     }
-    if !in_sidebar {
+    if !in_sidebar && !matches!(hit, Some(Action::Git(_) | Action::GitResize)) {
         g.app.leave_sidebar();
     }
     // a click anywhere else ends a selection (a shift+click in a focus view grows its own)
@@ -227,7 +233,16 @@ pub fn pressed(g: &mut Gui, p: Point, button: MouseButton) {
             _ => {},
         },
         Some(Action::OpenProject) if cb == CButton::Left => g.app.open_project_folder(),
+        Some(Action::GitToggle(id, entry)) if cb == CButton::Left => super::git::toggle(g, id, entry),
+        Some(Action::GitResize) if cb == CButton::Left => {
+            g.drag = Some(Drag::Git { start_x: p.x, start_w: g.git.bounds.w });
+        }
+        Some(Action::Git(n)) if cb == CButton::Left => super::git::click(g, n, p),
         Some(Action::MediaToggle) if cb == CButton::Left => {
+            if g.git.open {
+                g.git.close();
+                g.prefs.media_open = false;
+            }
             g.prefs.media_open = !g.prefs.media_open;
             g.prefs.save(g.app.persist);
         }
@@ -285,7 +300,15 @@ pub fn pressed(g: &mut Gui, p: Point, button: MouseButton) {
             focus(&mut g.app, id);
             super::views::context(&mut g.app, id, n, p);
         }
-        Some(Action::Focus(id, n)) if cb == CButton::Left => super::focus::click(g, id, n, p, count),
+        Some(Action::Focus(id, n)) if cb == CButton::Left => {
+            if m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::SHIFT)
+                && n != super::focus::TERMINAL && !super::focus::is_link(n)
+            {
+                g.app.toggle_priority(id);
+            } else {
+                super::focus::click(g, id, n, p, count);
+            }
+        }
         // a right-click opens the conversation menu, as in a terminal
         Some(Action::Focus(id, _)) if cb == CButton::Right => {
             focus(&mut g.app, id);
@@ -322,9 +345,10 @@ fn on_sidebar(g: &Gui, p: Point) -> bool {
     g.layout.sidebar.w > 0.0 && g.layout.sidebar.contains(p)
 }
 
-/// The launcher is open and the sidebar and tabs beside it take clicks (not while its project picker is up).
+/// The launcher (or the list of every session) is open and the sidebar and tabs beside it take clicks (not while
+/// the launcher's project picker is up).
 fn beside_launcher(g: &Gui) -> bool {
-    matches!(&g.app.overlay, Overlay::Launcher(l) if l.project_picker.is_none() && !l.fills_window())
+    matches!(&g.app.overlay, Overlay::Launcher(l) if l.project_picker.is_none() && !l.fills_window()) || g.app.session_list_open()
 }
 
 fn dismiss_toast(g: &mut Gui, i: usize) {
@@ -355,6 +379,7 @@ fn side_click(g: &mut Gui, hit: SideHit, cb: CButton, m: KeyModifiers) {
     if app.launcher_side_click(&hit) {
         return;
     }
+    app.session_list_side_click(&hit);
     if matches!(hit, SideHit::Row(_)) {
         app.side_focus = true;
         g.sidebar.manual = false;
@@ -385,6 +410,7 @@ fn side_click(g: &mut Gui, hit: SideHit, cb: CButton, m: KeyModifiers) {
         SideHit::TileAll => app.run_act(crate::keymap::Act::TileAll),
         SideHit::Minimized => app.toggle_minimized_visibility(),
         SideHit::Recent => app.toggle_recent(),
+        SideHit::Scope(crate::app::project_tabs::StripTab::All) => app.open_session_list(),
         SideHit::Scope(tab) => app.show_tab(tab),
         SideHit::Strip(h) => app.strip_click(h, false),
     }
@@ -658,7 +684,7 @@ pub fn released(g: &mut Gui, p: Point, button: MouseButton) {
     }
     let m = mods(g);
     match g.drag.take() {
-        Some(Drag::Sidebar { .. } | Drag::Media { .. }) => g.prefs.save(g.app.persist),
+        Some(Drag::Sidebar { .. } | Drag::Media { .. } | Drag::Git { .. }) => g.prefs.save(g.app.persist),
         Some(Drag::Select { pane }) => {
             // copied on release, like the terminal UI
             let text = with_screen(g, pane, |s| s.term.selection_to_string()).flatten().map(|t| tidy_copy(&t)).filter(|s| !s.trim().is_empty());
@@ -766,6 +792,10 @@ pub fn moved(g: &mut Gui, p: Point) {
         Some(Drag::Sidebar { start_x, start_w }) => {
             let max = (g.layout.window.w * 0.5).max(220.0);
             g.prefs.sidebar_width = (start_w + p.x - start_x).clamp(220.0, max);
+        }
+        Some(Drag::Git { start_x, start_w }) => {
+            let max = (g.layout.window.w - g.layout.sidebar.w - 360.0).max(380.0);
+            g.prefs.git_width = (start_w - (p.x - start_x)).clamp(380.0, max);
         }
         Some(Drag::Media { start_x, start_w }) => {
             g.prefs.media_width = (start_w - (p.x - start_x)).clamp(280.0, (g.layout.window.w * 0.6).max(300.0));
@@ -877,6 +907,11 @@ pub fn wheel(g: &mut Gui, p: Point, delta: super::scroll::Wheel) {
     let m = mods(g);
     let hit = hit_at(g, p);
     let overlay = g.app.overlay.is_open();
+    if g.git.open && g.git.bounds.contains(p) && !overlay {
+        g.git.scroll(p, delta.pixels(60.0), m.contains(KeyModifiers::SHIFT));
+        g.dirty = true;
+        return;
+    }
     if g.media.expanded && !overlay {
         if let Some(Action::Media(n)) = hit {
             g.media.wheel(n, p, dy);
@@ -993,6 +1028,7 @@ fn pane_wheel(g: &mut Gui, id: PaneId, p: Point, delta: super::scroll::Wheel, m:
 pub fn type_text(g: &mut Gui, text: &str) {
     // you're here (the summary screensaver turns back); what you composed still lands, as a paste does
     g.app.touched();
+    if super::git::paste(g, text) || super::find::paste(g, text) { return; }
     if !g.media.expanded && !g.app.overlay.is_open() && !g.app.prefix_armed
         && mods(g).difference(KeyModifiers::SHIFT).is_empty() && text.chars().any(|c| !c.is_control())
     {

@@ -141,6 +141,9 @@ export function createBrowserPointer({ geometry, send, onCursor, getView, onView
   }
   function up(event, cancelled = false) {
     if (!touches.has(event.pointerId)) return;
+    // Some touch screens coalesce a short swipe into just down and up.
+    const last = touches.get(event.pointerId);
+    if (!cancelled && gesture?.touch && (last.x !== event.clientX || last.y !== event.clientY)) moving(event);
     clearTimer(holdTimer); holdTimer = undefined;
     if (!multi && gesture) {
       if (!gesture.touch) { const p = project(event); if (p) move(p, modifierBits(event)); release(modifierBits(event)); }

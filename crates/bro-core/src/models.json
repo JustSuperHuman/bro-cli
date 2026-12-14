@@ -48,8 +48,7 @@
         "model_reasoning_effort": "high",
         "model_reasoning_summary": "auto",
         "model_context_window": 1048576,
-        "model_supports_reasoning_summaries": true,
-        "model_auto_compact_token_limit": 900000
+        "model_supports_reasoning_summaries": true
       },
       "models": [
         { "id": "muse-wonder-1.0", "name": "Muse Wonder 1.0", "context": 1048576 }
@@ -63,8 +62,7 @@
       "codex": {
         "model_reasoning_summary": "auto",
         "model_context_window": 1048576,
-        "model_supports_reasoning_summaries": true,
-        "model_auto_compact_token_limit": 900000
+        "model_supports_reasoning_summaries": true
       },
       "models": [
         { "id": "gemini-4-argon", "name": "Gemini 4 Argon", "context": 1048576, "maxOutput": 65536 },

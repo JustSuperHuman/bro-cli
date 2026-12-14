@@ -95,6 +95,7 @@ pub(crate) struct AppState {
     pub coordination_exits: Arc<Mutex<HashMap<String, (Option<u32>, String, i64)>>>,
     pub coordination_wakes: Arc<Mutex<HashMap<String, (u64, u64, String)>>>,
     pub browser_handoff_changed: Arc<tokio::sync::Notify>,
+    pub browser_handoff_revision: Arc<std::sync::atomic::AtomicU64>,
     pub browser_handoff_pending: Arc<Mutex<Vec<crate::browser::Handoff>>>,
     /// Live voice calls and their settings (see [`crate::voice`]).
     pub voice: Arc<crate::voice::VoiceHub>,
@@ -153,6 +154,7 @@ impl AppState {
             coordination_wakes: Arc::new(Mutex::new(HashMap::new())),
             browser_handoff_changed: Arc::new(tokio::sync::Notify::new()),
             browser_handoff_pending: Arc::new(Mutex::new(Vec::new())),
+            browser_handoff_revision: Arc::default(),
             voice: Arc::new(crate::voice::VoiceHub::default()),
             rmm: Arc::new(crate::rmm::Rmm::new(rmm_root)),
             icons,

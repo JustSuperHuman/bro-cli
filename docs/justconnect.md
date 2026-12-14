@@ -1,4 +1,4 @@
-Connect this computer to your Just Superhuman account with `bro jsh login`, then `bro computers enable`. You can also switch on "Reach this computer from your account" under Settings → Remote Control → JustConnect. Enabling installs the RMM agent with OS administrator permission. Your account owns the connection; you, account admins and IT Admins can access it.
+Connect this computer to your Just Superhuman account with `bro jsh login`, then `bro computers enable`. You can also switch on "System desktop and commands" under Settings → Remote Control → JustConnect. Enabling installs the RMM agent with OS administrator permission. Your account owns the connection; you, account admins and IT Admins can access it.
 
 Everything Bro does on another computer goes through that account connection. There is no address to type, no port to open and no key to copy: a computer is reachable when it is on your account, its access is on and Bro is running there.
 
@@ -10,7 +10,7 @@ Pick one to see more:
 
 - A computer that is ready shows its sessions, the ones waiting on someone first, with what each is doing and how long a request there and back took.
 - A computer that isn't shows the four links between here and it (this computer, Just Superhuman, that computer, Bro there), which of them answered, and what fixes the first one that didn't.
-- **Open desktop** opens its screen in your browser. **Run bro ctl there** points `bro ctl` at it; the same button brings it back. **Install Bro there** or **Update Bro there** appears for a Windows computer that has no Bro or an older one.
+- **System desktop** opens its screen in your browser. **Run bro ctl there** points `bro ctl` at it; the same button brings it back. **Install Bro there** or **Update Bro there** appears for a Windows computer that has no Bro or an older one.
 
 The list is kept while Bro looks again, and when a look fails: a notice above it says the account couldn't be reached, and the header says how old the list is.
 
@@ -22,7 +22,7 @@ Sign in to the bro app with the same account (Continue with Just Superhuman, the
 
 A computer with Bro closed, or with no Bro at all, still has a page in the app with its desktop and a command line. Both go through the monitoring service, so they work at the sign-in screen too. Commands there run as the system account.
 
-Who can open a computer from a phone is who can reach it anywhere else on the account: you, account admins and IT Admins. Just Superhuman staff can open any account's computers to support it. The Remote Control page names whoever is connected ("James Greene, through your account", with "Just Superhuman support" added for staff), and turning off "Reach this computer from your account" disconnects them at once. A phone that comes in through the account is never treated as this computer: it can't change the account Bro is signed in to or turn JustConnect on or off here.
+Who can open a computer from a phone is who can reach it anywhere else on the account: you, account admins and IT Admins. Just Superhuman staff can open any account's computers to support it. The Remote Control page names whoever is connected ("James Greene, through your account", with "Just Superhuman support" added for staff), and turning off "System desktop and commands" disconnects them at once. A phone that comes in through the account is never treated as this computer: it can't change the account Bro is signed in to or turn JustConnect on or off here.
 
 Bro older than 2.1.58 can't be opened this way. The app says so, and the computer's page still offers its desktop and command line.
 

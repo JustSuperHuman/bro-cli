@@ -96,7 +96,7 @@
         <p class="tip">Hold Ctrl and scroll to zoom in.</p>
         <button id="choose" class="primary">Choose a tab</button>
       </div>
-      <div id="connecting" hidden>
+      <div id="connecting" role="status" hidden>
         <span class="spinner"></span>
         <p>Connecting to your tab…</p>
       </div>
@@ -110,6 +110,15 @@
         </p>
       </section>
     </main>
+    <div id="page-dialog" role="alertdialog" aria-labelledby="page-dialog-title" aria-describedby="page-dialog-message" hidden>
+      <div class="page-dialog-text">
+        <strong id="page-dialog-title"></strong>
+        <span id="page-dialog-message"></span>
+      </div>
+      <input id="page-dialog-prompt" type="text" aria-label="Your answer" autocomplete="off" spellcheck="false" hidden />
+      <button id="page-dialog-cancel"></button>
+      <button id="page-dialog-ok" class="primary"></button>
+    </div>
     <div id="notice" role="alert" hidden>
       <span></span><button id="retry">Reconnect</button>
     </div>
@@ -175,7 +184,7 @@
         /><button class="primary">Open</button>
       </form>
       <p class="footnote">
-        Control pauses the agent. Done returns the tab to it.
+        Choose a tab to control it. Return control when you’re finished.
       </p>
     </dialog>
   </body>

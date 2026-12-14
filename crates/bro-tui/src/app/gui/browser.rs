@@ -23,7 +23,7 @@ fn copy(handoff: &bro_bridge::BrowserHandoff) -> (&'static str, String) {
     match handoff.phase.as_str() {
         "requested" if handoff.returning => ("Handing the browser back", format!("{page} · The agent picks up from here.")),
         "requested" => ("Browser needs your input", if handoff.reason.trim().is_empty() { page.to_owned() } else { format!("{page} · {}", handoff.reason.trim()) }),
-        _ => ("You have the browser", format!("{page} · Press Done in the browser when you're finished, and the agent carries on.")),
+        _ => ("You have the browser", format!("{page} · Select Return control in the viewer when you’re finished.")),
     }
 }
 

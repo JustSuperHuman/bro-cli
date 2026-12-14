@@ -239,7 +239,7 @@ pub fn thinking(delegation_id: &str, content: &str) -> Value {
     json!({ "type": "session.thinking.append", "delegation_id": delegation_id, "content": content })
 }
 
-type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+pub(crate) type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
 fn set_read_timeout(ws: &mut Socket, timeout: Option<Duration>) {
     let _ = match ws.get_mut() {
@@ -272,16 +272,24 @@ fn read(ws: &mut Socket) -> Read {
     }
 }
 
-fn connect(cfg: &LiveConfig, key: &str) -> Result<Socket, String> {
-    let mut request = tungstenite::client::IntoClientRequest::into_client_request(cfg.url.as_str())
-        .map_err(|e| format!("bad GPT-Live URL {}: {e}", cfg.url))?;
+pub(crate) fn connect(url: &str, key: &str) -> Result<Socket, String> {
+    use std::net::ToSocketAddrs;
+    let mut request = tungstenite::client::IntoClientRequest::into_client_request(url)
+        .map_err(|e| format!("Invalid voice server URL: {e}"))?;
     let auth = format!("Bearer {key}").parse().map_err(|_| "the API key has characters a header can't carry".to_string())?;
     request.headers_mut().insert("Authorization", auth);
     let uri = request.uri().clone();
-    let host = uri.host().ok_or_else(|| format!("bad GPT-Live URL {}", cfg.url))?.to_string();
+    let host = uri.host().ok_or("The voice server URL has no host")?.to_string();
     let port = uri.port_u16().unwrap_or(443);
-    let tcp = TcpStream::connect((host.as_str(), port)).map_err(|e| format!("could not reach GPT-Live ({host}): {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let tcp = (host.as_str(), port).to_socket_addrs()
+        .map_err(|e| format!("Could not resolve {host}: {e}"))?
+        .take_while(|_| Instant::now() < deadline)
+        .find_map(|addr| TcpStream::connect_timeout(&addr, deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))).ok())
+        .ok_or_else(|| format!("Could not reach {host}"))?;
     let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
     // An explicit crypto provider: bro links rustls with both ring and
     // aws-lc-rs, and rustls refuses (panics) to choose one on its own.
     let mut roots = rustls::RootCertStore::empty();
@@ -295,9 +303,9 @@ fn connect(cfg: &LiveConfig, key: &str) -> Result<Socket, String> {
     let (mut ws, _) = tungstenite::client_tls_with_config(request, tcp, None, Some(connector)).map_err(|e| match e {
         tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response)) => {
             let body = response.body().as_ref().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
-            format!("GPT-Live refused the connection ({}): {}", response.status(), body.chars().take(300).collect::<String>())
+            format!("The voice server refused the connection ({}): {}", response.status(), body.chars().take(300).collect::<String>())
         }
-        other => format!("could not reach GPT-Live: {other}"),
+        other => format!("Could not open the voice connection: {other}"),
     })?;
     set_read_timeout(&mut ws, Some(READ_POLL));
     Ok(ws)
@@ -335,7 +343,7 @@ pub fn run(
 
 fn session(shared: &Shared, cfg: &LiveConfig, key: &str, player: Option<&Player>, outgoing: &Receiver<Out>) -> Result<(), String> {
     shared.log(format!("live: connecting to {} ({}, voice {})", cfg.url, cfg.model, cfg.voice));
-    let mut ws = connect(cfg, key)?;
+    let mut ws = connect(&cfg.url, key)?;
     shared.log("live: connected; session.start");
     send(&mut ws, &session_start(cfg))?;
     let started = Instant::now();

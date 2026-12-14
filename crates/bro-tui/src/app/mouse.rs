@@ -51,7 +51,7 @@ impl App {
             self.link_press = None;
         }
         // the launcher fills the body like a view, so the sidebar beside it keeps working
-        let beside_launcher = matches!(&self.overlay, Overlay::Launcher(l) if l.project_picker.is_none())
+        let beside_launcher = (matches!(&self.overlay, Overlay::Launcher(l) if l.project_picker.is_none()) || self.session_list_open())
             && (self.side_drag || (self.side_area.width > 0 && self.side_area.contains(pos)) || self.strip.contains(pos));
         if self.overlay.is_open() && !beside_launcher {
             let left = matches!(m.kind, MouseEventKind::Down(MouseButton::Left));
@@ -77,6 +77,11 @@ impl App {
                 Overlay::Team(v) => {
                     let o = v.mouse(m);
                     self.team_outcome(o);
+                    return;
+                }
+                Overlay::Sessions(v) => {
+                    let o = v.mouse(m);
+                    self.session_list_outcome(o);
                     return;
                 }
                 Overlay::Launcher(l) if left => {
@@ -232,6 +237,7 @@ impl App {
                     if self.launcher_side_click(&hit) {
                         return;
                     }
+                    self.session_list_side_click(&hit);
                     if matches!(hit, SideHit::Row(_)) {
                         self.side_focus = true;
                         self.side_manual_scroll = false;
@@ -266,6 +272,7 @@ impl App {
                         SideHit::TileAll => self.run_act(crate::keymap::Act::TileAll),
                         SideHit::Minimized => self.toggle_minimized_visibility(),
                         SideHit::Recent => self.toggle_recent(),
+                        SideHit::Scope(super::project_tabs::StripTab::All) => self.open_session_list(),
                         SideHit::Scope(tab) => self.show_tab(tab),
                         SideHit::Strip(hit) => self.strip_click(hit, false),
                     }
@@ -533,6 +540,11 @@ impl App {
                 true
             }
             // (going to sessions leaves the launcher on its own)
+            // every session: its list takes the launcher's place
+            SideHit::Sessions | SideHit::Scope(super::project_tabs::StripTab::All) => {
+                self.overlay = Overlay::None;
+                false
+            }
             SideHit::Scope(_) | SideHit::Strip(super::project_tabs::StripHit::Grid | super::project_tabs::StripHit::Session(_)) => false,
             SideHit::Fable | SideHit::UsageToggle | SideHit::Minimized | SideHit::Recent | SideHit::Strip(super::project_tabs::StripHit::Minimized | super::project_tabs::StripHit::Scroll(_)) => false,
             _ => {

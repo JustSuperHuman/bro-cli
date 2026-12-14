@@ -66,6 +66,7 @@ pub(crate) fn create_request(state: &AppState, body: &Value) -> CreateRequest {
         args,
         cwd: string_field(body, "cwd").map(PathBuf::from),
         project_id: string_field(body, "projectId"),
+        trust_folder: false,
         model: string_field(body, "model"),
         effort: string_field(body, "effort"),
     }
@@ -75,15 +76,18 @@ pub(crate) fn create_request(state: &AppState, body: &Value) -> CreateRequest {
 pub(crate) async fn launch_terminal(
     state: &AppState,
     body: Value,
+    client_launch: bool,
 ) -> Result<TerminalSessionSummary, String> {
     if let Some(permission) = body.get("permission").filter(|v| !v.is_null()) {
         serde_json::from_value::<bro_core::launch::Permission>(permission.clone())
             .map_err(|_| "Choose a supported permission mode: default, auto, or skip.".to_string())?;
     }
-    let request = create_request(state, &body);
+    let mut request = create_request(state, &body);
     // A mistyped folder must not quietly become bro's current project.
     if let Some(cwd) = &request.cwd {
         crate::folders::check_start_folder(cwd)?;
+        // Custom arguments can point the harness at a different folder.
+        request.trust_folder = client_launch && request.args.is_empty();
     }
     let requested_title = request.title.clone();
     let requested_project = request.project_id.clone();

@@ -141,7 +141,7 @@ impl Term {
         if self.input.pending() || self.typed_ago().is_some_and(|age| age < Duration::from_millis(1500)) { return false; }
         let Some(mut parser) = self.parser.try_lock() else { return false; };
         let back = parser.screen().scrollback();
-        parser.screen_mut().set_scrollback(0);
+        parser.set_scrollback(0);
         let screen = parser.screen();
         let (row, cursor) = screen.cursor_position();
         let (_, columns) = screen.size();
@@ -154,7 +154,7 @@ impl Term {
             if !marker && matches!(content, "❯" | "›" | ">") && col < cursor { marker = true; continue; }
             if !marker || col < cursor || !cell.dim() { empty = false; break; }
         }
-        parser.screen_mut().set_scrollback(back);
+        parser.set_scrollback(back);
         marker && empty
     }
 
@@ -288,13 +288,13 @@ impl Term {
         let seen = {
             let Some(mut p) = self.parser.try_lock() else { return };
             let back = p.screen().scrollback();
-            p.screen_mut().set_scrollback(0);
+            p.set_scrollback(0);
             let s = p.screen();
             let (_, cols) = s.size();
             let rows: Vec<String> = s.rows(0, cols).collect();
             let (row, col) = s.cursor_position();
             let seen = composer(&rows, (row as usize, col as usize), &c.tail);
-            p.screen_mut().set_scrollback(back);
+            p.set_scrollback(back);
             seen
         };
         let Some(c) = self.input.check.as_mut() else { return };
@@ -695,6 +695,47 @@ mod tests {
     }
 
     #[test]
+    fn activity_reuses_the_live_screen_until_output_or_a_resize() {
+        let mut term = term(Harness::Codex);
+        term.feed("history\r\n".repeat(40).as_bytes());
+        let original = term.live_screen().unwrap();
+        assert!(term.queued_questions().is_none());
+        term.parser.lock().set_scrollback(5);
+        term.scan();
+        assert!(std::sync::Arc::ptr_eq(&original, &term.live_screen().unwrap()));
+        assert_eq!(term.parser.lock().screen().scrollback(), 5);
+
+        // A queue must show up before the next periodic poll, even while scrolled back.
+        term.feed(b"\x1b[2J\x1b[H? 2 questions\r\nshift+left to answer");
+        assert_eq!(term.activity(), Some(Activity::Blocked));
+        assert_eq!(term.focus_queued_questions().unwrap().count, 2);
+        let queued = term.live_screen().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&original, &queued));
+        term.resize(24, 10);
+        assert!(term.queued_questions().is_none(), "the shortcut was clipped");
+        assert!(!term.open_queued_questions());
+        assert!(!std::sync::Arc::ptr_eq(&queued, &term.live_screen().unwrap()));
+
+        term.feed(b"\x1b[2J\x1b[H? 1\r\nalt+up");
+        let narrow = term.live_screen().unwrap();
+        term.follow_resizes()(30, 100);
+        assert!(!std::sync::Arc::ptr_eq(&narrow, &term.live_screen().unwrap()), "hosted resize");
+    }
+
+    #[test]
+    fn unchanged_output_can_still_go_idle() {
+        let mut term = term(Harness::Codex);
+        term.feed(b"\x1b[2J\x1b[HChecking files");
+        term.scan();
+        assert_eq!(term.activity(), Some(Activity::Working));
+        let original = term.live_screen().unwrap();
+        term.born = Instant::now() - Duration::from_secs(5);
+        term.scan();
+        assert!(std::sync::Arc::ptr_eq(&original, &term.live_screen().unwrap()));
+        assert_eq!(term.activity(), Some(Activity::Idle));
+    }
+
+    #[test]
     fn queued_questions_keep_the_last_scan_during_output_and_clear_with_the_live_screen() {
         let mut term = term(Harness::Codex);
         let queued = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../bro-core/tests/fixtures/codex-queued-question.txt")).replace('\n', "\r\n");
@@ -738,7 +779,7 @@ mod tests {
         let mut term = term(Harness::Codex);
         term.born = Instant::now() - Duration::from_secs(10);
         for cols in [20, 35, 60] {
-            term.parser.lock().screen_mut().set_size(12, cols);
+            term.parser.lock().set_size(12, cols);
             term.feed("\x1b[2J\x1b[H• Exited (status 1)\r\n• Working (40m 23s • esc to interrupt)".as_bytes());
             term.scan();
             assert_eq!(term.activity(), Some(Activity::Working), "working at {cols} columns after output goes quiet");

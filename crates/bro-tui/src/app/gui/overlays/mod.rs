@@ -23,6 +23,8 @@ pub enum Drawn {
 }
 
 pub fn draw(app: &mut App, ui: &mut Ui, canvas: &mut TuiCanvas, window: Rect, body: Rect, focused: bool) -> Option<Drawn> {
+    // (the list of every session closes itself when the last one does)
+    app.refresh_session_list();
     if !app.overlay.is_open() {
         // just closed: what was on screen fades out where it was (it takes no clicks)
         ui.ghost_leave("overlay", Point::new(0.0, 6.0), 1.0, window.center());
@@ -39,6 +41,14 @@ pub fn draw(app: &mut App, ui: &mut Ui, canvas: &mut TuiCanvas, window: Rect, bo
         Overlay::Resume(_) => resume::draw(app, ui, window, time),
         Overlay::Confirm(_) => confirm::draw(app, ui, window, time),
         Overlay::Quips(id) => { let id = *id; super::focus::draw_quips_overlay(app, ui, id, window); true }
+        Overlay::Sessions(v) => {
+            // each session's mark, as its tab shows it
+            let marks: Vec<_> = v.entries.iter().map(|e| (e.pane, super::chrome::session_mark(app, e.pane, ui.t))).collect();
+            match &mut app.overlay {
+                Overlay::Sessions(v) => crate::session_list::gui::draw(v, ui, body, &marks, focused),
+                _ => false,
+            }
+        }
         _ => {
             let alt = app.alt_down.is_some_and(|t| t.elapsed() >= crate::app::alt_hints::HOLD);
             let cx = Cx { svc: &app.svc, keymap: &app.keymap, time, focused, alt };
@@ -108,6 +118,10 @@ pub fn click(g: &mut Gui, n: usize, p: Point, button: CButton, m: KeyModifiers, 
             let o = crate::team_board::gui::click(v, n, p, m, count);
             app.team_outcome(o);
         }
+        Overlay::Sessions(v) => {
+            let o = crate::session_list::gui::click(v, n, p, m, count);
+            app.session_list_outcome(o);
+        }
         Overlay::Watchdog(v) => {
             let dog = app.svc.watchdog(&v.sid);
             let o = crate::watchdog::view::gui::click(v, n, p, m, count, dog.as_ref());
@@ -139,6 +153,7 @@ pub fn wheel(g: &mut Gui, n: Option<usize>, down: bool) {
         Overlay::File(v) => crate::file_view::gui::wheel(v, n, down),
         Overlay::AgentFiles(v) => crate::agent_files::gui::wheel(v, n, down),
         Overlay::Team(v) => crate::team_board::gui::wheel(v, n, down),
+        Overlay::Sessions(v) => crate::session_list::gui::wheel(v, n, down),
         Overlay::Watchdog(v) => crate::watchdog::view::gui::wheel(v, n, down),
         Overlay::WatchdogPrompt(e) => crate::watchdog::prompt_editor::gui::wheel(e, n, down),
         _ => {}

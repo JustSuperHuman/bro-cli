@@ -166,7 +166,7 @@ pub struct View<'a> {
 pub fn draw(ui: &mut Ui, mirror: &Mirror, pal: &Palette, v: &View) -> Drawn {
     let Some(m) = ui.text.mono_metrics() else { return Drawn::default() };
     let mut screen = mirror.lock();
-    screen.flush_sync();
+    mirror.flush_sync(&mut screen);
     let Screen { term, .. } = &mut *screen;
     // follow the scroll the session asked for
     let history = term.grid().history_size();

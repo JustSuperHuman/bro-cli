@@ -266,6 +266,10 @@ pub fn set_clipboard(text: &str) {
     });
 }
 
+pub(super) fn clipboard_text() -> Option<String> {
+    with_clipboard(|c| c.get_text().ok()).flatten()
+}
+
 /// Put a picture on the system clipboard, for pasting into apps, chats and editors. `png`: its PNG when one is at
 /// hand (Windows passes those bytes on as they are). Blocking: call it from a background thread.
 pub fn set_clipboard_picture(pic: crate::clip::Picture, png: Option<Vec<u8>>) -> Result<(), String> {

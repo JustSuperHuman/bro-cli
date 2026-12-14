@@ -144,6 +144,53 @@ fn quiet_terminal_polls_do_not_invalidate_a_gui_frame() {
     assert!(!app.poll_panes(true));
 }
 
+/// Run with cargo test --locked --release -p bro-tui --bin bro many_session_redraw -- --ignored --nocapture
+#[test]
+#[ignore = "release timing for a workspace with one visible terminal"]
+fn many_session_redraw() {
+    use crate::panes::term::{Meta, Term};
+    use crate::services::demo;
+    use bro_core::Harness;
+
+    for (count, codex, cols, rows) in [(4, 4, 120, 32), (74, 47, 412, 39)] {
+        let mut a = app(false);
+        let mut ids = Vec::new();
+        for i in 0..count {
+            let harness = if i < codex { Harness::Codex } else { Harness::Claude };
+            let cwd = demo::root().join(format!("project-{}", i % 14));
+            let meta = Meta {
+                sid: format!("session-{i}"), harness: Some(harness), profile: None, store: None,
+                model: None, label: harness.label().into(), name: Some(format!("Task {i}")),
+                renamed: false, project: a.svc.project_for(&cwd), cwd, started: Instant::now(),
+                route_id: None, cleanup: vec![], orchestrator: false,
+            };
+            let mut term = Term::fixed(meta, "", a.svc.clone());
+            term.resize(rows, cols);
+            term.feed(demo::scene(Some(harness), false, cols, rows).as_bytes());
+            term.set_demo_transcript("");
+            ids.push(a.new_tab(Box::new(term)));
+        }
+        a.cur = 0;
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols + 42, rows + 3)).unwrap();
+        for changed in [0, 4, count].into_iter().take(if count == 4 { 2 } else { 3 }) {
+            let mut samples = vec![];
+            for frame in 0..34 {
+                for id in &ids[..changed] {
+                    a.panes[id].as_term_ref().unwrap().feed(if frame % 2 == 0 { b"\x1b[H-" } else { b"\x1b[H+" });
+                }
+                let start = Instant::now();
+                a.after_events();
+                terminal.draw(|f| a.draw(f)).unwrap();
+                if frame >= 3 {
+                    samples.push(start.elapsed());
+                }
+            }
+            samples.sort_unstable();
+            println!("{count} sessions, {changed} changed: median {:?}, p95 {:?}", samples[15], samples[29]);
+        }
+    }
+}
+
 #[test]
 fn sidebar_caches_rows_until_their_inputs_change() {
     let mut a = app(true);
@@ -638,6 +685,19 @@ fn project_chrome_matches_sidebar_and_focus_is_distinct_in_dark_and_light_themes
         assert_ne!(a.project_color("f:/work/justgains"), a.project_color("f:/work/bro-cli-v2"));
         shot(&mut a, &format!("tiled-{name}"));
     }
+}
+
+#[test]
+fn system_desktop_needs_explicit_confirmation() {
+    let mut a = app(true);
+    a.overlay = Overlay::Confirm(super::overlays::Confirm {
+        text: "Install?".into(), detail: "Test".into(),
+        action: super::overlays::ConfirmAction::SystemDesktop(0),
+    });
+    key(&mut a, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(a.overlay, Overlay::Confirm(_)));
+    key(&mut a, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(matches!(a.overlay, Overlay::None));
 }
 
 #[test]
@@ -1351,10 +1411,10 @@ fn the_session_counter_adds_up_every_session_over_proxy_and_phone() {
     let at = |what: &str| s.lines().position(|l| l.contains(what)).unwrap_or_else(|| panic!("{what} missing\n{s}"));
     assert_eq!(at("5 running · ") + 1, at("port 3458"), "the counter sits right over the proxy\n{s}");
     assert!(s.contains("●1 ✓1"), "one needs you, one is done\n{s}");
-    // a click shows every one of them
+    // a click lists every one of them
     let r = a.side_hits.iter().find_map(|(r, h)| matches!(h, SideHit::Sessions).then_some(*r)).expect("the counter is a click target");
     click_at(&mut a, r, MouseButton::Left);
-    assert_eq!(a.showing_tab(), Some(super::project_tabs::StripTab::All));
+    assert!(matches!(&a.overlay, Overlay::Sessions(v) if v.entries.len() == 5), "the list of every session");
     // with none running it says so, and a click starts one
     let mut a = app(false);
     a.usage_expanded = true;
@@ -1362,6 +1422,76 @@ fn the_session_counter_adds_up_every_session_over_proxy_and_phone() {
     let r = a.side_hits.iter().find_map(|(r, h)| matches!(h, SideHit::Sessions).then_some(*r)).unwrap();
     click_at(&mut a, r, MouseButton::Left);
     assert!(matches!(a.overlay, Overlay::Launcher(_)));
+}
+
+#[test]
+fn all_sessions_lists_every_session_opens_one_and_comes_back() {
+    use crate::session_list::{Filter, State};
+    let mut a = app(true);
+    let on = a.focused().unwrap();
+    key(&mut a, KeyCode::Char('0'), KeyModifiers::ALT);
+    a.record_view();
+    let Overlay::Sessions(v) = &a.overlay else { panic!("alt+0 lists every session") };
+    assert_eq!(v.entries.len(), 5);
+    assert_eq!(v.sel, Some(on), "the keys start on the session you were on");
+    assert!(v.entries.windows(2).all(|w| w[0].state <= w[1].state), "the ones that need you first");
+    assert_eq!(v.entries[0].state, State::NeedsYou);
+    let s = shot(&mut a, "all-sessions");
+    assert!(s.contains("All sessions") && s.contains("All 5") && s.contains("Needs you 1") && s.contains("type to search"), "{s}");
+    assert_eq!(a.strip.height, 0, "the list has no session tabs over it");
+    // only the ones that need you, then that one opened on its own
+    key(&mut a, KeyCode::Tab, KeyModifiers::NONE);
+    let Overlay::Sessions(v) = &a.overlay else { panic!("the list stays open") };
+    assert_eq!((v.filter, v.view().len()), (Filter::NeedsYou, 1));
+    let asking = v.sel.unwrap();
+    key(&mut a, KeyCode::Enter, KeyModifiers::NONE);
+    a.record_view();
+    assert!(!a.overlay.is_open());
+    assert_eq!(a.focused(), Some(asking));
+    assert!(!a.stacked(), "on its own");
+    // its tabs lead with the way back
+    assert!(a.list_back());
+    let s = draw(&mut a);
+    assert!(s.contains("← All"), "{s}");
+    let back = a.side_hits.iter().find_map(|(r, h)| matches!(h, SideHit::Sessions).then_some(*r)).expect("the back arrow is a click target");
+    click_at(&mut a, back, MouseButton::Left);
+    let Overlay::Sessions(v) = &a.overlay else { panic!("back on the list") };
+    assert_eq!((v.filter, v.sel), (Filter::NeedsYou, Some(asking)), "as you left it, on the row you opened");
+    // esc closes it, back where you were; the mouse's back button returns to it
+    key(&mut a, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!a.overlay.is_open());
+    assert_eq!(a.focused(), Some(asking));
+    a.record_view();
+    a.handle(Event::Navigate(true));
+    assert!(a.session_list_open(), "back to the list");
+    // a click on a row picks it; again opens it
+    draw(&mut a);
+    let Overlay::Sessions(v) = &mut a.overlay else { panic!() };
+    v.set_filter(Filter::All);
+    let other = v.entries.iter().map(|e| e.pane).find(|p| *p != asking).unwrap();
+    assert_eq!(v.pick(other), crate::session_list::Outcome::None);
+    let o = v.pick(other);
+    a.session_list_outcome(o);
+    assert_eq!(a.focused(), Some(other));
+    assert!(a.list_back());
+    // going elsewhere by a key leaves the way back behind
+    key(&mut a, KeyCode::Char('0'), KeyModifiers::ALT);
+    assert!(a.session_list_open());
+    key(&mut a, KeyCode::Char('1'), KeyModifiers::ALT);
+    assert!(!a.overlay.is_open(), "alt+1 goes to the first session, leaving the list");
+    // typing searches; with the last session closed the list closes too
+    key(&mut a, KeyCode::Char('0'), KeyModifiers::ALT);
+    for c in "zzzz".chars() {
+        key(&mut a, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    let s = draw(&mut a);
+    assert!(s.contains("No session matches that search"), "{s}");
+    let ids: Vec<_> = a.panes.keys().copied().collect();
+    for id in ids {
+        a.close(id);
+    }
+    draw(&mut a);
+    assert!(!a.overlay.is_open(), "nothing left to list");
 }
 
 #[test]
@@ -2281,12 +2411,12 @@ fn launched_sessions_open_panes_and_report_errors() {
         orchestrator: false,
         studio: None,
     };
-    let bad = crate::services::Launched { spec: spec.clone(), place: Place::Tab, reply: None, name: None, remember: false, result: Err("no key".into()), route_id: None, note: None, into: None };
+    let bad = crate::services::Launched { spec: spec.clone(), place: Place::Tab, reply: None, trust_folder: false, name: None, remember: false, result: Err("no key".into()), route_id: None, note: None, into: None };
     a.launched(bad);
     assert!(a.tabs.is_empty());
     assert!(a.toasts.latest().unwrap().text.contains("no key"));
     let cmd = bro_core::launch::CommandSpec { program: "definitely-not-a-program-xyz".into(), label: "codex · local · gpt-5.2".into(), cwd: std::env::temp_dir(), ..Default::default() };
-    let ok = crate::services::Launched { spec, place: Place::Tab, reply: None, name: None, remember: true, result: Ok(cmd), route_id: None, note: None, into: None };
+    let ok = crate::services::Launched { spec, place: Place::Tab, reply: None, trust_folder: false, name: None, remember: true, result: Ok(cmd), route_id: None, note: None, into: None };
     a.launched(ok);
     assert_eq!(a.tabs.len(), 1);
     assert_eq!(a.recents.len(), 1);
@@ -3816,11 +3946,13 @@ fn settings_view_switches_presets_and_overrides_switches() {
     key(&mut a, KeyCode::Down, KeyModifiers::NONE); // protect phone media
     key(&mut a, KeyCode::Down, KeyModifiers::NONE); // Slop Collector: off, so its choices stay out of the way
     { let s = draw(&mut a); assert!(s.contains("Slop Collector") && s.contains("beta") && s.contains("WHAT IT LEAVES ALONE") && !s.contains("Clean up now"), "{s}"); }
-    key(&mut a, KeyCode::Down, KeyModifiers::NONE); // Voice: push-to-talk
-    { let s = draw(&mut a); assert!(s.contains("Voice") && s.contains("Push-to-talk") && s.contains("Voice key") && !s.contains("Auto-resume"), "{s}"); }
+    key(&mut a, KeyCode::Down, KeyModifiers::NONE); // Voice: dictation
+    { let s = draw(&mut a); assert!(s.contains("Dictate with OpenAI") && s.contains("Push-to-talk key") && !s.contains("Auto-resume"), "{s}"); }
+    select_settings_row(&mut a, "Enable push-to-talk");
     assert!(a.svc.settings().voice.enabled);
     key(&mut a, KeyCode::Enter, KeyModifiers::NONE);
     assert!(!a.svc.settings().voice.enabled);
+    assert!(!draw(&mut a).contains("Push-to-talk key"));
     key(&mut a, KeyCode::Enter, KeyModifiers::NONE);
     assert!(a.svc.settings().voice.enabled);
     select_settings_row(&mut a, "Caveman");
@@ -4408,13 +4540,13 @@ fn orchestrator_spec(h: bro_core::Harness) -> bro_core::launch::LaunchSpec {
 /// An orchestrator launch finished building (its program doesn't exist: the pane shows why).
 fn land_orchestrator(a: &mut App) {
     let cmd = bro_core::launch::CommandSpec { program: "definitely-not-a-program-xyz".into(), label: "orchestrator · claude · local".into(), cwd: bro_core::orchestrator::workspace(), ..Default::default() };
-    a.launched(crate::services::Launched { spec: orchestrator_spec(bro_core::Harness::Claude), place: Place::SplitRight, reply: None, name: None, remember: true, result: Ok(cmd), route_id: None, note: None, into: None });
+    a.launched(crate::services::Launched { spec: orchestrator_spec(bro_core::Harness::Claude), place: Place::SplitRight, reply: None, trust_folder: false, name: None, remember: true, result: Ok(cmd), route_id: None, note: None, into: None });
 }
 
 fn land_project_orchestrator(a: &mut App, cwd: std::path::PathBuf) -> PaneId {
     let spec = bro_core::launch::LaunchSpec { cwd: cwd.clone(), model: Some("project-model".into()), ..orchestrator_spec(bro_core::Harness::Codex) };
     let cmd = bro_core::launch::CommandSpec { program: "definitely-not-a-program-xyz".into(), label: "orchestrator · codex · project-model".into(), cwd: cwd.clone(), ..Default::default() };
-    a.launched(crate::services::Launched { spec, place: Place::Tab, reply: None, name: None, remember: true, result: Ok(cmd), route_id: None, note: None, into: None });
+    a.launched(crate::services::Launched { spec, place: Place::Tab, reply: None, trust_folder: false, name: None, remember: true, result: Ok(cmd), route_id: None, note: None, into: None });
     a.orchestrator_for(&cwd).unwrap()
 }
 
@@ -4658,7 +4790,7 @@ fn a_running_orchestrator_comes_back_when_bro_reopens() {
         ..orchestrator_spec(bro_core::Harness::Codex)
     };
     let land = |a: &mut App, spec: &bro_core::launch::LaunchSpec, result: Result<bro_core::launch::CommandSpec, String>| {
-        a.launched(crate::services::Launched { spec: spec.clone(), place: Place::Tab, reply: None, name: None, remember: false, result, route_id: None, note: None, into: None });
+        a.launched(crate::services::Launched { spec: spec.clone(), place: Place::Tab, reply: None, trust_folder: false, name: None, remember: false, result, route_id: None, note: None, into: None });
     };
     let cmd = || Ok(bro_core::launch::CommandSpec { program: "definitely-not-a-program-xyz".into(), label: "orchestrator · codex · team · gpt-5.2".into(), cwd: bro_core::orchestrator::workspace(), ..Default::default() });
 
@@ -4788,8 +4920,8 @@ fn settings_restore_push_to_talk_key_capture_and_spoken_replies() {
     a.panes.get_mut(&id).unwrap().as_any_mut()
         .downcast_mut::<crate::views::settings::SettingsView>().unwrap().show_voice();
     let screen = draw(&mut a);
-    assert!(screen.contains("Push-to-talk") && screen.contains("Voice key"), "{screen}");
-    key(&mut a, KeyCode::Down, KeyModifiers::NONE);
+    assert!(screen.contains("Dictate with OpenAI") && screen.contains("Push-to-talk key"), "{screen}");
+    select_settings_row(&mut a, "Push-to-talk key");
     if bro_voice::Voice::can_capture_hotkey() {
         key(&mut a, KeyCode::Enter, KeyModifiers::NONE);
         assert!(a.svc.state().voice.capturing.is_some());
@@ -4801,7 +4933,7 @@ fn settings_restore_push_to_talk_key_capture_and_spoken_replies() {
         assert_eq!(a.svc.settings().voice.hotkey.as_deref(), Some("f13"));
         assert!(a.svc.state().voice.capturing.is_none());
     }
-    key(&mut a, KeyCode::Down, KeyModifiers::NONE);
+    select_settings_row(&mut a, "Replies");
     key(&mut a, KeyCode::Right, KeyModifiers::NONE);
     assert_eq!(a.svc.settings().voice.mode, "transcribe");
     key(&mut a, KeyCode::Char('r'), KeyModifiers::NONE);
@@ -4890,7 +5022,7 @@ fn voice_says_so_when_the_orchestrator_cant_start() {
     let mut a = app(true);
     a.voice_message(VoiceMsg { text: "status".into(), focused: None, tag: None });
     let spec = orchestrator_spec(bro_core::Harness::Claude);
-    a.launched(crate::services::Launched { spec, place: Place::Tab, reply: None, name: None, remember: false, result: Err("no login".into()), route_id: None, note: None, into: None });
+    a.launched(crate::services::Launched { spec, place: Place::Tab, reply: None, trust_folder: false, name: None, remember: false, result: Err("no login".into()), route_id: None, note: None, into: None });
     a.voice.queue[0].1 -= Duration::from_secs(2);
     a.pump_voice();
     assert!(a.voice.queue.is_empty());
@@ -5320,7 +5452,7 @@ fn a_session_started_from_the_phone_keeps_you_on_your_project() {
     spec.cwd = crate::services::demo::root().join("justgains");
     let cmd = bro_core::launch::CommandSpec { program: "definitely-not-a-program-xyz".into(), label: "claude".into(), cwd: spec.cwd.clone(), ..Default::default() };
     let (reply, _answer) = tokio::sync::oneshot::channel();
-    a.launched(crate::services::Launched { spec, place: Place::Tab, reply: Some(reply), name: None, remember: false, result: Ok(cmd), route_id: None, note: None, into: None });
+    a.launched(crate::services::Launched { spec, place: Place::Tab, reply: Some(reply), trust_folder: false, name: None, remember: false, result: Ok(cmd), route_id: None, note: None, into: None });
     assert_eq!(a.tile_project.as_deref(), Some(bro.as_str()), "still on your project's sessions");
     assert_eq!(a.focused(), looking);
     assert_eq!(a.visible().len(), 3);
@@ -5446,7 +5578,11 @@ fn keys_step_through_projects_go_back_and_drive_the_strip() {
     let mut a = app(true);
     draw(&mut a);
     let order: Vec<String> = a.project_tabs().into_iter().map(|t| t.key).collect();
+    // alt+0 lists every session; from the list, ctrl+t tiles them
     key(&mut a, KeyCode::Char('0'), KeyModifiers::ALT);
+    assert!(a.session_list_open());
+    key(&mut a, KeyCode::Char('t'), KeyModifiers::CONTROL);
+    assert!(!a.overlay.is_open());
     assert_eq!(a.showing_tab(), Some(StripTab::All));
     a.follow_tab();
     key(&mut a, KeyCode::Char('J'), KeyModifiers::ALT);
@@ -6460,6 +6596,32 @@ fn a_claude_model_anthropic_adds_shows_on_desktop_and_phone_without_a_restart() 
     term_of(&mut a, id).flush_outbox();
     let sent = String::from_utf8(std::mem::take(&mut term_of(&mut a, id).sent)).unwrap();
     assert!(sent.starts_with("/model claude-fable-5-3"), "{sent:?}");
+}
+
+#[test]
+fn mobile_focus_uses_the_login_catalog_before_and_after_a_codex_model_change() {
+    use bro_bridge::FocusControlChange;
+    use bro_core::catalogue::{Level, ModelChoice};
+    let mut a = app(true);
+    let id = a.panes.iter().find(|(_, p)| p.as_term_ref().is_some_and(|t| t.meta.harness == Some(bro_core::Harness::Codex))).map(|(id, _)| *id).unwrap();
+    term_of(&mut a, id).meta.model = None;
+    term_of(&mut a, id).set_demo_transcript("");
+    let rows = [("deep", vec!["low", "high", "max", "ultra", "persistent"]), ("fast", vec!["low", "high"])]
+        .into_iter().map(|(name, levels)| ModelChoice {
+            id: name.into(), name: name.into(), detail: None, default_level: Some("low".into()),
+            levels: levels.into_iter().map(|l| Level { id: l.into(), detail: None }).collect(),
+        }).collect();
+    a.focus.lists.lock().models.insert(Default::default(), crate::focus::codex::Catalog::demo(rows));
+    let phone = a.focus_remote_controls(id, None).unwrap();
+    assert_eq!(phone["defaultModel"], "deep");
+    assert_eq!(phone["levels"][4]["id"], "persistent");
+    assert_eq!(phone["catalogState"], "ready");
+    let think = || Some(FocusControlChange::Thinking { value: "persistent".into() });
+    assert_eq!(a.focus_remote_controls(id, think()).unwrap()["effort"], "persistent");
+    let next = a.focus_remote_controls(id, Some(FocusControlChange::Model { value: "fast".into() })).unwrap();
+    assert_eq!(next["levels"].as_array().unwrap().len(), 2);
+    assert_eq!(next["effort"], "low");
+    assert!(a.focus_remote_controls(id, think()).is_err());
 }
 
 #[test]

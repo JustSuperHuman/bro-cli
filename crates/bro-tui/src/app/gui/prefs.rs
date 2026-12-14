@@ -14,6 +14,7 @@ pub struct Prefs {
     pub line_height: f32,
     pub sidebar_width: f32,
     pub media_width: f32,
+    pub git_width: f32,
     pub media_open: bool,
     /// logical size and position; maximized
     pub window: Option<(f64, f64)>,
@@ -25,7 +26,7 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Prefs {
-        Prefs { font_size: DEFAULT_FONT_SIZE, line_height: 1.18, sidebar_width: 272.0, media_width: 380.0, media_open: false, window: None, position: None, maximized: false, focus: false }
+        Prefs { font_size: DEFAULT_FONT_SIZE, line_height: 1.18, sidebar_width: 272.0, git_width: 520.0, media_width: 380.0, media_open: false, window: None, position: None, maximized: false, focus: false }
     }
 }
 

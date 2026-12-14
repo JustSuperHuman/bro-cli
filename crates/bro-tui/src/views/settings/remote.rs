@@ -14,15 +14,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static JUSTCONNECT_BUSY: AtomicBool = AtomicBool::new(false);
 static SESSIONS_BUSY: AtomicBool = AtomicBool::new(false);
 
-pub(super) fn toggle_justconnect(cx: &Cx) {
-    if cx.svc.is_demo() || JUSTCONNECT_BUSY.swap(true, Ordering::AcqRel) { return; }
-    let tx = cx.tx.clone();
+pub(super) fn toggle_justconnect(cx: &mut Cx) {
+    if cx.svc.is_demo() || JUSTCONNECT_BUSY.load(Ordering::Acquire) { return; }
+    if bro_core::justconnect::load().managed() {
+        set_justconnect(cx.tx.clone(), None);
+    } else if let Some(sign_in) = bro_core::jsh::stored() {
+        cx.act(crate::pane::Action::ConfirmSystemDesktop(sign_in.saved_at));
+    } else {
+        cx.toast(crate::alerts::Kind::Info, "Sign in to Just Superhuman first.");
+    }
+}
+
+/// None always means turn off, even if the state changed while the worker was queued.
+pub(crate) fn set_justconnect(tx: std::sync::mpsc::Sender<crate::pane::Event>, sign_in: Option<i64>) {
+    if JUSTCONNECT_BUSY.swap(true, Ordering::AcqRel) { return; }
     std::thread::spawn(move || {
-        let enabled = bro_core::justconnect::load().managed();
-        let result = if enabled { bro_core::justconnect::disable() } else { bro_core::justconnect::enable(None) };
+        let result = match sign_in {
+            None => bro_core::justconnect::disable(),
+            Some(at) if bro_core::jsh::stored().is_some_and(|s| s.saved_at == at) => bro_core::justconnect::enable(None),
+            Some(_) => Err(anyhow::anyhow!("Your sign-in changed. Review System desktop again.")),
+        };
         JUSTCONNECT_BUSY.store(false, Ordering::Release);
         let (kind, message) = match result {
-            Ok(_) => (crate::alerts::Kind::Info, if enabled { "Remote access from your account is off for this computer." } else { "This computer is on your account. Find it under JustConnect in your Superhost." }.to_string()),
+            Ok(_) => (crate::alerts::Kind::Info, if sign_in.is_none() { "JustConnect access is off. The service is still installed." } else { "Open System desktop on your phone once the service checks in." }.to_string()),
             Err(e) => (crate::alerts::Kind::Error, e.to_string()),
         };
         let _ = tx.send(crate::pane::Event::Toast(kind, message));
@@ -322,11 +336,14 @@ pub(super) fn blocks(cx: &Cx) -> Vec<Block> {
         blocks.push(Block::Item(item(MobileOpt::Sessions, "Your sessions on your phone", value, help)));
     }
     let value = if busy { shown(if managed { "Turning off…" } else { "Setting up…" }, fg(t.shine)) } else { switch(managed, signed_in || managed, t) };
-    let help = if busy && !managed { "Installing the monitoring service. Say yes when your computer asks for administrator permission." }
-        else if !signed_in && !managed { "Sign in to Just Superhuman first. Then this switch adds the computer to your account, so you can reach it from anywhere." }
-        else if managed { "You, and anyone you grant access to on your account, can open this desktop, run commands and work in the sessions here, from JustConnect or from the bro app on a phone. Turning it off stops new work and disconnects those phones right away; the monitoring service stays installed." }
-        else { "Adds the desktop and a command line, for you and anyone you grant access to on your account, from JustConnect and the bro app on a phone. Installs the monitoring service; your computer asks for administrator permission once." };
-    blocks.push(Block::Item(item(MobileOpt::JustConnect, if managed { "Reach this computer from your account" } else { "Remote desktop and commands" }, value, help)));
+    let help = if busy && !managed { "Review the administrator prompt on this computer to install the service." }
+        else if !signed_in && !managed { "Sign in to Just Superhuman to set up the optional system service. Ordinary phone pairing works without it." }
+        else if managed { "You, admins and support staff can open the desktop and run commands even when Bro is closed. Switch off to disable JustConnect access. The service stays installed." }
+        else { "Optional. Installs a monitoring service with administrator approval. You, admins and support staff can control this computer and run commands even when Bro is closed." };
+    blocks.push(Block::Item(item(MobileOpt::JustConnect, "System desktop and commands", value, help)));
+    if managed {
+        blocks.push(Block::Text(vec![Span::styled("On your phone, sign in and choose System desktop in remote desktop options or on this computer’s account page.", muted(t))]));
+    }
     // where its connection stands, once it is on
     if jc.enabled && !busy
         && let Some((text, good)) = link_line(bro_bridge::justconnect_link(), std::time::Instant::now())

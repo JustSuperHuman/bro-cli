@@ -8,6 +8,11 @@ use anyhow::{anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Ends an upstream string that means a provider's own Responses endpoint (`openrouter+responses`):
+/// Codex on a third-party provider goes through bro-proxy unchanged, so the proxy can watch its
+/// token counts and errors without translating anything.
+pub const RESPONSES_SUFFIX: &str = "+responses";
+
 /// Short stable id for (upstream, model): `r` + 10 hex chars of SHA-256.
 pub fn route_id(upstream: &str, model: Option<&str>) -> String {
     format!("r{}", crate::util::short_hash(&format!("{upstream}\u{0}{}", model.unwrap_or("")), 10))
@@ -76,6 +81,11 @@ pub fn resolve_upstream(upstream: &str, model: Option<&str>, cfg: &Config) -> an
         });
     }
     let all = providers::load(cfg);
+    if let Some(id) = upstream.strip_suffix(RESPONSES_SUFFIX) {
+        let p = providers::find(&all, id).ok_or_else(|| anyhow!("unknown provider {id:?}"))?.for_model(model);
+        let base_url = p.responses_base().ok_or_else(|| anyhow!("{} has no Responses endpoint", p.display_name()))?;
+        return Ok(UpstreamTarget::OpenAiResponses { base_url, api_key: cfg.key_for(&p.id, p.key_env.as_deref()) });
+    }
     let p = providers::find(&all, upstream).ok_or_else(|| anyhow!("unknown provider {upstream:?}"))?.for_model(model);
     let key = cfg.key_for(&p.id, p.key_env.as_deref());
     let base = p.base_url.clone().unwrap_or_default();

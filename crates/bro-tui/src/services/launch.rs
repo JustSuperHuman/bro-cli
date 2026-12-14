@@ -23,6 +23,8 @@ pub struct LaunchRequest {
     pub stage: Option<SessionInfo>,
     /// A bridge client waits for the new session id.
     pub reply: Option<tokio::sync::oneshot::Sender<anyhow::Result<String>>>,
+    /// The bridge client explicitly chose a folder for a new Codex session.
+    pub trust_folder: bool,
     /// A name for the session (sidebar / tab).
     pub name: Option<String>,
     /// Remember this combo in the launcher's recents.
@@ -47,7 +49,7 @@ pub struct FindLive {
 
 impl LaunchRequest {
     pub fn new(spec: LaunchSpec, place: Place) -> LaunchRequest {
-        LaunchRequest { spec, place, stage: None, reply: None, name: None, remember: false, find_live: None, into: None }
+        LaunchRequest { spec, place, stage: None, reply: None, trust_folder: false, name: None, remember: false, find_live: None, into: None }
     }
 }
 
@@ -56,6 +58,7 @@ pub struct Launched {
     pub spec: LaunchSpec,
     pub place: Place,
     pub reply: Option<tokio::sync::oneshot::Sender<anyhow::Result<String>>>,
+    pub trust_folder: bool,
     pub name: Option<String>,
     pub remember: bool,
     pub result: Result<CommandSpec, String>,
@@ -69,7 +72,7 @@ pub struct Launched {
 
 /// Build (and route) on this thread, then post `Event::Launched`.
 pub(super) fn run(svc: &Services, req: LaunchRequest) {
-    let LaunchRequest { mut spec, place, mut stage, reply, name, remember, find_live, into } = req;
+    let LaunchRequest { mut spec, place, mut stage, reply, trust_folder, name, remember, find_live, into } = req;
     let mut note = None;
     let mut route_id = None;
     let result = (|| -> Result<CommandSpec, String> {
@@ -150,7 +153,7 @@ pub(super) fn run(svc: &Services, req: LaunchRequest) {
         }
         Ok(cmd)
     })();
-    svc.send(Event::Launched(Box::new(Launched { spec, place, reply, name, remember, result, route_id, note, into })));
+    svc.send(Event::Launched(Box::new(Launched { spec, place, reply, trust_folder, name, remember, result, route_id, note, into })));
 }
 
 /// Resolve the pane's conversation before changing its process or staging a copy for another profile.
@@ -293,6 +296,11 @@ pub fn map_upstream(upstream: &str, st: &State) -> Result<Upstream, String> {
         let p = profiles.iter().find(|p| p.id == upstream).ok_or_else(|| format!("no profile {upstream}"))?;
         return Ok(if p.is_codex() { Upstream::ChatGptCodex { codex_home: p.dir.clone() } } else { Upstream::ClaudeOAuth { config_dir: p.dir.clone() } });
     }
+    // a provider's own Responses endpoint (Codex through the proxy without translation)
+    let (upstream, responses) = match upstream.strip_suffix(bro_core::launch::RESPONSES_SUFFIX) {
+        Some(id) => (id, true),
+        None => (upstream, false),
+    };
     let providers = st.providers.ready().ok_or("providers aren't loaded")?;
     let prov = providers.iter().find(|p| p.id == upstream).ok_or_else(|| format!("no provider {upstream}"))?;
     if prov.is_google_login() {
@@ -305,6 +313,10 @@ pub fn map_upstream(upstream: &str, st: &State) -> Result<Upstream, String> {
     let key = st.config.as_ref().and_then(|c| guard("config::key_for", || c.key_for(&prov.id, prov.key_env.as_deref())).ok().flatten());
     if key.is_none() && !prov.no_key {
         return Err(format!("no API key for {} — add one to ~/.bro/config.json", prov.name));
+    }
+    if responses {
+        let base_url = prov.responses_base().ok_or_else(|| format!("{} has no Responses endpoint", prov.name))?;
+        return Ok(Upstream::OpenAiResponses { base_url, api_key: key });
     }
     Ok(match prov.mode {
         ProviderMode::Openai => match (&prov.responses_base_url, &prov.base_url) {

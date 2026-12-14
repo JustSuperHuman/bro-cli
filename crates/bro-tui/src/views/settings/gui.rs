@@ -10,7 +10,7 @@
 //! page and the selection follows it, so it always stays in view.
 
 use super::{Block, BroOpt, CaveOpt, HostOpt, IMAGINE_RECHECK, IMAGINE_WATCH_FOR, Item, RAIN, Row, SECTIONS, Section, SettingsView, SkillOpt, SlopOpt, ToolOpt, UpdOpt, VoiceOpt, WatchOpt, cave_choices, live_mode, open_source, rows, source_link, team_knob};
-use super::{DICTATION_SHORTCUTS, MobileOpt, dictation_shortcut_index};
+use super::{DICTATION_SHORTCUTS, MobileOpt, VOICE_REPLIES, dictation_shortcut_index};
 use bro_core::config::{Material, TabOverflow};
 use crate::app::gui::actions::Action;
 use crate::app::gui::kit::brand::{self, Mark};
@@ -619,9 +619,10 @@ fn button(v: &SettingsView, row: Row, cx: &Cx) -> Option<(&'static str, widgets:
             None => None,
         },
         Row::Voice(VoiceOpt::ApiKey) => match cx.svc.state().voice.key_found {
-            Some(false) => Some(("Look again", Primary)),
+            Some(false) => Some(("Check again", Primary)),
             _ => Some(("Check", Secondary)),
         },
+        Row::Voice(VoiceOpt::LiveEnd) => Some(("Hang up", Secondary)),
         Row::Slop(SlopOpt::Now) => cx.svc.state().host.slop.as_ref().filter(|r| r.anything()).map(|_| ("Clean up", Primary)),
         Row::Slop(SlopOpt::Restart) => cx.svc.state().host.restarting.is_none().then_some(("Restart server", Primary)),
         Row::Host(HostOpt::Restart) => {
@@ -668,7 +669,8 @@ fn control(v: &SettingsView, it: &Item, ui: &Ui, st: &Settings, cx: &Cx) -> Ctl 
         Row::Voice(VoiceOpt::Key) if spinning(&value).is_none() => {
             Ctl::Step { value: value.clone(), ink: vink.value(t), mono: false, mark: None, press: bro_voice::Voice::can_capture_hotkey().then_some("Set key") }
         }
-        Row::Voice(VoiceOpt::Mode) => seg(vec!["out loud".into(), "as text".into()], None),
+        Row::Voice(VoiceOpt::Mode) => seg(VOICE_REPLIES.map(str::to_owned).to_vec(), None),
+        Row::Voice(VoiceOpt::LiveTalk) if text.ends_with(" ›") => Ctl::Link { value, ink: vink.value(t) },
         Row::Voice(VoiceOpt::DictationShortcut) => seg(DICTATION_SHORTCUTS.iter().map(|(_, label)| (*label).into()).collect(), None),
         Row::Bro(BroOpt::Material) => seg(Material::ALL.iter().map(|m| m.id().to_string()).collect(), None),
         Row::Bro(BroOpt::Rain) => seg(RAIN.iter().map(|r| rain_label(*r).to_string()).collect(), None),
@@ -1671,6 +1673,7 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         let svc = crate::services::Services::offline(Settings::default(), tx.clone());
         svc.update(|state| {
+            state.settings.voice.enabled = true;
             state.settings.voice.hotkey = Some("f13".into());
         });
         let theme = crate::theme::get("graphite");

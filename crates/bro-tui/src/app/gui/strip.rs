@@ -1,7 +1,7 @@
 //! The session tabs in the window (the terminal UI draws its own in `app/project_tabs.rs`): the sessions of what the
 //! sidebar picked (a project, or the orchestrators), headed by that project's icon and name, then its All, then a
-//! tab per session, then + and, at the far end, the minimized switch. Every session tiled (the sidebar's All
-//! sessions) has no strip.
+//! tab per session, then + and, at the far end, the minimized switch. A session opened from the list of every session
+//! (the sidebar's All sessions) leads with an arrow back to that list. Every session, listed or tiled, has no strip.
 //!
 //! Every tab is a shape of its own, a soft chip with a gap either side, so a crowded strip still reads tab by tab;
 //! a session's leads with its agent's mark (with every session or the orchestrators listed, then its project's icon,
@@ -157,6 +157,8 @@ fn entries(app: &App) -> Vec<StripEntry> {
 
 /// Where everything on the strip goes this frame.
 struct Plan {
+    /// the way back to the list of every session, when the session on screen was opened from it
+    back: Option<Rect>,
     /// what the tabs list (before All): where, its name, its project's key and folder (none: the orchestrators)
     head: Option<(Rect, String, Option<(String, std::path::PathBuf)>)>,
     entries: Vec<StripEntry>,
@@ -202,6 +204,12 @@ fn plan(app: &mut App, ui: &mut Ui, r: Rect, max_rows: usize) -> Plan {
     let chrome: Vec<f32> = entries.iter().map(StripEntry::chrome).collect();
     let x0 = r.x + 8.0;
     let mut x = x0;
+    // opened from the list of every session: the way back to it, before everything
+    let back = app.list_back().then(|| {
+        let br = Rect::new(x, mid - 14.0, crate::session_list::gui::BACK_W, 28.0);
+        x += br.w + 6.0;
+        br
+    });
     // what the tabs list, first: the project's icon and name (the orchestrators' mark), then a rule
     let head = app.scope_heading().map(|(name, project)| {
         let w = 8.0 + HEAD_ICON + 8.0 + ui.measure(&name, Style::new(size::BODY, weight::SEMIBOLD, t.text)).min(HEAD_NAME) + 12.0;
@@ -310,7 +318,7 @@ fn plan(app: &mut App, ui: &mut Ui, r: Rect, max_rows: usize) -> Plan {
     let plus = Rect::new(end.min(limit) + 6.0, placed.last().map_or(top, |(_, tr, _)| tr.y) + ROW / 2.0 - 14.0, 28.0, 28.0);
     // the + follows the last tab
     let plus = ui.flow_rect("strip", key_of("plus"), plus, plus, super::layout::FLOW, snap);
-    Plan { head, entries, placed, fixed, view, fold, minimized, plus, rows }
+    Plan { back, head, entries, placed, fixed, view, fold, minimized, plus, rows }
 }
 
 /// How many rows the tabs take in a strip `r` (its first row) of a window `window_h` tall: more than one only when
@@ -418,6 +426,9 @@ pub fn draw(app: &mut App, ui: &mut Ui, r: Rect, window_h: f32, icons: &mut supe
         None => ui.hline(r.x + radius::OVERLAY, line_y, (r.w - radius::OVERLAY).max(0.0), t.stroke),
     }
 
+    if let Some(br) = p.back {
+        crate::session_list::gui::back_button(ui, br, Action::Side(SideHit::Sessions));
+    }
     // the heading: the project the tabs list, its icon and name (the orchestrators' mark on a gold tile), and a rule
     // before All; a click goes to its sessions as its sidebar row does, a right-click opens its menu
     if let Some((hr, name, project)) = &p.head {

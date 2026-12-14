@@ -348,6 +348,7 @@ pub struct VoiceSettings {
 #[serde(default)]
 pub struct DictationSettings {
     pub enabled: bool,
+    pub realtime: bool,
     pub shortcut: DictationShortcut,
     pub cleanup: bool,
     pub cleanup_model: Option<String>,

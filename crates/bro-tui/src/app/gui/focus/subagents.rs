@@ -87,7 +87,7 @@ pub(super) fn first_line(text: &str) -> String {
     let flat = |s: String| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let said = blocks.iter().find_map(|b| {
         let words = match b {
-            Block::Para(spans) | Block::Item { spans, .. } | Block::Quote(spans) => markdown::plain(spans),
+            Block::Para(spans) | Block::Item { spans, .. } | Block::Quote(spans) | Block::Callout { spans, .. } => markdown::plain(spans),
             Block::Code { lines, .. } => lines.first().cloned().unwrap_or_default(),
             _ => return None,
         };

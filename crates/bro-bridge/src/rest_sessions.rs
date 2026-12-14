@@ -6,7 +6,7 @@ use crate::commands::{compose_input, compose_payload, launch_terminal};
 use crate::rest::api_error;
 use crate::state::{AppState, COMMAND_INPUT, COMMAND_KILL, COMMAND_RESIZE};
 use axum::Json;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::ExtensionRejection;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -28,15 +28,16 @@ pub(crate) async fn seen(Path(id): Path<String>, State(state): State<AppState>, 
     state.acknowledge_attention(&id, event);
     Json(state.summary(&id)).into_response()
 }
-/// Largest attachment accepted.
+/// Keep the existing limit for images and buffered endpoints. Videos stream directly to disk.
 pub(crate) const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_VIDEO_BYTES: usize = 512 * 1024 * 1024;
 
 pub(crate) async fn list(State(state): State<AppState>) -> Json<Value> {
     Json(json!(state.summaries()))
 }
 
 pub(crate) async fn create(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    match launch_terminal(&state, body).await {
+    match launch_terminal(&state, body, true).await {
         Ok(summary) => Json(summary).into_response(),
         Err(message) => api_error(StatusCode::BAD_REQUEST, message),
     }
@@ -306,7 +307,7 @@ pub(crate) async fn export(
     }
 }
 
-/// Where uploaded images are written (cleaned after 24 h).
+/// Where uploaded images and videos are written (cleaned after 24 h).
 pub(crate) fn attachment_directory() -> PathBuf {
     std::env::temp_dir().join("bro-bridge-attachments")
 }
@@ -331,21 +332,57 @@ pub(crate) async fn clean_old_attachments() {
     }
 }
 
+/// A dropped request must not leave a partial clip in the gallery or the session.
+struct IncompleteUpload(PathBuf);
+
+impl Drop for IncompleteUpload {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn attachment_format(mime: &str) -> Option<(&'static str, usize, &'static str)> {
+    let extension = match mime {
+        "video/mp4" | "video/mpeg4" => "mp4",
+        "video/quicktime" | "video/mov" => "mov",
+        "video/x-m4v" | "video/m4v" => "m4v",
+        "video/webm" => "webm",
+        "video/x-matroska" => "mkv",
+        "video/ogg" => "ogv",
+        "video/x-msvideo" | "video/avi" => "avi",
+        "video/3gpp" => "3gp",
+        "video/mpeg" => "mpeg",
+        _ => {
+            let ext = match mime {
+                "image/jpeg" | "image/jpg" => "jpg",
+                "image/webp" => "webp",
+                "image/gif" => "gif",
+                "image/heic" => "heic",
+                "image/heif" => "heif",
+                "image/avif" => "avif",
+                "image/bmp" => "bmp",
+                "image/tiff" => "tiff",
+                other if other.starts_with("image/") => "png",
+                _ => return None,
+            };
+            return Some(("img", MAX_ATTACHMENT_BYTES, ext));
+        }
+    };
+    Some(("vid", MAX_VIDEO_BYTES, extension))
+}
+
 pub(crate) async fn attachment(
     Path(id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
+    use futures_util::StreamExt;
+    use tokio::io::{AsyncWriteExt, BufWriter};
+
     if state.summary(&id).is_none() {
         return api_error(StatusCode::NOT_FOUND, UNKNOWN_SESSION);
-    }
-    if body.is_empty() {
-        return api_error(StatusCode::BAD_REQUEST, "Attachment body is empty.");
-    }
-    if body.len() > MAX_ATTACHMENT_BYTES {
-        return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Attachment exceeds 32 MB.");
     }
     let mime = headers
         .get("content-type")
@@ -356,30 +393,62 @@ pub(crate) async fn attachment(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if !mime.starts_with("image/") {
+    let Some((prefix, limit, extension)) = attachment_format(&mime) else {
         return api_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "Only image attachments are supported.",
+            "Choose a picture or a supported video such as MP4 or MOV.",
         );
-    }
-    let extension = match mime.as_str() {
-        "image/jpeg" => "jpg",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "image/heic" => "heic",
-        _ => "png",
     };
+    let too_large = || api_error(StatusCode::PAYLOAD_TOO_LARGE, format!("Attachment exceeds {} MB.", limit / 1024 / 1024));
+    if headers.get("content-length").and_then(|h| h.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok()).is_some_and(|n| n > limit as u64)
+    {
+        return too_large();
+    }
     let directory = attachment_directory();
     if let Err(error) = tokio::fs::create_dir_all(&directory).await {
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
     }
     let path = directory.join(format!(
-        "img-{}-{}.{}",
+        "{prefix}-{}-{}.{}",
         chrono::Utc::now().format("%Y%m%dT%H%M%S"),
-        &uuid::Uuid::new_v4().simple().to_string()[..8],
+        uuid::Uuid::new_v4().simple(),
         extension
     ));
-    if let Err(error) = tokio::fs::write(&path, body).await {
+    // The client's filename is never used in a command. Publish only after a
+    // complete write, including when the request didn't have a Content-Length.
+    let staging = path.with_extension("part");
+    let file = match tokio::fs::File::create_new(&staging).await {
+        Ok(file) => file,
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let pending = IncompleteUpload(staging);
+    let mut output = BufWriter::with_capacity(128 * 1024, file);
+    let mut stream = body.into_data_stream();
+    let mut received = 0;
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            return api_error(StatusCode::BAD_REQUEST, "The upload was interrupted.");
+        };
+        if chunk.len() > limit - received {
+            return too_large();
+        }
+        received += chunk.len();
+        if let Err(error) = output.write_all(&chunk).await {
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+        }
+    }
+    if received == 0 {
+        return api_error(StatusCode::BAD_REQUEST, "Attachment body is empty.");
+    }
+    if let Err(error) = output.flush().await {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    }
+    drop(output);
+    if state.summary(&id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, UNKNOWN_SESSION);
+    }
+    if let Err(error) = tokio::fs::rename(&pending.0, &path).await {
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
     }
     state.note_media(&id, path.clone(), crate::media::Source::Attached);

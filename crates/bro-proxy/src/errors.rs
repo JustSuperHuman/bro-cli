@@ -49,11 +49,18 @@ pub enum ErrorKind {
     Permission,
     NotFound,
     RequestTooLarge,
+    /// The prompt didn't fit the model's context window: Anthropic's `invalid_request_error`
+    /// ("prompt is too long: N tokens > M maximum"), OpenAI's `context_length_exceeded`
+    ContextOverflow,
     RateLimit,
     Overloaded,
     Api,
     Timeout,
 }
+
+/// The hub (Anthropic-shaped) error type a translated stream carries for a context overflow headed
+/// to an OpenAI-dialect client; Anthropic clients get `invalid_request_error` with the message.
+pub const CONTEXT_OVERFLOW_TYPE: &str = "context_length_exceeded";
 
 impl ErrorKind {
     pub fn from_status(status: u16) -> ErrorKind {
@@ -78,6 +85,7 @@ impl ErrorKind {
             ErrorKind::Permission => "permission_error",
             ErrorKind::NotFound => "not_found_error",
             ErrorKind::RequestTooLarge => "request_too_large",
+            ErrorKind::ContextOverflow => "invalid_request_error",
             ErrorKind::RateLimit => "rate_limit_error",
             ErrorKind::Overloaded => "overloaded_error",
             ErrorKind::Api => "api_error",
@@ -92,6 +100,7 @@ impl ErrorKind {
             "permission_error" => ErrorKind::Permission,
             "not_found_error" => ErrorKind::NotFound,
             "request_too_large" => ErrorKind::RequestTooLarge,
+            CONTEXT_OVERFLOW_TYPE => ErrorKind::ContextOverflow,
             "rate_limit_error" => ErrorKind::RateLimit,
             "overloaded_error" => ErrorKind::Overloaded,
             "api_error" => ErrorKind::Api,
@@ -107,7 +116,7 @@ impl ErrorKind {
             ErrorKind::Authentication => ("authentication_error", "invalid_api_key"),
             ErrorKind::Permission => ("permission_error", "permission_denied"),
             ErrorKind::NotFound => ("invalid_request_error", "model_not_found"),
-            ErrorKind::RequestTooLarge => ("invalid_request_error", "context_length_exceeded"),
+            ErrorKind::RequestTooLarge | ErrorKind::ContextOverflow => ("invalid_request_error", "context_length_exceeded"),
             ErrorKind::RateLimit => ("rate_limit_error", "rate_limit_exceeded"),
             ErrorKind::Overloaded => ("server_error", "server_is_overloaded"),
             ErrorKind::Api => ("server_error", "server_error"),
@@ -122,6 +131,7 @@ impl ErrorKind {
             ErrorKind::Permission => 403,
             ErrorKind::NotFound => 404,
             ErrorKind::RequestTooLarge => 413,
+            ErrorKind::ContextOverflow => 400,
             ErrorKind::RateLimit => 429,
             ErrorKind::Overloaded => 529,
             ErrorKind::Api => 500,

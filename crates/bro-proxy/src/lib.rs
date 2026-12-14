@@ -20,6 +20,7 @@
 
 pub mod anthropic;
 mod auth;
+mod context;
 pub mod errors;
 mod events;
 mod flow;
@@ -174,6 +175,11 @@ pub type CodexAuthFn =
 pub type GeminiAuthFn =
     Arc<dyn Fn(&Path, bool) -> anyhow::Result<bro_core::gemini::GeminiAuth> + Send + Sync>;
 
+/// The context window bro knows for a model id (None: unknown).
+pub type ContextWindowFn = Arc<dyn Fn(&str) -> Option<u64> + Send + Sync>;
+/// Remembers that a model takes at most this many tokens (a provider's overflow error said so).
+pub type LearnWindowFn = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
 /// Advanced knobs (endpoints, credential sources, pool storage). `Default` is what
 /// production uses; tests point these at mock servers and temp dirs.
 #[derive(Clone)]
@@ -206,6 +212,12 @@ pub struct ProxyOptions {
     /// Compress requests with llmtrim at start-up ([`ProxyHandle::set_trim`] changes it live)
     pub trim: bool,
     pub trim_level: TrimLevel,
+    /// Model windows for the context guard on third-party upstreams. Default:
+    /// `bro_core::catalogue::context_window_for`
+    pub context_window: Option<ContextWindowFn>,
+    /// Where the context guard keeps windows providers' errors name. Default:
+    /// `bro_core::catalogue::learn_context_window`
+    pub learn_context_window: Option<LearnWindowFn>,
 }
 
 impl Default for ProxyOptions {
@@ -224,6 +236,8 @@ impl Default for ProxyOptions {
             keepalive: Duration::from_secs(15),
             trim: false,
             trim_level: TrimLevel::Safe,
+            context_window: None,
+            learn_context_window: None,
         }
     }
 }

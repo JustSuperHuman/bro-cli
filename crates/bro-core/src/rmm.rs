@@ -274,21 +274,39 @@ pub fn session_note() -> Option<String> {
     }
 }
 
+/// A protected desktop can leave a frozen frame in the user-session viewer.
+/// Check access only. Never attach to the desktop or inspect the prompt.
+pub fn input_blocked() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_READOBJECTS, OpenInputDesktop};
+        // SAFETY: no pointers passed in. A successful handle belongs to this call.
+        unsafe {
+            let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+            if desktop.is_null() {
+                return std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied;
+            }
+            CloseDesktop(desktop);
+        }
+    }
+    false
+}
+
 /// Who has to be at the computer for what, for the settings page.
 pub fn at_the_computer() -> &'static str {
     if cfg!(windows) {
-        "Windows lock screens and UAC prompts need someone at the computer. Bro RMM runs in your Windows session."
+        "For Windows UAC prompts and the lock screen, set up System desktop below. Otherwise, answer them on this PC."
     } else if cfg!(target_os = "macos") {
-        "The Mac's lock screen and password prompts need someone at the Mac. Bro RMM runs in your macOS session."
+        "System desktop needs its own screen and input permissions. Some password and privacy prompts still need you at the Mac."
     } else {
-        "The lock screen needs someone at the computer. Bro RMM shares the X11 session you're signed in to."
+        "Bro shares your X11 session. System desktop access to login and authorization screens depends on your desktop environment."
     }
 }
 
 /// What the lock screen and other protected screens mean here, for "the stream didn't start".
 pub fn locked_hint() -> &'static str {
     if cfg!(windows) {
-        "The desktop stream did not start. Unlock Windows and try again."
+        "Windows may be locked or waiting for approval. Use System desktop or answer on the PC, then try again."
     } else if cfg!(target_os = "macos") {
         "The desktop stream did not start. Unlock the Mac, check Screen Recording for Bro in Remote Control settings, and try again."
     } else {

@@ -26,6 +26,7 @@ mod mouse;
 mod overlays;
 mod project_tabs;
 mod screensaver;
+mod session_list;
 mod sessions;
 mod side_view;
 mod teams;
@@ -298,6 +299,9 @@ pub struct App {
     tile_regions: Vec<(Rect, bool)>,
     /// back/forward through the sessions you looked at (mouse back/forward buttons)
     history: history::History,
+    /// The session the list of every session last opened, with the list's filter and search as you left them:
+    /// while it's the one on screen its tabs lead with a way back to the list.
+    list_left: Option<(PaneId, crate::session_list::Filter, String)>,
     /// per watched session: when its watchdog should wake
     pub(crate) watch: HashMap<PaneId, crate::watchdog::Trigger>,
     /// Launches in flight, keyed by project (or the root Orchestrator), so scopes start independently.
@@ -422,6 +426,7 @@ impl App {
             tile_drag: None,
             tile_regions: vec![],
             history: Default::default(),
+            list_left: None,
             watch: HashMap::new(),
             orchestrator_pending: HashMap::new(),
             quitting: false,
@@ -883,6 +888,13 @@ impl App {
                 Action::Toast(k, s) => self.toast(k, s),
                 Action::LaunchUsage(h, profile) => self.launch_usage(h, profile),
                 Action::GeminiSignIn => { self.sign_in_gemini(); }
+                Action::ConfirmSystemDesktop(sign_in) => {
+                    self.overlay = Overlay::Confirm(overlays::Confirm {
+                        text: "Enable JustConnect system desktop on this computer?".into(),
+                        detail: "Service lets you, admins and support staff control the screen and run commands.".into(),
+                        action: overlays::ConfirmAction::SystemDesktop(sign_in),
+                    });
+                }
                 Action::ThemeControl(which) => match which { 0=>self.open_theme_editor(),1=>self.run_palette(crate::palette::Cmd::ImportTheme),3=>self.open_aurora_editor(),_=>self.run_palette(crate::palette::Cmd::ExportTheme) },
                 Action::Run(a) => self.run_act(a),
                 Action::Preview(path) => self.preview_file(path),
@@ -1188,8 +1200,8 @@ impl App {
                 self.poll_panes(false);
             }
             Event::Services => {
-                if self.dictation.active() && !self.svc.settings().voice.dictation.enabled {
-                    self.dictation.cancel_all();
+                if self.dictation.active() {
+                    self.dictation.settings_changed(&self.svc.settings().voice.dictation);
                 }
                 if !self.setup_offered {
                     self.offer_setup();
@@ -1300,6 +1312,7 @@ impl App {
         self.sel = None;
         match &mut self.overlay {
             Overlay::Launcher(l) => return l.paste(s),
+            Overlay::Sessions(v) => return v.paste(s),
             Overlay::Watchdog(v) => return v.paste(s),
             Overlay::WatchdogPrompt(e) => return e.paste(s),
             Overlay::Quips(id) => { let id = *id; return self.focus_paste(id, s); }

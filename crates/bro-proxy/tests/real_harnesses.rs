@@ -82,6 +82,8 @@ async fn setup() -> Setup {
         })),
         claude_token: Some(Arc::new(|_: &Path, _| Ok("pool-oauth-token".into()))),
         codex_auth: Some(Arc::new(|_: &Path, _| Ok(bro_core::creds::CodexAuth { access_token: "pool-access-token".into(), account_id: Some("pool-acct".into()), api_key: None }))),
+        context_window: Some(Arc::new(|model: &str| (model == "small/ctx").then_some(8_192))),
+        learn_context_window: Some(Arc::new(|_: &str, _| {})),
         ..ProxyOptions::default()
     };
     let cfg = ProxyConfig { bind: "127.0.0.1".into(), port: 0, token: Some("not-the-harness-token".into()) };

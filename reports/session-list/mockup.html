@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bro · Open sessions mockup</title>
+  <style>
+    @font-face {
+      font-family: 'Bro Icons';
+      src: url('../../crates/bro-tui/assets/fonts/SymbolsNerdFontMono-Regular.ttf') format('truetype');
+      font-display: block;
+    }
+    :root {
+      color-scheme: dark;
+      --window: #151820;
+      --workspace: #1a1e28;
+      --surface: #202531;
+      --line: #333a49;
+      --selected: #2d374d;
+      --text: #eff2f8;
+      --muted: #acb6ca;
+      --accent: #b8ccff;
+      --attention: #f2c783;
+      --done: #a1d7b4;
+      font: 14px/1.5 Inter, 'Segoe UI', sans-serif;
+      background: var(--window);
+      color: var(--text);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    button, input { font: inherit; }
+    button { cursor: pointer; color: inherit; background: none; border: 0; border-radius: 4px; }
+    button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    button:hover { background: var(--surface); }
+    .icon { font: 16px/1 'Bro Icons'; display: inline-grid; place-items: center; flex: 0 0 18px; }
+    [hidden] { display: none !important; }
+    .window-bar { display: flex; align-items: center; gap: 9px; padding: 0 20px; height: 45px; border-bottom: 1px solid var(--line); }
+    .window-bar img { height: 20px; width: 20px; object-fit: contain; }
+    .window-bar strong { font-weight: 600; }
+    .mockup-label { color: var(--muted); margin-left: auto; font-size: 12px; }
+    .app { display: grid; grid-template-columns: 184px minmax(0,1fr); min-height: calc(100dvh - 45px); }
+    .rail { padding: 19px 12px; }
+    .rail button { display: flex; align-items: center; gap: 9px; text-align: left; width: 100%; padding: 8px; min-height: 36px; }
+    .rail button[aria-pressed='true'] { background: var(--selected); }
+    .rail h2 { font-size: 12px; font-weight: 600; color: var(--muted); padding: 0 8px; margin: 25px 0 6px; }
+    .project-bro { color: #c3caff; }
+    .project-gains { color: #a6d7b0; }
+    .project-watch { color: #d3b7ea; }
+    .workspace { background: var(--workspace); border-left: 1px solid var(--line); padding: 27px clamp(16px,3vw,44px) 32px; }
+    .workspace-inner { max-width: 1260px; }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: 26px; font-weight: 650; letter-spacing: -.025em; }
+    .page-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; margin-bottom: 19px; }
+    #count { color: var(--muted); font-size: 13px; }
+    .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-bottom: 15px; }
+    .filters { display: flex; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 5px; }
+    .filters button { padding: 4px 11px; min-height: 30px; color: var(--muted); }
+    .filters button[aria-pressed='true'] { background: var(--selected); color: var(--text); }
+    .search { display: flex; align-items: center; gap: 8px; background: var(--surface); color: var(--muted); padding: 0 10px; border: 1px solid var(--line); border-radius: 4px; min-height: 38px; width: min(250px,100%); }
+    .search:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .search input { border: 0; outline: 0; color: var(--text); width: 100%; background: transparent; }
+    .search input::placeholder { color: var(--muted); }
+    .layout { display: grid; grid-template-columns: minmax(0,1fr) minmax(252px,31%); gap: 16px; align-items: start; }
+    .list, .preview, .conversation { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+    .list { padding: 0 5px 5px; }
+    .columns { display: grid; grid-template-columns: minmax(0,1fr) minmax(95px,25%) 63px; align-items: center; gap: 12px; }
+    .list-head { color: var(--muted); font-size: 12px; padding: 10px 10px 9px; border-bottom: 1px solid var(--line); }
+    .list-head :last-child, .age { text-align: right; }
+    .session { width: 100%; min-height: 60px; padding: 8px 10px; margin-top: 3px; text-align: left; }
+    .session:hover { background: #282e3b; }
+    .session[aria-pressed='true'] { background: var(--selected); }
+    .identity, .status { display: flex; align-items: center; min-width: 0; gap: 9px; }
+    .mark { height: 20px; width: 20px; flex: 0 0 20px; object-fit: contain; }
+    .mark.codex { filter: grayscale(1) brightness(1.28); }
+    .identity-text { min-width: 0; }
+    .title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+    .meta { display: flex; flex-wrap: wrap; gap: 0 8px; color: var(--muted); font-size: 12px; }
+    .status, .age { color: var(--muted); font-size: 12px; }
+    .status.attention { color: var(--attention); }
+    .status.working { color: var(--accent); }
+    .status.done { color: var(--done); }
+    .age { font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .preview { padding: 16px; }
+    .preview-label { font-size: 12px; color: var(--muted); padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+    .session-heading { display: flex; align-items: flex-start; gap: 10px; padding: 16px 0 11px; }
+    .session-heading .mark { margin-top: 2px; }
+    .session-heading h2 { font-size: 16px; font-weight: 650; line-height: 1.3; margin-bottom: 5px; }
+    .excerpt { padding: 13px 12px; margin: 16px 0; border: 1px solid var(--line); border-radius: 5px; background: var(--workspace); }
+    .excerpt h3 { font-size: 12px; margin: 0 0 5px; font-weight: 600; color: var(--muted); }
+    .excerpt p { font-size: 13px; }
+    .primary, .back { padding: 7px 11px; min-height: 34px; font-weight: 600; }
+    .primary { display: flex; justify-content: center; align-items: center; gap: 8px; width: 100%; background: var(--accent); color: #18223a; }
+    .primary:hover { background: #d0ddff; }
+    .empty { color: var(--muted); padding: 23px 10px; }
+    .conversation { padding: 18px; max-width: 700px; }
+    .back { color: var(--accent); }
+    .conversation .excerpt { max-width: 58ch; }
+    @media (max-width: 930px) {
+      .app { grid-template-columns: 146px minmax(0,1fr); }
+      .layout { grid-template-columns: minmax(0,1fr); }
+    }
+    @media (max-width: 570px) {
+      .app { display: block; }
+      .rail { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 12px; }
+      .rail button { width: auto; }
+      .rail h2 { display: none; }
+      .workspace { border-left: 0; border-top: 1px solid var(--line); padding-top: 17px; }
+      .search { width: 100%; }
+      .columns { grid-template-columns: minmax(0,1fr) 84px; gap: 4px; }
+      .list-head :last-child, .age { display: none; }
+      .status { gap: 3px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="window-bar">
+    <img src="../../crates/bro-tui/assets/bro.png" alt="">
+    <strong>Bro</strong>
+    <span class="mockup-label">Mockup · sample sessions</span>
+  </header>
+  <div class="app">
+    <nav class="rail" aria-label="Projects">
+      <button type="button" data-project="" aria-pressed="true"><span class="icon" aria-hidden="true">&#xf0279;</span>All sessions</button>
+      <h2>Projects</h2>
+      <button type="button" data-project="bro-cli-v2" class="project-bro" aria-pressed="false">bro-cli-v2</button>
+      <button type="button" data-project="JustGains" class="project-gains" aria-pressed="false">JustGains</button>
+      <button type="button" data-project="JustWatch" class="project-watch" aria-pressed="false">JustWatch</button>
+    </nav>
+    <main class="workspace">
+      <div class="workspace-inner">
+        <section id="overview" aria-labelledby="heading">
+          <div class="page-head">
+            <h1 id="heading">Open sessions</h1>
+            <span id="count" aria-live="polite"></span>
+          </div>
+          <div class="toolbar">
+            <div class="filters" role="group" aria-label="Session status">
+              <button type="button" data-filter="" aria-pressed="true">All</button>
+              <button type="button" data-filter="attention" aria-pressed="false">Needs you</button>
+              <button type="button" data-filter="working" aria-pressed="false">Working</button>
+            </div>
+            <label class="search">
+              <span class="icon" aria-hidden="true">&#xf0349;</span>
+              <input id="search" type="search" aria-label="Search sessions" placeholder="Search sessions">
+            </label>
+          </div>
+          <div class="layout">
+            <div class="list">
+              <div class="list-head columns" aria-hidden="true"><span>Session</span><span>Status</span><span>Updated</span></div>
+              <div id="sessions" role="group" aria-label="Open sessions"></div>
+              <p class="empty" id="empty" hidden>No sessions match these filters.</p>
+            </div>
+            <aside id="preview" class="preview" aria-label="Session preview"></aside>
+          </div>
+        </section>
+        <section id="conversation" class="conversation" aria-label="Sample session" hidden></section>
+      </div>
+    </main>
+  </div>
+  <script>
+    const assets = '../../crates/bro-tui/assets';
+    const states = {
+      attention: { label: 'Needs you', icon: '\u{f0026}', excerpt: 'Waiting for your reply' },
+      working: { label: 'Working', icon: '\u{f0772}', excerpt: 'Current activity' },
+      done: { label: 'Done', icon: '\u{f012c}', excerpt: 'Last reply' },
+      idle: { label: 'Idle', icon: '\u{f03e4}', excerpt: 'Last output' }
+    };
+    const sessions = [
+      { title: 'Review installer changes', agent: 'Claude Code', mark: 'claude', project: 'bro-cli-v2', color: 'bro', state: 'attention', age: '1m ago', detail: 'Should the installer ask before replacing a pinned Bro build?' },
+      { title: 'Fix Focus View Ctrl+click', agent: 'Codex', mark: 'codex', project: 'bro-cli-v2', color: 'bro', state: 'working', age: '2m ago', detail: 'Checking the resize gesture on the conversation and reply box.' },
+      { title: 'Workout timer on Android', agent: 'Codex', mark: 'codex', project: 'JustGains', color: 'gains', state: 'working', age: '4m ago', detail: 'Checking whether the rest timer survives an app restart.' },
+      { title: 'Update launcher copy', agent: 'Claude Code', mark: 'claude', project: 'bro-cli-v2', color: 'bro', state: 'done', age: '8m ago', detail: 'Updated the labels in the new-session picker.' },
+      { title: 'Inspect service logs', agent: 'PowerShell', project: 'JustWatch', color: 'watch', state: 'idle', age: '14m ago', detail: 'API, web, and mobile services are running.' },
+      { title: 'Review exercise search', agent: 'Claude Code', mark: 'claude', project: 'JustGains', color: 'gains', state: 'done', age: '22m ago', detail: 'The exercise picker now keeps your search when you go back.' },
+      { title: 'Check Windows startup', agent: 'PowerShell', project: 'JustWatch', color: 'watch', state: 'idle', age: '38m ago', detail: 'Startup finished without errors.' }
+    ];
+    const overview = document.querySelector('#overview');
+    const conversation = document.querySelector('#conversation');
+    const list = document.querySelector('#sessions');
+    const preview = document.querySelector('#preview');
+    const search = document.querySelector('#search');
+    let project = '';
+    let filter = '';
+    let selected = sessions[0];
+
+    const icon = glyph => `<span class="icon" aria-hidden="true">${glyph}</span>`;
+    const mark = session => session.mark
+      ? `<img class="mark ${session.mark}" src="${assets}/${session.mark}.png" alt="">`
+      : icon('\u{f018d}');
+    const meta = session => `<span class="meta"><span class="project-${session.color}">${session.project}</span><span>${session.agent}</span></span>`;
+    const status = session => `<span class="status ${session.state}">${icon(states[session.state].icon)}${states[session.state].label}</span>`;
+    const heading = session => `<div class="session-heading">${mark(session)}<div><h2>${session.title}</h2>${meta(session)}</div></div>`;
+    const excerpt = session => `<div class="excerpt"><h3>${states[session.state].excerpt}</h3><p>${session.detail}</p></div>`;
+
+    function openSession() {
+      conversation.innerHTML = `<button class="back" type="button">${icon('\u{f004d}')} Back to open sessions</button>
+        ${heading(selected)}${status(selected)}${excerpt(selected)}`;
+      overview.hidden = true;
+      conversation.hidden = false;
+      conversation.querySelector('.back').addEventListener('click', () => {
+        showOverview();
+        list.querySelector('[aria-pressed="true"]')?.focus();
+      });
+      conversation.querySelector('.back').focus();
+    }
+
+    function showOverview() {
+      overview.hidden = false;
+      conversation.hidden = true;
+    }
+
+    function renderPreview() {
+      preview.hidden = !selected;
+      if (!selected) return;
+      preview.innerHTML = `<p class="preview-label">Session preview</p>${heading(selected)}${status(selected)}${excerpt(selected)}
+        <button class="primary" type="button">Open session ${icon('\u{f0054}')}</button>`;
+      preview.querySelector('.primary').addEventListener('click', openSession);
+    }
+
+    function render() {
+      const query = search.value.trim().toLowerCase();
+      const visible = sessions.filter(session => (!project || project === session.project)
+        && (!filter || filter === session.state)
+        && `${session.title} ${session.project} ${session.agent}`.toLowerCase().includes(query));
+      if (!visible.includes(selected)) selected = visible[0];
+      document.querySelector('#count').textContent = `${visible.length} ${visible.length === 1 ? 'session' : 'sessions'}`;
+      document.querySelector('#empty').hidden = visible.length !== 0;
+      list.innerHTML = visible.map(session => `<button type="button" class="session columns" aria-pressed="${session === selected}">
+        <span class="identity">${mark(session)}<span class="identity-text"><span class="title">${session.title}</span>${meta(session)}</span></span>
+        ${status(session)}<span class="age">${session.age}</span></button>`).join('');
+      list.querySelectorAll('button').forEach((row, index) => {
+        row.addEventListener('click', () => {
+          list.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
+          selected = visible[index];
+          row.setAttribute('aria-pressed', 'true');
+          renderPreview();
+        });
+        row.addEventListener('dblclick', openSession);
+        row.addEventListener('keydown', event => {
+          if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+          event.preventDefault();
+          const next = event.key === 'ArrowDown' ? row.nextElementSibling : row.previousElementSibling;
+          next?.focus();
+          next?.click();
+        });
+      });
+      renderPreview();
+    }
+
+    function bindControls(selector, setValue) {
+      document.querySelectorAll(selector).forEach(button => button.addEventListener('click', () => {
+        document.querySelector(`${selector}[aria-pressed="true"]`).setAttribute('aria-pressed', 'false');
+        button.setAttribute('aria-pressed', 'true');
+        setValue(button);
+        showOverview();
+        render();
+      }));
+    }
+
+    bindControls('[data-project]', button => { project = button.dataset.project; });
+    bindControls('[data-filter]', button => { filter = button.dataset.filter; });
+    search.addEventListener('input', render);
+    render();
+  </script>
+</body>
+</html>

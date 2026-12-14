@@ -16,6 +16,8 @@ mod caption;
 mod cast;
 mod demo_icons;
 mod chrome;
+mod find;
+mod git;
 mod focus;
 mod hints;
 mod icons;
@@ -251,6 +253,7 @@ struct PaneState {
     program_scroll_acc: scroll::Accumulator,
     /// its conversation's layout and motion in focus mode
     focus: focus::View,
+    find: Option<find::Find>,
     /// which face it showed last frame (true: its conversation), and when that last changed (it fades in)
     face: Option<bool>,
     face_at: Option<Instant>,
@@ -261,6 +264,7 @@ struct PaneState {
 enum Drag {
     Sidebar { start_x: f32, start_w: f32 },
     Media { start_x: f32, start_w: f32 },
+    Git { start_x: f32, start_w: f32 },
     Divider { path: Vec<bool>, dir: crate::layout::Dir, area: ratatui::layout::Rect },
     TileEdge { pane: PaneId, ax: usize, far: bool, offset: i32 },
     /// selecting text in a terminal
@@ -335,6 +339,7 @@ pub struct Gui {
     font_id: Option<String>,
     font_px: f32,
     media: media::Media,
+    git: git::Panel,
     /// each project's icon (the sidebar beside the project tabs)
     icons: icons::Icons,
     /// the characters' portraits (the launcher's Create Slop tab)
@@ -380,6 +385,8 @@ impl Gui {
         }
         // ffmpeg plays what Windows can't: look where Quick Install puts it too
         std::thread::spawn(|| bro_media::set_search_dirs(bro_core::quick_install::search_dirs()));
+        let git_proxy = proxy.clone();
+        let git = git::Panel::new(Arc::new(move || { let _ = git_proxy.send_event(UserEvent::Wake); }));
         let icon_proxy = proxy.clone();
         let icons = icons::Icons::new(Arc::new(move || { let _ = icon_proxy.send_event(UserEvent::Wake); }), app.tx.clone(), app.persist, app.svc.is_demo());
         // the demo fetches no pictures (`BRO_DEMO_STUDIO=live` shows the real roster, for captures)
@@ -439,6 +446,7 @@ impl Gui {
             font_id: None,
             font_px: 0.0,
             media,
+            git,
             icons,
             cast,
             icons_drawer_at: None,
@@ -595,6 +603,7 @@ impl Gui {
 
     /// Open the media panel on `path` (the keyboard stays where it is).
     fn show_media(&mut self, path: &std::path::Path) {
+        self.git.close();
         if !self.prefs.media_open {
             self.prefs.media_open = true;
             self.prefs.save(self.app.persist);
@@ -664,6 +673,10 @@ impl Gui {
     /// A key the window doesn't keep for itself: the media panel's while it has the keyboard, else the
     /// workspace's.
     fn key(&mut self, k: crossterm::event::KeyEvent) {
+        if git::key(self, k) || find::key(self, k) {
+            self.dirty = true;
+            return;
+        }
         if self.app.theme_editor.is_some() && !self.app.overlay.is_open() {
             self.app_event(Event::Input(crossterm::event::Event::Key(k))); return;
         }
@@ -732,6 +745,7 @@ impl Gui {
                 w.request_user_attention(Some(winit::window::UserAttentionType::Informational));
             }
         }
+        self.dirty |= self.git.update(&mut self.app, !self.occluded && (self.focused_window || self.git.open));
         if self.media.collect(&self.app) {
             self.dirty = true;
         }
@@ -744,7 +758,12 @@ impl Gui {
         self.app.focus.retain(|id| panes.contains_key(&id));
         for r in crate::panes::mirror::take_requests() {
             match r {
+                crate::panes::mirror::Request::GitPanel => git::toggle(self, None, actions::GitEntry::Panel),
                 crate::panes::mirror::Request::MediaPanel => {
+                    if self.git.open {
+                        self.git.close();
+                        self.prefs.media_open = false;
+                    }
                     self.prefs.media_open = !self.prefs.media_open;
                     self.media.focus = false;
                     self.prefs.save(self.app.persist);
@@ -878,6 +897,7 @@ impl Gui {
         }
         let mut attempts = 0;
         let band = caption::on() && window.fullscreen().is_none();
+        find::reconcile(self);
         let (hits, overlay_grid, painted) = loop {
             attempts += 1;
             self.apps.begin_frame();
@@ -909,7 +929,7 @@ impl Gui {
             // end of the tab row
             let window_rect = Rect::new(0.0, 0.0, w, h);
             let buttons = band.then(|| window.is_maximized());
-            let (grid, painted) = draw_all(&mut self.app, &mut ui, window_rect, buttons, &mut self.layout, &mut self.panes, &mut self.tui, &mut self.sidebar, &self.prefs, self.focused_window, self.drag.as_ref(), self.alt_alone, &mut self.media, &mut self.apps, &mut self.icons);
+            let (grid, painted) = draw_all(&mut self.app, &mut ui, window_rect, buttons, &mut self.layout, &mut self.panes, &mut self.tui, &mut self.sidebar, &self.prefs, self.focused_window, self.drag.as_ref(), self.alt_alone, &mut self.git, &mut self.media, &mut self.apps, &mut self.icons);
             if self.app.overlay.is_open() || self.app.prefix_armed {
                 self.context_menu = None;
             }
@@ -1003,7 +1023,9 @@ impl Gui {
         self.sync_page(&window);
         self.sync_apps(&window);
         // input methods open their window at the focused terminal's cursor (in focus mode, the reply box's caret)
-        if let Some(id) = self.app.focused()
+        if let Some(c) = self.git.caret().or_else(|| find::caret(self)) {
+            window.set_ime_cursor_area(winit::dpi::LogicalPosition::new(c.x as f64, c.y as f64), winit::dpi::LogicalSize::new(c.w as f64, c.h as f64));
+        } else if let Some(id) = self.app.focused()
             && let Some(c) = self.panes.get(&id).and_then(|st| st.focus.caret)
             && self.app.focus_view(id)
         {
@@ -1045,7 +1067,7 @@ impl Gui {
         let top = self.hits.iter().rev().find(|h| h.rect.contains(p));
         self.top_layer = top.map(|h| h.layer).unwrap_or(0);
         let cursor = match &self.drag {
-            Some(Drag::Sidebar { .. } | Drag::Media { .. }) => kit::Cursor::ResizeH,
+            Some(Drag::Sidebar { .. } | Drag::Media { .. } | Drag::Git { .. }) => kit::Cursor::ResizeH,
             Some(Drag::Divider { dir: crate::layout::Dir::Right, .. }) => kit::Cursor::ResizeH,
             Some(Drag::Divider { .. }) => kit::Cursor::ResizeV,
             Some(Drag::TileEdge { ax: 0, .. }) => kit::Cursor::ResizeH,
@@ -1068,6 +1090,7 @@ impl Gui {
         let now = Instant::now();
         let mut d = self.app.pane_poll_wait().min(Duration::from_secs(30).saturating_sub(self.last_tick.elapsed()));
         if let Some(expiry) = self.app.toasts.next_expiry() { d = d.min(expiry); }
+        if !self.occluded && (self.focused_window || self.git.open) && let Some(wait) = self.git.wake_in() { d = d.min(wait); }
         if !self.app.overlay.is_open() && let Some(wait) = self.app.screensaver_wake() { d = d.min(wait); }
         d = d.max(Duration::from_millis(1));
         if !(self.occluded && self.first_frame_done) {
@@ -1137,7 +1160,7 @@ impl Gui {
     /// Lay MCP apps' pages over the cards this frame drew them in. They hide while something covers the
     /// sessions: an overlay, a picture filling the window, a menu.
     fn sync_apps(&mut self, window: &Window) {
-        let hidden = self.app.overlay.is_open() || self.app.theme_editor.is_some() || self.media.expanded || self.context_menu.is_some() || self.app.renaming.is_some();
+        let hidden = self.app.overlay.is_open() || self.app.theme_editor.is_some() || self.media.expanded || self.git.floating || self.context_menu.is_some() || self.app.renaming.is_some();
         self.apps.sync(window, self.scale, self.tokens.light, hidden, env!("CARGO_PKG_VERSION"));
     }
 
@@ -1252,13 +1275,14 @@ fn draw_all(
     focused_window: bool,
     drag: Option<&Drag>,
     alt_alone: bool,
+    git: &mut git::Panel,
     media: &mut media::Media,
     apps: &mut apps::Apps,
     icons: &mut icons::Icons,
 ) -> (Option<overlays::Drawn>, chrome::Painted) {
     theme_editor::begin_frame();
     let overlay_open = app.overlay.is_open();
-    let launcher = matches!(app.overlay, super::Overlay::Launcher(_));
+    let launcher = app.overlay.fills_body();
     // a studio (a Create Slop session with its storyboard) takes the whole window: the sidebar steps aside while
     // it is in front, and the tabs across the top still go everywhere
     let sidebar_on = app.sidebar && window.w >= layout::SIDEBAR_MIN_WINDOW && !(app.studio_front() && app.strip_on());
@@ -1273,7 +1297,9 @@ fn draw_all(
         // no session tabs on screen: they can't have the keys (as the terminal UI's draw pass)
         app.strip_sel = None;
     }
-    let media_w = if prefs.media_open { prefs.media_width } else { 0.0 };
+    let git_floating = git.open && (git.covers_sessions() || window.w - if sidebar_on { prefs.sidebar_width } else { 0.0 } < 760.0);
+    let media_w = if git.open { if git_floating { 0.0 } else { prefs.git_width.max(380.0) } }
+        else if prefs.media_open { prefs.media_width } else { 0.0 };
     let buttons_w = if buttons.is_some() { caption::BUTTONS_W } else { 0.0 };
     let side_w = if sidebar_on { prefs.sidebar_width } else { 0.0 };
     let on_screen = app.visible();
@@ -1304,7 +1330,7 @@ fn draw_all(
     let vcols = (body.w / cell.0).floor().max(1.0);
     let vrows = (body.h / cell.1).floor().max(1.0);
     *layout = layout::Layout { window, sidebar: side_r, strip: strip_r, media: media_r, body, cell: (body.w / vcols, body.h / vrows), panes: boxes, groups, zoomed, grown, all_minimized };
-    layout::set_resizing(matches!(drag, Some(Drag::Sidebar { .. } | Drag::Media { .. } | Drag::Divider { .. } | Drag::TileEdge { .. })));
+    layout::set_resizing(matches!(drag, Some(Drag::Sidebar { .. } | Drag::Media { .. } | Drag::Git { .. } | Drag::Divider { .. } | Drag::TileEdge { .. })));
     let _ = alt_alone;
 
     // the theme's backdrop (or the rain setting's) behind everything; a skin's gradient on the window
@@ -1346,7 +1372,7 @@ fn draw_all(
         }
     }
     // sidebar
-    sidebar::draw_sliding(app, ui, side_r, prefs.sidebar_width, side, focused_window, prefs.media_open, media.unseen, icons);
+    sidebar::draw_sliding(app, ui, side_r, prefs.sidebar_width, side, focused_window, prefs.media_open && !git.open, media.unseen, icons);
     // the session tabs, their line carried on under the window's buttons
     if strip_r.h > 0.0 {
         strip::draw(app, ui, strip_r, window.h, icons);
@@ -1360,16 +1386,26 @@ fn draw_all(
     if app.tabs.is_empty() {
         welcome::draw(app, ui, Rect::new(body.x - layout::MARGIN, body.y - layout::MARGIN, body.w + 2.0 * layout::MARGIN, body.h + 2.0 * layout::MARGIN), focused_window);
     } else {
-        painted = chrome::draw_panes(app, ui, layout, panes, tui, focused_window, media, apps);
+        let active = app.focused().filter(|_| !app.side_focus);
+        for st in panes.values_mut() { st.focus.git = None; }
+        if let Some(id) = active { panes.entry(id).or_default().focus.git = git.badge(); }
+        painted = chrome::draw_panes(app, ui, layout, panes, tui, focused_window && !git.focused, media, apps);
         chrome::draw_edges(app, ui, layout);
     }
     // pictures and videos beside the sessions (video and animations only run while you can see them)
-    media.set_active((media_r.w > 0.0 || media.expanded) && focused_window);
+    media.set_active((media_r.w > 0.0 && !git.open || media.expanded) && focused_window);
     // a dialog over the panel takes its menu away
     if app.overlay.is_open() {
         media.close_menu();
     }
-    if media_r.w > 0.0 && !media.expanded {
+    if git.open {
+        let r = if git_floating {
+            let top = caption_r.bottom().max(strip_r.bottom()).max(window.y);
+            let w = if git.covers_sessions() { window.w } else { prefs.git_width.max(380.0).min(window.w) };
+            Rect::new(window.right() - w, top, w, (window.bottom() - top).max(0.0))
+        } else { media_r };
+        git.draw(ui, r, focused_window && !overlay_open, git_floating);
+    } else if media_r.w > 0.0 && !media.expanded {
         let focus = app.focused().and_then(|id| media::owner(app, id));
         let key = app.keymap.primary(crate::keymap::Act::Media);
         media.draw(ui, media_r, focus.as_ref(), &key);
@@ -1578,7 +1614,7 @@ impl ApplicationHandler<UserEvent> for Gui {
                     self.alt_alone = false;
                     // every drag ends with the focus (a held tile edge too, which the terminal UI kept); a panel's
                     // edge keeps the width it was dragged to
-                    if matches!(self.drag.take(), Some(Drag::Sidebar { .. } | Drag::Media { .. })) {
+                    if matches!(self.drag.take(), Some(Drag::Sidebar { .. } | Drag::Media { .. } | Drag::Git { .. })) {
                         self.prefs.save(self.app.persist);
                     }
                     self.pressing = false;
@@ -1604,7 +1640,7 @@ impl ApplicationHandler<UserEvent> for Gui {
                 if is_synthetic {
                     return;
                 }
-                if focus::dictation_key(self, &event) {
+                if !git::active(self) && !find::editing(self) && focus::dictation_key(self, &event) {
                     self.redraw();
                     return;
                 }
@@ -1706,6 +1742,22 @@ impl Gui {
     /// them on Windows).
     fn gui_key(&mut self, ev: &winit::event::KeyEvent) -> bool {
         use winit::keyboard::{Key, NamedKey};
+        if git::active(self) {
+            #[cfg(target_os = "macos")]
+            if self.mods.super_key() && let Key::Character(c) = &ev.logical_key
+                && let Some(ch) = c.chars().next().filter(|ch| matches!(ch.to_ascii_lowercase(), 'a' | 'c' | 'x' | 'v'))
+            {
+                return git::key(self, crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char(ch), crossterm::event::KeyModifiers::CONTROL));
+            }
+            if let Some(k) = input::key(ev, self.mods) { return git::key(self, k); }
+        }
+        #[cfg(target_os = "macos")]
+        if self.mods.super_key() && !self.mods.alt_key() && !self.mods.control_key() && !self.mods.shift_key()
+            && let Key::Character(c) = &ev.logical_key
+            && let Some(ch) = c.chars().next().filter(|ch| matches!(ch.to_ascii_lowercase(), 'f' | 'a' | 'c' | 'x' | 'v'))
+            && find::key(self, crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char(ch), crossterm::event::KeyModifiers::CONTROL))
+        { return true; }
+        if let Some(k) = input::key(ev, self.mods) && find::key(self, k) { return true; }
         if self.media.expanded && !self.app.overlay.is_open() && ev.logical_key != Key::Named(NamedKey::F11) {
             return false;
         }

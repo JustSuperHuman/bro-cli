@@ -84,7 +84,7 @@ impl App {
                 self.leave_sidebar();
             }
             Act::NextTab | Act::PrevTab => {}
-            Act::ShowTab(0) => self.show_tab(super::project_tabs::StripTab::All),
+            Act::ShowTab(0) => self.open_session_list(),
             Act::ShowTab(n) => match self.project_tabs().get(n as usize - 1) {
                 Some(tab) => self.show_tab(super::project_tabs::StripTab::Project(tab.key.clone())),
                 None => self.toast(Kind::Info, format!("no project {n} with sessions running")),
@@ -202,6 +202,14 @@ impl App {
             Act::Team => self.show_team(None),
             Act::Watchdog => self.open_watchdog(),
             Act::WatchdogPrompt => self.open_watchdog_prompt(),
+            Act::Git => {
+                if crate::panes::mirror::active() {
+                    crate::panes::mirror::request(crate::panes::mirror::Request::GitPanel);
+                    self.svc.wake();
+                } else {
+                    self.toast(Kind::Info, "Open bro gui to review Git changes.");
+                }
+            }
             Act::Media => {
                 if crate::panes::mirror::active() {
                     crate::panes::mirror::request(crate::panes::mirror::Request::MediaPanel);
@@ -304,11 +312,11 @@ impl App {
         self.leave_sidebar();
     }
 
-    /// Session navigation leaves the launcher and closes Settings immediately.
+    /// Session navigation leaves the launcher and the list of every session, and closes Settings immediately.
     /// Settings are saved as they change; neither screen owns a running session.
     pub(crate) fn dismiss_session_screen(&mut self) -> bool {
         let mut dismissed = false;
-        if matches!(self.overlay, Overlay::Launcher(_)) {
+        if self.overlay.fills_body() {
             self.overlay = Overlay::None;
             dismissed = true;
         }
@@ -598,14 +606,6 @@ impl App {
         }
         if let Some(view) = self.panes.values_mut().find_map(|p| p.as_any_mut().downcast_mut::<crate::views::settings::SettingsView>()) {
             view.show_voice();
-        }
-    }
-
-    #[cfg(feature = "gui")]
-    pub(crate) fn show_dictation_settings(&mut self) {
-        self.show_voice_settings();
-        if let Some(view) = self.panes.values_mut().find_map(|p| p.as_any_mut().downcast_mut::<crate::views::settings::SettingsView>()) {
-            view.show_dictation();
         }
     }
 

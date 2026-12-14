@@ -27,6 +27,16 @@ function fixture() {
   return { pointer, sent, painted, views, geometry, event, tick };
 }
 
+test("a direct swipe with only a lift scrolls without clicking", () => {
+  const { pointer, event, sent } = fixture();
+  pointer.setMode("touch");
+  pointer.down(event(120, 200));
+  pointer.up(event(120, 150));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].type, "scroll");
+  assert.equal(sent[0].deltaY, 200);
+});
+
 test("scaled frames map to remote CSS pixels and exclude letterboxing", () => {
   const rect = { left: 100, top: 50, right: 300, bottom: 450, width: 200, height: 400 };
   assert.deepEqual(browserPoint(rect, { deviceWidth: 400, offsetTop: 20 }, 200, 250), { x: 200, y: 380 });

@@ -92,6 +92,8 @@ pub enum Action {
     LaunchUsage(bro_core::Harness, Option<String>),
     /// Connect a Google AI subscription through Bro's existing browser sign-in.
     GeminiSignIn,
+    /// Ask locally before enabling the account's system-wide management service.
+    ConfirmSystemDesktop(i64),
     /// Appearance controls: customize (0), import (1), export (2).
     ThemeControl(u8),
     /// Run an app action (the settings view's theme picker and toggles).

@@ -77,7 +77,7 @@ pub(crate) struct SidebarModel {
 impl App {
     /// A launch finished building: open its pane (or report why not).
     pub(super) fn launched(&mut self, l: Launched) {
-        let Launched { spec, place, reply, name, remember, result, route_id, note, into } = l;
+        let Launched { spec, place, reply, trust_folder, name, remember, result, route_id, note, into } = l;
         // a queued resume: its placeholder (unless you closed it meanwhile) becomes the session
         let replacement = into.filter(|id| self.panes.get(id).and_then(|p| p.as_term_ref()).is_some());
         let placeholder = replacement.filter(|id| self.panes.get(id).and_then(|p| p.as_term_ref()).is_some_and(|t| t.queued.is_some()));
@@ -144,6 +144,9 @@ impl App {
         let sid = meta.sid.clone();
         let mut term = Term::new(meta, Spawn { program: cmd.program, args: cmd.args, env: cmd.env, env_remove: cmd.env_remove }, self.svc.clone());
         term.launch_spec = Some(spec.clone());
+        if trust_folder && !self.svc.is_demo() {
+            term.trust_startup_folder();
+        }
         // A second launch for the same project is discarded before its process starts.
         if spec.orchestrator && let Some(existing) = self.orchestrator_for(&spec.cwd).filter(|id| Some(*id) != replacement) {
             let id = self.add(Box::new(term));
@@ -386,9 +389,12 @@ impl App {
         match c {
             BridgeCommand::BrowserHandoffsChanged => self.sync_browser_handoffs(),
             BridgeCommand::BrowserResume { id, event_id, text, reply } => self.browser_resume(id, event_id, text, reply),
-            BridgeCommand::FocusControls { id, change, reply } => {
+            BridgeCommand::FocusControls { id, change, refresh, reply } => {
                 let result = self.term_id(&id).ok_or_else(|| "The session is no longer available.".to_string())
-                    .and_then(|pane| self.focus_remote_controls(pane, change));
+                    .and_then(|pane| {
+                        if refresh { self.refresh_focus_models(pane); }
+                        self.focus_remote_controls(pane, change)
+                    });
                 let _ = reply.send(result);
             }
             BridgeCommand::Seen { id, event_id } => {
@@ -456,7 +462,9 @@ impl App {
             }
             BridgeCommand::Create { req, reply } => {
                 // no folder from the phone → the current project, like alt+n
-                let cwd = req.cwd.clone().filter(|c| c.is_dir()).or_else(|| self.current_project()).or_else(dirs::home_dir).unwrap_or_default();
+                let requested_folder = req.cwd.filter(|c| c.is_dir());
+                let folder_selected = requested_folder.is_some();
+                let cwd = requested_folder.or_else(|| self.current_project()).or_else(dirs::home_dir).unwrap_or_default();
                 match create_target(req.profile_id.as_deref()) {
                     Some((harness, profile_id)) => {
                         // Claude Code on the signed-in Just Superhuman account
@@ -469,6 +477,7 @@ impl App {
                         }
                         let mut lr = LaunchRequest::new(spec, Place::Tab);
                         lr.reply = Some(reply);
+                        lr.trust_folder = req.trust_folder && folder_selected && harness == Harness::Codex;
                         lr.name = req.title.clone();
                         self.svc.launch(lr);
                     }

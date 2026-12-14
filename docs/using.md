@@ -110,6 +110,37 @@ shared login: ready or back at its reset, how much of its 5-hour and weekly wind
 conversations it carries. Add or sign out a login in Profiles and it joins or leaves within seconds, with no
 restart. Turning proxy mode off changes new sessions only.
 
+## Long sessions on other providers
+
+Claude Code and Codex decide when to compact a conversation from the token counts the provider sends back. Some
+providers send wrong ones: a free OpenRouter model reported the same input count on 275 requests in a row while the
+conversation grew thirty times over, so Codex never compacted and the session ended on "maximum context length is
+1048576 tokens".
+
+So sessions on OpenRouter, Meta, z.ai and every other provider you reach with an API key go through bro's proxy,
+which leaves the requests as they are and watches four things:
+
+- It counts what each request holds (text at about four characters a token, pictures by size) and hands the agent
+  the larger of that and the provider's figure. The usage view keeps the provider's own numbers.
+- It turns a provider's "too long" error into the one each agent acts on: "prompt is too long: N tokens > M
+  maximum" for Claude Code, `context_length_exceeded` for Codex.
+- When that error names the model's real limit, bro saves it in `~/.bro/model-limits.json`, and later sessions are
+  told the smaller window.
+- A request already a quarter past the model's window is refused at once instead of uploaded.
+
+These sessions also compact earlier than the agents would by themselves: at 85% of the window, and by 690k tokens
+at the latest on 1M models, where long contexts get slow and models lose track. A provider's own `codex` settings
+still win. Claude and ChatGPT logins aren't affected.
+
+Codex needs two more repairs on these providers, and the proxy makes both. Partway through a turn Codex declares its
+`exec` tool a second time, which OpenRouter refuses as a duplicate, so only the newest declaration goes up. And
+OpenRouter drops Codex's custom tool calls from the history it passes on, so the model never saw what a command
+printed and kept running the same one; bro sends that history as ordinary function calls, which get through.
+
+Codex sessions on a provider also start without ChatGPT apps. When Codex is signed in to ChatGPT it sends about 180
+connector tools with every request, roughly 90k tokens of another model's window. To bring them back, add
+`features.apps = true` to the provider's `codex` settings or pass `-c features.apps=true`.
+
 ## Session menu and reload
 
 In the desktop app, right-click a session's title bar or tab to fork, rename,

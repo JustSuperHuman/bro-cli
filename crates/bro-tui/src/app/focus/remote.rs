@@ -30,10 +30,15 @@ impl App {
             self.focus_pick_row(id, kind, MenuRow { id: value, label, detail: None, current: false, default: false });
         }
         let (model, effort) = self.focus_running_on(id);
-        let models = self.focus_models(id).map(|ms| ms.iter().map(|m| json!({ "id": m.id, "name": m.name, "detail": m.detail })).collect::<Vec<_>>()).unwrap_or_default();
-        let (levels, default) = self.focus_levels(id).unwrap_or_default();
+        let catalog = self.focus_catalog(id, false);
+        let (levels, default) = self.levels_for(id, &catalog, model.as_deref()).unwrap_or_default();
+        let choices = catalog.rows.as_deref().map(Vec::as_slice).unwrap_or_default();
+        let models = choices.iter().map(|m| json!({ "id": m.id, "name": m.name, "detail": m.detail })).collect::<Vec<_>>();
+        let default_model = catalog.codex.and_then(|_| choices.first()).map(|m| &m.id);
         Ok(json!({
             "model": model,
+            "catalogState": catalog.codex,
+            "defaultModel": default_model,
             "effort": effort,
             "models": models,
             "levels": levels.iter().map(|l| json!({ "id": l.id, "detail": l.detail })).collect::<Vec<_>>(),

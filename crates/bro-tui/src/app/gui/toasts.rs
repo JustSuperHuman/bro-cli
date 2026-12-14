@@ -9,12 +9,12 @@ use super::actions::Action;
 use super::kit::motion::Spring;
 use super::kit::{Style, Ui, radius, size, weight};
 use crate::alerts::Kind;
-use crate::app::{App, Overlay};
+use crate::app::App;
 use bro_gfx::{Point, Rect};
 
-/// A dialog (not the launcher) is open: notifications go under it.
+/// A dialog (not the launcher or the list of every session) is open: notifications go under it.
 fn under_dialog(app: &App) -> bool {
-    app.overlay.is_open() && !matches!(app.overlay, Overlay::Launcher(_))
+    app.overlay.is_open() && !app.overlay.fills_body()
 }
 
 /// Before the overlays: the notifications, when a dialog will cover them.

@@ -174,7 +174,7 @@ fn empty(ui: &mut Ui, body: Rect, c: &ComputersState, cx: &Cx) {
         (
             DESKTOP_ICON,
             "Add a computer to your account",
-            "Every computer you add shows up here with its sessions, and you can start work on it from any other. Turn on \"Reach this computer from your account\" under Remote Control in Settings, here and on each computer you want to reach. Each one asks for administrator permission once.",
+            "On each computer, open Settings → Remote Control → JustConnect. Choose phone access to sessions or enable System desktop and commands with administrator approval.",
             "Open Settings",
             SETTINGS,
         )
@@ -221,7 +221,7 @@ fn detail_card(v: &mut ComputersView, ui: &mut Ui, r: Rect, x: &Computer, c: &Co
     let busy = c.busy.as_ref().filter(|(id, _, _)| id == &x.id || id.is_empty() && x.here);
     // only what can be done with this computer right now
     if x.desktop_reachable() {
-        action(ui, DESKTOP_ICON, "Open desktop", widgets::Kind::Secondary, DESKTOP);
+        action(ui, DESKTOP_ICON, "System desktop", widgets::Kind::Secondary, DESKTOP);
     }
     if let Some(label) = x.bro_install() {
         action(ui, INSTALL_ICON, label, widgets::Kind::Secondary, INSTALL);

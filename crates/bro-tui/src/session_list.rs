@@ -1,0 +1,606 @@
+//! All sessions: every running session in one list (the sidebar's All sessions, alt+0), filling the body beside
+//! the sidebar the way the new-session screen does. Each row says what the session is, where it runs, what it's
+//! doing (needs you, working, done, idle) and what that's about; the ones that need you come first. Type to
+//! search, Tab switches between all of them, the ones that need you and the ones working. Enter (or a second
+//! click) opens a session on its own; the back arrow before its tabs, the mouse's back button or All sessions
+//! again comes back here, on the row you left.
+
+/// Drawn by the desktop app (`bro gui`).
+#[cfg(feature = "gui")]
+pub(crate) mod gui;
+
+use crate::layout::PaneId;
+use crate::theme::Theme;
+use crate::ui::{self, fg, muted};
+use bro_core::Harness;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::{
+    Frame,
+    layout::{Position, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+};
+
+/// What a session is doing, in the order the list shows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum State {
+    /// a permission to give, a question its turn ended on
+    NeedsYou,
+    /// its agent (or its subagents, its background tasks) at work
+    Working,
+    /// finished while you weren't looking
+    Done,
+    Idle,
+}
+
+impl State {
+    pub fn label(self) -> &'static str {
+        match self {
+            State::NeedsYou => "Needs you",
+            State::Working => "Working",
+            State::Done => "Done",
+            State::Idle => "Idle",
+        }
+    }
+}
+
+/// One running session, as the list reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Entry {
+    pub pane: PaneId,
+    /// your name for it, its agent's title, else its login · model
+    pub title: String,
+    pub harness: Option<Harness>,
+    pub orchestrator: bool,
+    pub project_key: String,
+    pub project_name: String,
+    /// its agent, login and model: "claude · work · opus"
+    pub who: String,
+    pub state: State,
+    /// What its state is about, and what to call that: why it waits on you, what it works on, its last reply
+    pub summary: Option<(&'static str, String)>,
+    /// the latest prompt you sent it
+    pub prompt: Option<String>,
+    pub branch: Option<String>,
+    /// the folder it runs in
+    pub cwd: String,
+    /// seconds since it last did anything
+    pub updated_secs: u64,
+    /// seconds since it opened
+    pub open_secs: u64,
+    /// its subagents and background tasks still at work
+    pub background: (usize, usize),
+    /// teammates in the agent team it leads
+    pub teammates: usize,
+    /// the session you were on when the list opened
+    pub current: bool,
+}
+
+impl Entry {
+    fn matches(&self, query: &str) -> bool {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        let summary = self.summary.as_ref().map(|(_, s)| s.as_str()).unwrap_or_default();
+        let hay = format!("{} {} {} {} {} {}", self.title, self.project_name, self.who, self.state.label(), summary, self.prompt.as_deref().unwrap_or_default()).to_lowercase();
+        q.split_whitespace().all(|word| hay.contains(word))
+    }
+}
+
+/// Which sessions the list shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum Filter {
+    #[default]
+    All,
+    NeedsYou,
+    Working,
+}
+
+impl Filter {
+    pub const EVERY: [Filter; 3] = [Filter::All, Filter::NeedsYou, Filter::Working];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Filter::All => "All",
+            Filter::NeedsYou => "Needs you",
+            Filter::Working => "Working",
+        }
+    }
+
+    fn takes(self, state: State) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::NeedsYou => state == State::NeedsYou,
+            Filter::Working => state == State::Working,
+        }
+    }
+}
+
+/// What a key or click asks of the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    None,
+    Close,
+    /// show this session on its own
+    Open(PaneId),
+    /// every session tiled
+    Tiles,
+    /// the new-session screen
+    New,
+}
+
+/// Something to click in the terminal UI's drawing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hit {
+    Row(PaneId),
+    Filter(Filter),
+    Close,
+    Tiles,
+    New,
+}
+
+pub(crate) struct SessionList {
+    /// every running session, the ones that need you first
+    pub entries: Vec<Entry>,
+    /// the row the keys are on
+    pub sel: Option<PaneId>,
+    pub filter: Filter,
+    /// what you typed to search
+    pub query: String,
+    /// rows a page holds, as last drawn
+    rows: usize,
+    /// the terminal UI's first row shown
+    top: usize,
+    hits: Vec<(Rect, Hit)>,
+}
+
+impl SessionList {
+    /// The list with the keys on `sel` (the session you're on).
+    pub fn new(sel: Option<PaneId>) -> SessionList {
+        SessionList { entries: vec![], sel, filter: Filter::All, query: String::new(), rows: 1, top: 0, hits: vec![] }
+    }
+
+    /// The sessions as they are now (before each draw); the keys stay on their session as rows move.
+    pub fn set_entries(&mut self, entries: Vec<Entry>) {
+        self.entries = entries;
+        self.settle();
+    }
+
+    /// The sessions the filter and the search leave.
+    pub fn view(&self) -> Vec<&Entry> {
+        self.entries.iter().filter(|e| self.filter.takes(e.state) && e.matches(&self.query)).collect()
+    }
+
+    /// How many sessions `filter` holds (whatever the search says).
+    pub fn count(&self, filter: Filter) -> usize {
+        self.entries.iter().filter(|e| filter.takes(e.state)).count()
+    }
+
+    pub fn selected(&self) -> Option<&Entry> {
+        let sel = self.sel?;
+        self.view().into_iter().find(|e| e.pane == sel)
+    }
+
+    /// Where the keys are in [`Self::view`].
+    pub fn index(&self) -> Option<usize> {
+        let sel = self.sel?;
+        self.view().iter().position(|e| e.pane == sel)
+    }
+
+    /// Keep the keys on a row that's shown: the first, when theirs is gone or filtered out.
+    fn settle(&mut self) {
+        if self.index().is_none() {
+            self.sel = self.view().first().map(|e| e.pane);
+        }
+    }
+
+    pub fn set_filter(&mut self, filter: Filter) {
+        self.filter = filter;
+        self.settle();
+    }
+
+    fn cycle_filter(&mut self, d: i32) {
+        let at = Filter::EVERY.iter().position(|f| *f == self.filter).unwrap_or(0) as i32;
+        self.set_filter(Filter::EVERY[(at + d).rem_euclid(Filter::EVERY.len() as i32) as usize]);
+    }
+
+    /// Move the keys `d` rows, stopping at the ends.
+    pub fn move_by(&mut self, d: i32) {
+        let view = self.view();
+        if view.is_empty() {
+            return;
+        }
+        let at = self.index().unwrap_or(0) as i32;
+        let to = (at + d).clamp(0, view.len() as i32 - 1) as usize;
+        self.sel = Some(view[to].pane);
+    }
+
+    fn edge(&mut self, last: bool) {
+        let view = self.view();
+        self.sel = if last { view.last() } else { view.first() }.map(|e| e.pane);
+    }
+
+    /// A click on a row: the keys go there; on the row they're on already, it opens.
+    pub fn pick(&mut self, pane: PaneId) -> Outcome {
+        if self.sel == Some(pane) {
+            return Outcome::Open(pane);
+        }
+        if self.view().iter().any(|e| e.pane == pane) {
+            self.sel = Some(pane);
+        }
+        Outcome::None
+    }
+
+    /// What Enter does: open the row the keys are on.
+    pub fn open(&self) -> Outcome {
+        self.selected().map_or(Outcome::None, |e| Outcome::Open(e.pane))
+    }
+
+    /// How many rows a page holds (PgUp / PgDn move by that many).
+    pub(crate) fn set_rows(&mut self, rows: usize) {
+        self.rows = rows.max(1);
+    }
+
+    pub fn paste(&mut self, s: &str) {
+        self.query.extend(s.chars().filter(|c| !c.is_control()));
+        self.settle();
+    }
+
+    pub fn key(&mut self, k: KeyEvent) -> Outcome {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let page = self.rows.max(1) as i32;
+        match k.code {
+            KeyCode::Esc if !self.query.is_empty() => {
+                self.query.clear();
+                self.settle();
+            }
+            KeyCode::Esc => return Outcome::Close,
+            KeyCode::Enter => return self.open(),
+            KeyCode::Down => self.move_by(1),
+            KeyCode::Up => self.move_by(-1),
+            KeyCode::Char('n') if ctrl => self.move_by(1),
+            KeyCode::Char('p') if ctrl => self.move_by(-1),
+            KeyCode::PageDown => self.move_by(page),
+            KeyCode::PageUp => self.move_by(-page),
+            KeyCode::Home => self.edge(false),
+            KeyCode::End => self.edge(true),
+            KeyCode::Tab | KeyCode::Right => self.cycle_filter(1),
+            KeyCode::BackTab | KeyCode::Left => self.cycle_filter(-1),
+            KeyCode::Char('t') if ctrl => return Outcome::Tiles,
+            KeyCode::Char('u') if ctrl => {
+                self.query.clear();
+                self.settle();
+            }
+            KeyCode::Backspace => {
+                self.query.pop();
+                self.settle();
+            }
+            KeyCode::Char(c) if !ctrl && !k.modifiers.contains(KeyModifiers::ALT) => {
+                self.query.push(c);
+                self.settle();
+            }
+            _ => {}
+        }
+        Outcome::None
+    }
+
+    /// The terminal UI's mouse: the wheel moves the keys, a click picks a row (again: opens it), a filter or a
+    /// button.
+    pub fn mouse(&mut self, m: MouseEvent) -> Outcome {
+        let pos = Position { x: m.column, y: m.row };
+        match m.kind {
+            MouseEventKind::ScrollDown => self.move_by(2),
+            MouseEventKind::ScrollUp => self.move_by(-2),
+            MouseEventKind::Down(MouseButton::Left) => match self.hits.iter().find(|(r, _)| r.contains(pos)).map(|(_, h)| *h) {
+                Some(Hit::Row(pane)) => return self.pick(pane),
+                Some(Hit::Filter(f)) => self.set_filter(f),
+                Some(Hit::Close) => return Outcome::Close,
+                Some(Hit::Tiles) => return Outcome::Tiles,
+                Some(Hit::New) => return Outcome::New,
+                None => {}
+            },
+            _ => {}
+        }
+        Outcome::None
+    }
+}
+
+/// How long ago, as a word: "now", "4m ago".
+pub(crate) fn ago(secs: u64) -> String {
+    match crate::util::short_dur(secs) {
+        now if now == "now" => now,
+        other => format!("{other} ago"),
+    }
+}
+
+/// What to say when no row shows.
+pub(crate) fn empty_words(v: &SessionList) -> &'static str {
+    if v.entries.is_empty() {
+        "No sessions are running"
+    } else if !v.query.trim().is_empty() {
+        "No session matches that search"
+    } else {
+        match v.filter {
+            Filter::NeedsYou => "Nothing needs you right now",
+            Filter::Working => "Nothing is working right now",
+            Filter::All => "No sessions are running",
+        }
+    }
+}
+
+/// A state's mark and colour in the terminal: each its own shape, so they read without colour too.
+fn state_mark(state: State, time: f64, t: &Theme) -> (&'static str, Color) {
+    match state {
+        State::NeedsYou => ("●", t.danger),
+        State::Working => (["◐", "◓", "◑", "◒"][(time * 6.0) as usize % 4], t.accent),
+        State::Done => ("✓", t.good),
+        State::Idle => ("○", t.muted),
+    }
+}
+
+/// Rows a session takes: its name and state, then where it runs and what it's about.
+const ROW_H: u16 = 2;
+
+/// Draw the list over `area` (the body, beside the sidebar).
+pub fn draw(f: &mut Frame, area: Rect, v: &mut SessionList, t: &Theme, time: f64) {
+    v.hits.clear();
+    ui::clear(f, area, t);
+    let title = Line::from(vec![Span::raw(" "), Span::styled("All sessions", ui::bold_accent(t)), Span::raw(" ")]);
+    let inner = ui::frame_ex(f, area, title, None, None, true, t);
+    let close = Rect { x: area.right().saturating_sub(5), y: area.y, width: 3, height: 1 };
+    if area.width >= 24 {
+        ui::line(f, close, vec![Span::styled(" × ", fg(t.danger).add_modifier(Modifier::BOLD))]);
+        v.hits.push((close, Hit::Close));
+    }
+    let inner = Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), ..inner };
+    if inner.height < 5 || inner.width < 20 {
+        return;
+    }
+    let inner = ui::hint_line(f, inner, &[("⏎", "open"), ("↑↓", "move"), ("tab", "filter"), ("type", "search"), ("^t", "tile all"), ("esc", "close")], t);
+    let row = |y: u16| Rect { y, height: 1, ..inner };
+
+    // how many run, and the filters with how many each holds
+    let mut x = inner.x;
+    for filter in Filter::EVERY {
+        let text = format!(" {} {} ", filter.label(), v.count(filter));
+        let w = ui::width(&text) as u16;
+        if x + w > inner.right() {
+            break;
+        }
+        let on = v.filter == filter;
+        let style = if on {
+            ui::band_style(t.accent, true, t).add_modifier(Modifier::BOLD)
+        } else if filter == Filter::NeedsYou && v.count(filter) > 0 {
+            fg(t.danger)
+        } else {
+            muted(t)
+        };
+        let r = Rect { x, y: inner.y, width: w, height: 1 };
+        ui::line(f, r, vec![Span::styled(text, style)]);
+        v.hits.push((r, Hit::Filter(filter)));
+        x += w + 1;
+    }
+    // on the right: every session tiled, and a new one
+    let mut end = inner.right();
+    for (text, hit) in [(" + new ", Hit::New), (" ▦ tile all ", Hit::Tiles)] {
+        let w = ui::width(text) as u16;
+        if end < x + w + 2 {
+            break;
+        }
+        end -= w;
+        let r = Rect { x: end, y: inner.y, width: w, height: 1 };
+        ui::line(f, r, vec![Span::styled(text, ui::accent(t))]);
+        v.hits.push((r, hit));
+        end -= 1;
+    }
+
+    // the search
+    let search = if v.query.is_empty() {
+        vec![Span::styled(format!("{}type to search", ui::lead("search")), muted(t))]
+    } else {
+        vec![Span::styled(ui::lead("search"), ui::accent(t)), Span::styled(v.query.clone(), ui::bold()), Span::styled("▏", ui::accent(t))]
+    };
+    ui::line(f, row(inner.y + 1), search);
+
+    let list = Rect { y: inner.y + 3, height: inner.height.saturating_sub(3), ..inner };
+    let fits = (list.height / ROW_H).max(1) as usize;
+    v.set_rows(fits);
+    let view: Vec<Entry> = v.view().into_iter().cloned().collect();
+    if view.is_empty() {
+        ui::line(f, row(list.y), vec![Span::styled(format!("  {}", empty_words(v)), muted(t))]);
+        return;
+    }
+    // keep the keys' row in view
+    let at = v.index().unwrap_or(0);
+    if at < v.top {
+        v.top = at;
+    } else if at >= v.top + fits {
+        v.top = at + 1 - fits;
+    }
+    v.top = v.top.min(view.len().saturating_sub(fits));
+    let width = list.width as usize;
+    for (k, e) in view.iter().enumerate().skip(v.top).take(fits) {
+        let y = list.y + ((k - v.top) as u16) * ROW_H;
+        let r = Rect { y, height: ROW_H.min(list.bottom().saturating_sub(y)), ..list };
+        let on = v.sel == Some(e.pane);
+        if on {
+            f.buffer_mut().set_style(r, Style::default().bg(crate::theme::project_tint(t.accent, t)));
+        }
+        v.hits.push((r, Hit::Row(e.pane)));
+        // its state and when it last did anything, at the right
+        let (mark, color) = state_mark(e.state, time, t);
+        let updated = ago(e.updated_secs);
+        let right = vec![
+            Span::styled(format!("{mark} "), fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(ui::pad(e.state.label(), 10), fg(color)),
+            Span::styled(format!("{updated:>8} "), muted(t)),
+        ];
+        let right_w: usize = right.iter().map(|s| ui::width(&s.content)).sum();
+        let brand = if e.orchestrator { crate::theme::gold(t) } else { ui::harness_color(e.harness, t) };
+        let glyph = if e.orchestrator { "★" } else { ui::harness_glyph(e.harness) };
+        let name_w = width.saturating_sub(right_w + 6);
+        let mut name = if on { ui::bold() } else { fg(t.fg) };
+        if e.current {
+            name = name.add_modifier(Modifier::UNDERLINED);
+        }
+        let left = vec![
+            Span::styled(if on { "▌ " } else { "  " }, ui::accent(t)),
+            Span::styled(format!("{glyph} "), fg(brand)),
+            Span::styled(ui::fit(&e.title, name_w), name),
+        ];
+        ui::line_lr(f, Rect { height: 1, ..r }, left, right);
+        if r.height < 2 {
+            continue;
+        }
+        // where it runs, then what its state is about
+        let project = if e.orchestrator { crate::theme::gold(t) } else { crate::theme::project_color(&e.project_key, t) };
+        let mut under = vec![Span::raw("    "), Span::styled(e.project_name.clone(), fg(project)), Span::styled(format!(" · {}", e.who), muted(t))];
+        if let Some((_, text)) = &e.summary {
+            let used: usize = under.iter().map(|s| ui::width(&s.content)).sum();
+            let room = width.saturating_sub(used + 4);
+            if room >= 12 {
+                under.push(Span::styled(" · ", muted(t)));
+                let style = if e.state == State::NeedsYou { fg(t.danger) } else { muted(t) };
+                under.push(Span::styled(ui::fit(text, room), style));
+            }
+        }
+        ui::line(f, Rect { y: y + 1, height: 1, ..r }, under);
+    }
+    // more above or below
+    if v.top + fits < view.len() {
+        let more = format!(" {} more ▾ ", view.len() - v.top - fits);
+        let w = ui::width(&more) as u16;
+        if area.width > w + 8 {
+            ui::line(f, Rect { x: area.right() - w - 2, y: area.bottom() - 1, width: w, height: 1 }, vec![Span::styled(more, muted(t))]);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn entry(pane: PaneId, title: &str, project: &str, state: State) -> Entry {
+        Entry {
+            pane,
+            title: title.into(),
+            harness: Some(Harness::Claude),
+            orchestrator: false,
+            project_key: project.into(),
+            project_name: project.into(),
+            who: "claude · work · opus".into(),
+            state,
+            summary: (state == State::NeedsYou).then(|| ("Waiting for you", "Allow the installer to run?".to_string())),
+            prompt: Some("fix the installer".into()),
+            branch: Some("main".into()),
+            cwd: "~/code".into(),
+            updated_secs: 60 * pane as u64,
+            open_secs: 600,
+            background: (0, 0),
+            teammates: 0,
+            current: false,
+        }
+    }
+
+    pub(crate) fn list() -> SessionList {
+        let mut v = SessionList::new(Some(3));
+        v.set_entries(vec![
+            entry(1, "Review installer changes", "bro", State::NeedsYou),
+            entry(2, "Fix the focus view", "bro", State::Working),
+            entry(3, "Workout timer", "gains", State::Working),
+            entry(4, "Update launcher copy", "bro", State::Done),
+            entry(5, "Inspect service logs", "watch", State::Idle),
+        ]);
+        v
+    }
+
+    fn key(v: &mut SessionList, code: KeyCode) -> Outcome {
+        v.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn the_keys_start_on_your_session_move_and_open() {
+        let mut v = list();
+        assert_eq!(v.sel, Some(3), "the session you were on");
+        assert_eq!(key(&mut v, KeyCode::Down), Outcome::None);
+        assert_eq!(v.sel, Some(4));
+        key(&mut v, KeyCode::End);
+        key(&mut v, KeyCode::Down);
+        assert_eq!(v.sel, Some(5), "stops on the last row");
+        key(&mut v, KeyCode::Home);
+        assert_eq!(key(&mut v, KeyCode::Enter), Outcome::Open(1));
+        assert_eq!(key(&mut v, KeyCode::Esc), Outcome::Close);
+    }
+
+    #[test]
+    fn filters_and_the_search_narrow_the_list_and_keep_the_keys_on_a_row() {
+        let mut v = list();
+        assert_eq!((v.count(Filter::All), v.count(Filter::NeedsYou), v.count(Filter::Working)), (5, 1, 2));
+        key(&mut v, KeyCode::Tab);
+        assert_eq!(v.filter, Filter::NeedsYou);
+        assert_eq!(v.sel, Some(1), "the keys' row was filtered out: the first one left");
+        key(&mut v, KeyCode::Tab);
+        assert_eq!(v.view().iter().map(|e| e.pane).collect::<Vec<_>>(), [2, 3]);
+        key(&mut v, KeyCode::BackTab);
+        key(&mut v, KeyCode::BackTab);
+        assert_eq!(v.filter, Filter::All);
+        for c in "gains".chars() {
+            key(&mut v, KeyCode::Char(c));
+        }
+        assert_eq!(v.view().iter().map(|e| e.pane).collect::<Vec<_>>(), [3], "by project");
+        assert_eq!(key(&mut v, KeyCode::Esc), Outcome::None, "esc clears the search first");
+        assert_eq!(v.view().len(), 5);
+        v.paste("no such session");
+        assert!(v.view().is_empty());
+        assert_eq!(v.open(), Outcome::None);
+        assert_eq!(empty_words(&v), "No session matches that search");
+    }
+
+    #[test]
+    fn a_click_picks_a_row_and_again_opens_it() {
+        let mut v = list();
+        assert_eq!(v.pick(2), Outcome::None);
+        assert_eq!(v.sel, Some(2));
+        assert_eq!(v.pick(2), Outcome::Open(2));
+        assert_eq!(v.pick(99), Outcome::None, "a session that's gone");
+        assert_eq!(v.sel, Some(2));
+    }
+
+    #[test]
+    fn the_keys_follow_their_session_as_the_list_changes() {
+        let mut v = list();
+        v.sel = Some(4);
+        // it starts working: it moves up, the keys with it
+        let mut next: Vec<Entry> = v.entries.clone();
+        next.retain(|e| e.pane != 5);
+        v.set_entries(next);
+        assert_eq!(v.sel, Some(4));
+        // it closes: the first row
+        let rest: Vec<Entry> = v.entries.iter().filter(|e| e.pane != 4).cloned().collect();
+        v.set_entries(rest);
+        assert_eq!(v.sel, Some(1));
+    }
+
+    #[test]
+    fn the_terminal_drawing_lists_every_session_with_its_state() {
+        let mut v = list();
+        let t = crate::theme::get("tokyo-night");
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| draw(f, f.area(), &mut v, &t, 0.0)).unwrap();
+        let s = crate::testkit::dump(term.backend().buffer());
+        assert!(s.contains("All sessions") && s.contains("All 5") && s.contains("Needs you 1") && s.contains("Working 2"), "{s}");
+        assert!(s.contains("Review installer changes") && s.contains("Allow the installer to run?"), "{s}");
+        assert!(s.contains("Inspect service logs") && s.contains("Idle") && s.contains("5m ago"), "{s}");
+        // a click on a row picks it; on a filter, filters
+        let row = v.hits.iter().find_map(|(r, h)| (*h == Hit::Row(1)).then_some(*r)).unwrap();
+        let click = |r: Rect| MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: r.x + 1, row: r.y, modifiers: KeyModifiers::NONE };
+        assert_eq!(v.mouse(click(row)), Outcome::None);
+        assert_eq!(v.mouse(click(row)), Outcome::Open(1));
+        let working = v.hits.iter().find_map(|(r, h)| (*h == Hit::Filter(Filter::Working)).then_some(*r)).unwrap();
+        v.mouse(click(working));
+        assert_eq!(v.filter, Filter::Working);
+        let close = v.hits.iter().find_map(|(r, h)| (*h == Hit::Close).then_some(*r)).unwrap();
+        assert_eq!(v.mouse(click(close)), Outcome::Close);
+    }
+}
