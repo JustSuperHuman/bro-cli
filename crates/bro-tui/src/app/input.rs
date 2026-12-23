@@ -262,9 +262,18 @@ impl App {
     /// session, alt+n a new one), leaving the list; the rest are the list's.
     fn session_list_key(&mut self, k: KeyEvent) {
         use crate::keymap::Act;
-        match self.keymap.direct(&k) {
+        let action = self.keymap.direct(&k);
+        // Holding Delete or a close shortcut must not walk down the list closing rows.
+        if k.kind != crossterm::event::KeyEventKind::Press && (k.code == KeyCode::Delete || action == Some(Act::Close)) {
+            return;
+        }
+        match action {
             // already here
             Some(Act::ShowTab(0)) => {}
+            Some(Act::Close) => {
+                let Overlay::Sessions(v) = &self.overlay else { return };
+                self.session_list_outcome(v.close_selected());
+            }
             Some(Act::ToggleSidebar) => self.run_act(Act::ToggleSidebar),
             Some(Act::TileAll) => self.session_list_outcome(crate::session_list::Outcome::Tiles),
             Some(act) => {

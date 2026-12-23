@@ -8,6 +8,43 @@ use std::path::Path;
 const PROXY: &str = "http://127.0.0.1:3458";
 
 #[test]
+fn telegram_routes_use_the_nearest_root_and_only_the_requested_group() {
+    let sb = setup();
+    let config = sb.bro().join("telegram.toml");
+    let root = sb.home().join("work");
+    let nested = root.join("team");
+    let key = "BRO_TELEGRAM_GROUP";
+    let mut launch = spec(Harness::Codex, None, None, None);
+    launch.cwd = nested.join("src");
+    assert!(removes(&build(&launch, &ctx()).unwrap(), key));
+    let contents = format!("fallback = 'other'\n[groups]\ngym = ['{}']\nteam = ['{}']\n", root.display(), nested.display());
+    std::fs::write(&config, &contents).unwrap();
+    assert_eq!(crate::justwatch::telegram_group(&root).as_deref(), Some("gym"));
+    assert_eq!(crate::justwatch::telegram_group(&root.join("team-old")).as_deref(), Some("gym"));
+    assert_eq!(crate::justwatch::telegram_group(&sb.home().join("work-old")).as_deref(), Some("other"));
+    for harness in Harness::ALL {
+        launch.harness = harness;
+        let command = build(&launch, &ctx()).unwrap();
+        assert_eq!(env(&command, key), Some("team"));
+        let brief = match harness {
+            Harness::Codex | Harness::Antigravity => command.args.join(" "),
+            _ => {
+                let args = &command.args;
+                let file = args.iter().find_map(|a| a.strip_prefix("--append-system-prompt="))
+                    .or_else(|| args.windows(2).find(|w| matches!(w[0].as_str(), "--append-system-prompt-file" | "--append-system-prompt")).map(|w| w[1].as_str()));
+                std::fs::read_to_string(file.unwrap()).unwrap()
+            }
+        };
+        assert!(brief.contains("JustWatch group `team`"), "{harness:?}");
+    }
+    for bad in [contents.replace("team =", "ALL ="), contents.replace("team =", "'x,all' ="),
+                contents.replace(&nested.display().to_string(), &root.display().to_string()), "bad toml".into()] {
+        std::fs::write(&config, bad).unwrap();
+        assert_eq!(crate::justwatch::telegram_group(&nested), None);
+    }
+}
+
+#[test]
 fn gemini_api_profiles_route_every_harness_without_putting_the_key_in_the_command() {
     let _sandbox = setup();
     let p = profiles::create(profiles::ProfileKind::GeminiApi, "work").unwrap();
@@ -145,6 +182,8 @@ fn installed_justbrowse_reaches_local_and_pooled_sessions_without_a_browser_togg
     for profile in [None, Some("codex:smol")] {
         let command = build(&spec(Harness::Codex, profile, None, None), &ctx()).unwrap();
         assert!(command.args.iter().any(|a| a == "mcp_servers.justbrowse.url=\"http://127.0.0.1:12306/mcp\""));
+        assert!(has_seq(&command.args, &["-c", "mcp_servers.justbrowse.required=false"]));
+        assert!(has_seq(&command.args, &["-c", "mcp_servers.justbrowse.startup_timeout_sec=5"]));
         assert!(has_seq(&command.args, &["--disable", "computer_use"]));
         let home = profile.map_or_else(crate::paths::codex_local_dir, |_| crate::paths::codex_profiles_dir().join("smol"));
         assert!(home.join("skills/justbrowse-browser/.bro-managed").is_file());
@@ -158,6 +197,65 @@ fn installed_justbrowse_reaches_local_and_pooled_sessions_without_a_browser_togg
     atomic_write(&sb.home().join(".claude.json"), br#"{"mcpServers":{"justbrowse":{"command":"custom-bridge"}},"disabledMcpServers":["justbrowse"]}"#).unwrap();
     let command = build(&spec(Harness::Claude, None, None, None), &ctx()).unwrap();
     assert!(!command.args.iter().any(|a| a.ends_with("justbrowse-mcp.json")), "preserve the user's own browser MCP and disabled setting");
+}
+
+#[test]
+fn codex_can_start_before_justbrowse_and_reuse_the_installed_proxy() {
+    let sb = setup();
+    use crate::util::atomic_write;
+    let node = sb.home().join(if cfg!(windows) { "bin/node.exe" } else { "bin/node" });
+    atomic_write(&node, b"node").unwrap();
+    let dist = crate::justbrowse::install_dir().join("bridge").join("dist");
+    atomic_write(&crate::justbrowse::extension_dir().join("manifest.json"), b"{}").unwrap();
+    atomic_write(&dist.join("cli.js"), b"// bridge").unwrap();
+    let script = dist.join("mcp").join("mcp-server-stdio.js");
+    atomic_write(&script, b"// proxy").unwrap();
+    let config = dist.join("mcp/stdio-config.json");
+    crate::util::write_json_pretty(&config, &json!({"url": crate::justbrowse::MCP_URL})).unwrap();
+    for profile in [None, Some("codex:smol")] {
+        let command = build(&spec(Harness::Codex, profile, None, None), &ctx()).unwrap();
+        for value in [
+            format!("command={}", json!(which("node").unwrap())),
+            format!("args=[{}]", json!(script)),
+            "env_vars=[\"BRO_SESSION_ID\"]".into(),
+            "required=false".into(),
+            "startup_timeout_sec=5".into(),
+        ] {
+            assert!(has_seq(&command.args, &["-c", &format!("mcp_servers.justbrowse.{value}")]), "missing {value} in {:?}", command.args);
+        }
+        assert!(!command.args.iter().any(|a| a.starts_with("mcp_servers.justbrowse.url=") || a.contains("env_http_headers")));
+    }
+    let home = crate::paths::codex_local_dir().join("config.toml");
+    atomic_write(&home, format!("[mcp_servers.justbrowse]\ncommand='node'\nargs=[{}]\n", json!(script)).as_bytes()).unwrap();
+    let command = build(&spec(Harness::Codex, None, None, None), &ctx()).unwrap();
+    assert!(has_seq(&command.args, &["-c", "mcp_servers.justbrowse.env_vars=[\"BRO_SESSION_ID\"]"]));
+    assert!(!command.args.iter().any(|a| a.starts_with("mcp_servers.justbrowse.url=") || a.starts_with("mcp_servers.justbrowse.command=")));
+    crate::util::write_json_pretty(&config, &json!({"url":"http://example.org/mcp"})).unwrap();
+    assert!(crate::justbrowse::stdio_proxy().is_none());
+}
+
+#[test]
+fn codex_keeps_a_legacy_justbrowse_url_optional_without_rewriting_the_profile() {
+    let _sb = setup();
+    use crate::util::atomic_write;
+    let path = crate::paths::codex_profiles_dir().join("smol/config.toml");
+    let legacy = "[mcp_servers.justbrowse]\nurl='http://127.0.0.1:12306/mcp'\nrequired=true\nstartup_timeout_sec=60\n";
+    atomic_write(&path, legacy.as_bytes()).unwrap();
+    let mut launch = spec(Harness::Codex, Some("codex:smol"), None, None);
+    let command = build(&launch, &ctx()).unwrap();
+    assert!(has_seq(&command.args, &["-c", "mcp_servers.justbrowse.required=false"]));
+    assert!(has_seq(&command.args, &["-c", "mcp_servers.justbrowse.startup_timeout_sec=5"]));
+    assert!(!command.args.iter().any(|a| a.starts_with("mcp_servers.justbrowse.command=")));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+    launch.extra_args = vec!["-c".into(), "mcp_servers.justbrowse.required=true".into()];
+    let command = build(&launch, &ctx()).unwrap();
+    assert!(!command.args.iter().any(|a| a == "mcp_servers.justbrowse.required=false"));
+    launch.extra_args.clear();
+    for custom in [format!("{legacy}enabled=false\n"), legacy.replace("12306", "54321"), "[mcp_servers.justbrowse]\ncommand='custom'\n".into()] {
+        atomic_write(&path, custom.as_bytes()).unwrap();
+        let command = build(&launch, &ctx()).unwrap();
+        assert!(!command.args.iter().any(|a| a.starts_with("mcp_servers.justbrowse.")));
+    }
 }
 
 #[test]

@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
     pub device_id: String,
@@ -336,18 +336,94 @@ pub fn enable(name: Option<&str>) -> anyhow::Result<Value> {
 
 /// A technician can supply a private, short-lived claim for an existing RMM agent.
 pub fn enable_with_claim(name: Option<&str>, claim_file: Option<&Path>) -> anyhow::Result<Value> {
+    enroll(name, claim_file, None)
+}
+
+/// The settings confirmation only applies to this sign-in and computer, including while
+/// waiting for the RMM administrator. Check both again under the enrollment lock.
+pub fn enable_confirmed(
+    stored: &crate::jsh::Stored,
+    connection: &Connection,
+    claim_file: Option<&Path>,
+) -> anyhow::Result<Value> {
+    enroll(None, claim_file, Some((stored, connection)))
+}
+
+pub fn claim_path() -> PathBuf {
+    crate::paths::bro_dir().join("jsh/rmm-claim.json")
+}
+
+#[derive(Debug)]
+pub struct ApprovalRequired;
+
+impl std::fmt::Display for ApprovalRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "This computer already has an RMM agent. Ask your RMM administrator for its JustConnect approval file. Save it as {} and run `bro computers enable` again.", claim_path().display())
+    }
+}
+
+impl std::error::Error for ApprovalRequired {}
+
+/// Only an authenticated status for this exact computer can confirm an existing link.
+/// A service can be linked even when it hasn't checked in recently.
+fn linked(status: &Value, id: &str) -> anyhow::Result<bool> {
+    let computer = &status["computer"];
+    if computer["id"] != id {
+        bail!("JustConnect returned a different computer. Check your account and try again.");
+    }
+    match computer["status"].as_str() {
+        Some("online" | "offline" | "overdue") => Ok(true),
+        Some("sessions_only" | "awaiting_install") => Ok(false),
+        _ => bail!("JustConnect couldn't confirm the service status. Try again."),
+    }
+}
+
+enum Setup {
+    Reuse,
+    Adopt(PathBuf, Value),
+    Install,
+}
+
+fn plan_setup(
+    c: &Connection,
+    installed: bool,
+    claim_file: Option<&Path>,
+    status: impl FnOnce() -> anyhow::Result<Value>,
+) -> anyhow::Result<Setup> {
+    if valid_id(&c.computer_id) && linked(&status()?, &c.computer_id)? {
+        return Ok(Setup::Reuse);
+    }
+    let path = claim_file.map(Path::to_owned).unwrap_or_else(claim_path);
+    if claim_file.is_some() || path.try_exists()? {
+        let claim = read_claim(&path, &c.account_id)?;
+        return Ok(Setup::Adopt(path, claim));
+    }
+    if installed {
+        return Err(ApprovalRequired.into());
+    }
+    Ok(Setup::Install)
+}
+
+fn enroll(
+    name: Option<&str>,
+    claim_file: Option<&Path>,
+    confirmed: Option<(&crate::jsh::Stored, &Connection)>,
+) -> anyhow::Result<Value> {
     let _enrollment = crate::rmm::lock(
         &crate::paths::bro_dir().join("jsh"),
         "justconnect-enrollment",
     )?;
     let stored = credentials()?;
+    let mut c = load();
+    if confirmed.is_some_and(|(s, before)| s != &stored || before != &c) {
+        bail!("Your sign-in or access settings changed. Review System desktop again.");
+    }
     let account = match crate::jsh::fetch_account(&stored.origin, &stored.token)? {
         crate::jsh::Fetched::Account(a) => a,
         crate::jsh::Fetched::Revoked => {
             bail!("Your Just Superhuman sign-in expired. Run `bro jsh login`.")
         }
     };
-    let mut c = load();
     if c.sessions_only && !same_sign_in(&c, &stored.origin, &account.organization.id, &account.user.id) {
         // a sessions-only computer of an earlier sign-in: nothing to transfer
         c.computer_id.clear();
@@ -364,12 +440,16 @@ pub fn enable_with_claim(name: Option<&str>, claim_file: Option<&Path>) -> anyho
     if c.device_id.is_empty() {
         c.device_id = uuid::Uuid::new_v4().to_string();
     }
-    c.enabled = false;
     c.origin = stored.origin.clone();
     c.account_id = account.organization.id.clone();
     c.user_id = account.user.id.clone();
-    c.selected = None;
-    save(&c)?;
+    // Provisioning promotes phone-only access on the server. Do not provision, write
+    // settings or disable that access while waiting for a claim.
+    let status = |id: &str| call_with(&stored, "GET", &format!("/computers/{id}"), json!({}));
+    let setup = plan_setup(&c, existing_rmm(), claim_file, || status(&c.computer_id))?;
+    if crate::jsh::stored().as_ref() != Some(&stored) {
+        bail!("Your sign-in changed. Review System desktop again.");
+    }
     let (platform, arch) = platform_and_arch();
     let result = call_with(
         &stored,
@@ -377,44 +457,44 @@ pub fn enable_with_claim(name: Option<&str>, claim_file: Option<&Path>) -> anyho
         "/computers",
         json!({ "deviceId": c.device_id, "name": name.map(str::to_string).unwrap_or_else(crate::jsh::device_name), "platform": platform, "arch": arch }),
     )?;
-    c.computer_id = result["computer"]["id"]
+    let id = result["computer"]["id"]
         .as_str()
         .filter(|id| valid_id(id))
-        .context("JustConnect returned no computer ID.")?
-        .into();
-    save(&c)?;
+        .context("JustConnect returned no computer ID.")?;
+    if valid_id(&c.computer_id) && c.computer_id != id {
+        bail!("JustConnect returned a different computer. Check your account and try again.");
+    }
+    c.computer_id = id.into();
+    c.selected = None;
     let activated: anyhow::Result<()> = (|| {
-        let status = call_with(
-            &stored,
-            "GET",
-            &format!("/computers/{}", c.computer_id),
-            json!({}),
-        )?;
-        if status["computer"]["status"] == "awaiting_install" {
-            let default_claim = crate::paths::bro_dir().join("jsh/rmm-claim.json");
-            let claim_path = claim_file.unwrap_or(&default_claim);
-            if claim_file.is_some() || claim_path.exists() {
-                let claim = read_claim(claim_path, &account.organization.id)?;
-                call_with(
-                    &stored,
-                    "POST",
-                    &format!("/computers/{}/adopt", c.computer_id),
-                    json!({"token":claim["token"]}),
-                )?;
-                let _ = std::fs::remove_file(claim_path);
-            } else {
-                if existing_rmm() {
-                    bail!(
-                        "An RMM agent is already installed. Ask your RMM administrator for a JustConnect claim, then use `bro computers enable --claim-file <file>`. The existing agent was kept."
-                    );
+        let current = status(id)?;
+        if !linked(&current, id)? {
+            if current["computer"]["status"] != "awaiting_install" || crate::jsh::stored().as_ref() != Some(&stored) {
+                bail!("JustConnect couldn't confirm setup. Review System desktop again.");
+            }
+            match setup {
+                Setup::Reuse => bail!("The link to this computer changed. Review System desktop again."),
+                Setup::Adopt(path, claim) => {
+                    let result = call_with(
+                        &stored,
+                        "POST",
+                        &format!("/computers/{id}/adopt"),
+                        json!({"token":claim["token"]}),
+                    )?;
+                    if !linked(&result, id)? {
+                        bail!("JustConnect couldn't confirm the link to this computer.");
+                    }
+                    if read_claim(&path, &c.account_id).as_ref().ok() == Some(&claim) {
+                        let _ = std::fs::remove_file(path);
+                    }
                 }
-                let package = call_with(
-                    &stored,
-                    "POST",
-                    &format!("/computers/{}/installer", c.computer_id),
-                    json!({}),
-                )?;
-                install(&package["installer"])?;
+                Setup::Install => {
+                    if existing_rmm() {
+                        bail!("An RMM agent appeared during setup. Review System desktop again.");
+                    }
+                    let package = call_with(&stored, "POST", &format!("/computers/{id}/installer"), json!({}))?;
+                    install(&package["installer"])?;
+                }
             }
         }
         if crate::jsh::stored().as_ref() != Some(&stored) {
@@ -539,7 +619,22 @@ pub fn add_for_sessions() -> anyhow::Result<Option<Value>> {
 pub fn set_sessions(on: bool) -> anyhow::Result<Value> {
     let mut c = load();
     c.sessions_off = !on;
+    // Remote management is set up here but switched off: the sessions come back on their own, without the desktop
+    // or commands. Turning those on again finds the same computer.
+    let was_managed = on && c.enrolled() && !c.enabled;
+    if was_managed {
+        c.sessions_only = true;
+    }
     save(&c)?;
+    if was_managed {
+        let added = add_for_sessions()?;
+        if load().managed() {
+            // an account server that can't tell the two apart yet
+            disable()?;
+            bail!("Your account can't turn on phone access by itself for this computer yet. Nothing was changed.");
+        }
+        return Ok(added.unwrap_or_else(|| json!({ "enabled": load().enabled })));
+    }
     if on {
         return Ok(add_for_sessions()?.unwrap_or_else(|| json!({ "enabled": load().enabled })));
     }
@@ -557,6 +652,19 @@ fn read_claim(path: &Path, account_id: &str) -> anyhow::Result<Value> {
         .context("Invalid RMM claim file.")?;
     if claim["accountId"] != account_id {
         bail!("This RMM claim belongs to a different Just Superhuman account.");
+    }
+    if let Some(host) = claim.get("hostname")
+        && !host.as_str().is_some_and(|h| h.eq_ignore_ascii_case(&crate::jsh::device_name()))
+    {
+        bail!("This RMM approval is for a different computer.");
+    }
+    if let Some(expires) = claim.get("expiresAt") {
+        let expires = expires.as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .context("The RMM approval has an invalid expiration date.")?;
+        if expires <= chrono::Utc::now() {
+            bail!("The RMM approval expired. Ask your administrator for a new file.");
+        }
     }
     let token = claim["token"]
         .as_str()
@@ -576,10 +684,14 @@ fn existing_rmm() -> bool {
     use windows_sys::Win32::System::Registry::{
         HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, RegCloseKey, RegOpenKeyExW,
     };
-    let key: Vec<u16> = "SOFTWARE\\TacticalRMM\0".encode_utf16().collect();
-    for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+    for (name, view) in [
+        ("SOFTWARE\\TacticalRMM\0", KEY_WOW64_64KEY),
+        ("SOFTWARE\\TacticalRMM\0", KEY_WOW64_32KEY),
+        ("SYSTEM\\CurrentControlSet\\Services\\tacticalrmm\0", KEY_WOW64_64KEY),
+    ] {
+        let key: Vec<u16> = name.encode_utf16().collect();
         let mut handle = std::ptr::null_mut();
-        if unsafe {
+        let result = unsafe {
             RegOpenKeyExW(
                 HKEY_LOCAL_MACHINE,
                 key.as_ptr(),
@@ -587,8 +699,11 @@ fn existing_rmm() -> bool {
                 KEY_READ | view,
                 &mut handle,
             )
-        } == 0
-        {
+        };
+        if result == windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED {
+            return true;
+        }
+        if result == 0 {
             unsafe {
                 RegCloseKey(handle);
             }
@@ -970,6 +1085,53 @@ mod tests {
         assert!(!wants_sessions(&enrolled, "https://jsh", "org", "you"));
         assert!(enrolled.managed() && !mine.managed() && mine.reachable());
     }
+    /// Answers each request in turn with `answers`' JSON and hands back the request lines.
+    fn stand_in(answers: Vec<Value>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            answers.into_iter().map(|answer| {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let (mut seen, mut buf) = (Vec::new(), [0u8; 4096]);
+                loop {
+                    let n = socket.read(&mut buf).unwrap();
+                    seen.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&seen).to_lowercase();
+                    let Some(end) = text.find("\r\n\r\n") else { if n == 0 { break } else { continue } };
+                    let length = text.split("content-length: ").nth(1).and_then(|t| t.split("\r\n").next()).and_then(|t| t.parse::<usize>().ok()).unwrap_or(0);
+                    let whole = if text.contains("transfer-encoding: chunked") { text.ends_with("0\r\n\r\n") } else { seen.len() >= end + 4 + length };
+                    if whole || n == 0 { break }
+                }
+                let body = answer.to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                String::from_utf8_lossy(&seen).lines().next().unwrap_or_default().to_string()
+            }).collect()
+        });
+        (origin, served)
+    }
+    #[test]
+    fn phone_access_comes_back_on_a_computer_whose_remote_management_is_off() {
+        const ID: &str = "dbb88f69-0da5-444f-a10c-9c17afcd48e0";
+        let account = json!({"user":{"id":"me"},"organization":{"id":"org"}});
+        let set_up = |origin: &str| {
+            crate::util::atomic_write(&crate::jsh::token_path(), json!({"token":"t","origin":origin}).to_string().as_bytes()).unwrap();
+            save(&Connection { computer_id: ID.into(), device_id: ID.into(), origin: origin.into(), account_id: "org".into(), user_id: "me".into(), ..Default::default() }).unwrap();
+        };
+        let _sandbox = crate::util::test_env::sandbox();
+        let (origin, served) = stand_in(vec![account.clone(), json!({"computer":{"id":ID,"sessionsOnly":true}})]);
+        set_up(&origin);
+        set_sessions(true).unwrap();
+        assert!(served.join().unwrap()[1].contains("/computers/sessions"));
+        let c = load();
+        assert!(c.reachable() && !c.managed() && c.computer_id == ID);
+        // an account server that would switch the desktop and commands on with it: undone, and said
+        let (origin, served) = stand_in(vec![account, json!({"computer":{"id":ID,"sessionsOnly":false}}), json!({})]);
+        set_up(&origin);
+        assert!(set_sessions(true).is_err());
+        assert!(served.join().unwrap()[2].contains("/disable"));
+        assert!(!load().reachable());
+    }
     #[test]
     fn computer_ids_cannot_escape_routes() {
         assert!(valid_id("dbb88f69-0da5-444f-a10c-9c17afcd48e0"));
@@ -995,6 +1157,59 @@ mod tests {
         .unwrap();
         assert!(read_claim(&path, "alpha").is_err());
     }
+
+    #[test]
+    fn installed_agent_needs_approval_before_changing_phone_access() {
+        let _sandbox = crate::util::test_env::sandbox();
+        let c = Connection {
+            enabled: true, sessions_only: true, account_id: "alpha".into(),
+            computer_id: uuid::Uuid::new_v4().to_string(), selected: Some("other".into()),
+            ..Default::default()
+        };
+        save(&c).unwrap();
+        for state in ["sessions_only", "awaiting_install"] {
+            let get = || Ok(json!({"computer":{"id":c.computer_id, "status":state}}));
+            let Err(err) = plan_setup(&c, true, None, get) else { panic!("missing approval") };
+            assert!(err.is::<ApprovalRequired>());
+            assert!(load() == c);
+            assert!(matches!(plan_setup(&c, false, None, get), Ok(Setup::Install)));
+        }
+        assert!(matches!(plan_setup(&Connection::default(), true, None, || panic!("no computer ID")), Err(e) if e.is::<ApprovalRequired>()));
+        let claim = json!({"accountId":"alpha", "token":"x".repeat(64), "hostname":crate::jsh::device_name(), "expiresAt":"2099-01-01T00:00:00Z"});
+        std::fs::write(claim_path(), claim.to_string()).unwrap();
+        let get = || Ok(json!({"computer":{"id":c.computer_id, "status":"sessions_only"}}));
+        assert!(matches!(plan_setup(&c, true, None, get), Ok(Setup::Adopt(p, v)) if p == claim_path() && v == claim));
+        assert!(claim_path().exists() && load() == c);
+    }
+
+    #[test]
+    fn only_the_same_linked_computer_skips_approval_even_when_offline() {
+        let c = Connection { computer_id: uuid::Uuid::new_v4().to_string(), ..Default::default() };
+        let absent = Some(Path::new("no-approval-needed"));
+        for state in ["online", "offline", "overdue"] {
+            let get = || Ok(json!({"computer":{"id":c.computer_id, "status":state}}));
+            assert!(matches!(plan_setup(&c, true, absent, get), Ok(Setup::Reuse)));
+        }
+        assert!(linked(&json!({"computer":{"id":"another", "status":"online"}}), &c.computer_id).is_err());
+        assert!(linked(&json!({"computer":{"id":c.computer_id}}), &c.computer_id).is_err());
+        assert!(linked(&json!({"computer":{"id":c.computer_id, "status":"unknown"}}), &c.computer_id).is_err());
+    }
+
+    #[test]
+    fn expired_or_misdirected_approval_never_falls_back_to_installation() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("approval.json");
+        let c = Connection { account_id:"alpha".into(), ..Default::default() };
+        for (field, value) in [("accountId", "beta"), ("hostname", "another-pc.invalid"),
+            ("expiresAt", "2001-01-01T00:00:00+00:00"), ("expiresAt", "invalid")] {
+            let mut claim = json!({"accountId":"alpha","token":"x".repeat(64)});
+            claim[field] = json!(value);
+            std::fs::write(&path, claim.to_string()).unwrap();
+            assert!(plan_setup(&c, false, Some(&path), || panic!("no computer ID")).is_err());
+            assert!(path.exists());
+        }
+    }
+
     #[test]
     fn platform_checks_precede_download() {
         let package = json!({"url":"https://example.com/install", "token":"test", "sha256":"abc", "size":1, "kind":"wrong"});

@@ -274,7 +274,7 @@ pub(crate) fn wheel(l: &mut Launcher, n: Option<usize>, down: bool) {
         return;
     }
     if l.tab == SessionTab::Slop {
-        return super::studio_gui::wheel(l, down);
+        return super::studio_gui::wheel(l, n.and_then(|n| within(n, STUDIO)), down);
     }
     match n {
         Some(n) if n == MODEL_AREA || n == MODEL_FIELD || within(n, MODEL).is_some() => l.focus = Focus::Models,
@@ -555,7 +555,7 @@ fn draw_new(l: &Launcher, ui: &mut Ui, r: Rect, cx: &Cx) {
     let titled = r.h >= TITLES_MIN_H;
     let mut y = r.y;
     if titled {
-        title(ui, Rect::new(r.x, y, r.w, TITLE_H), "Harness");
+        title(ui, Rect::new(r.x, y, r.w, TITLE_H), if l.studio.choosing_agent { "Choose an agent for Create Slop" } else { "Harness" });
         y += TITLE_H + TITLE_GAP;
     }
     y += draw_agents(l, ui, Rect::new(r.x, y, r.w, TILE_H));
@@ -1164,6 +1164,7 @@ fn main_action(s: &Shown, t: &Tokens) -> Main {
         return go("Sign in with Google".into(), t.accent, t.on_accent, LAUNCH);
     }
     match &s.spec {
+        Some(_) if l.studio.choosing_agent => go("Back to Create Slop".into(), t.accent, t.on_accent, LAUNCH),
         Some(spec) if l.orchestrator => go(format!("Start it on {}", crate::services::launch::label_for(spec).trim_start_matches("orchestrator · ")), t.gold, t.ink_on(t.gold), LAUNCH),
         Some(spec) => go(format!("Launch {}", crate::services::launch::label_for(spec)), t.accent, t.on_accent, LAUNCH),
         None => {
@@ -1177,9 +1178,10 @@ fn main_action(s: &Shown, t: &Tokens) -> Main {
 fn draw_footer(s: &Shown, ui: &mut Ui, r: Rect) {
     let l = s.l;
     let m = main_action(s, ui.t);
-    let br = main_button(ui, r, &m.label, m.fill, m.ink, m.go, "launcher-main", Action::Overlay(m.target));
+    let br = main_button(ui, r, &m.label, m.fill, m.ink, m.go, true, "launcher-main", Action::Overlay(m.target));
     let enter = match l.focus {
         Focus::List if s.needs => "pick a model",
+        _ if l.studio.choosing_agent => "use in studio",
         _ => "launch",
     };
     let enter = if l.orchestrator && l.running_orchestrator().is_some() { "go to it" } else { enter };
@@ -1219,11 +1221,11 @@ fn draw_footer(s: &Shown, ui: &mut Ui, r: Rect) {
 /// text and a ⏎ mark when it runs something; a disabled-looking standard button when it only says what's missing.
 /// Returns its rect.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn main_button(ui: &mut Ui, r: Rect, label: &str, fill: Color, ink: Color, go: bool, key: &'static str, action: Action) -> Rect {
+pub(crate) fn main_button(ui: &mut Ui, r: Rect, label: &str, fill: Color, ink: Color, go: bool, enter: bool, key: &'static str, action: Action) -> Rect {
     let t = ui.t;
     let st = Style::new(size::BODY, weight::SEMIBOLD, ink);
     let lw = ui.measure(label, st);
-    let mark_w = if go { 24.0 } else { 0.0 };
+    let mark_w = if go && enter { 24.0 } else { 0.0 };
     let w = (lw + 40.0 + mark_w).clamp(160.0, (r.w * 0.6).max(160.0)).min(r.w);
     let h = 36f32.min(r.h);
     let b = Rect::new(r.right() - w, r.y + (r.h - h) / 2.0, w, h);
@@ -1240,7 +1242,7 @@ pub(crate) fn main_button(ui: &mut Ui, r: Rect, label: &str, fill: Color, ink: C
     };
     let text = Rect::new(b.x + 20.0, b.y, b.w - 40.0 - mark_w, b.h);
     ui.label_in(text, label, st.color(ink), Align::Center);
-    if go {
+    if go && enter {
         ui.icon(Rect::new(b.right() - 20.0 - mark_w + 4.0, b.y, mark_w, b.h), I_RETURN, size::TITLE, ink.fade(0.65));
     }
     ui.hit(b, action);

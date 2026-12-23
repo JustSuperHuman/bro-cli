@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+mod citations;
 mod wording;
 
 /// At most this many items are kept (the oldest go first).
@@ -1025,7 +1026,7 @@ impl Conversation {
                     let content = p.get("content").and_then(Value::as_array);
                     let text = content.map(|a| a.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n")).unwrap_or_default();
                     match role {
-                        Some("assistant") => self.said(&text, at),
+                        Some("assistant") => self.said(&citations::links(text), at),
                         Some("user") => {
                             let images = content.map(|a| a.iter().filter(|b| b.get("type").and_then(Value::as_str) == Some("input_image")).count()).unwrap_or(0);
                             self.codex_prompt(&text, images, at);

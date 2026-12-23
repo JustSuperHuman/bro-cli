@@ -76,6 +76,14 @@ Select JustBrowseMCP in Quick install to see those instructions and the exact fo
 not merely whether the bridge is running. New Claude and Codex sessions, including pooled logins,
 get the local `justbrowse` MCP server automatically. Bro does not rewrite global agent configuration.
 Claude's explicit `--strict-mcp-config` still excludes Bro's automatic browser configuration.
+
+Codex can start with the browser closed. Bro uses JustBrowse's local stdio proxy when available.
+It lists the built-in tools locally. Open your usual browser when you need a tab. If the extension
+hasn't connected, click **Connect** in its popup and retry the browser tool in the same session.
+Bro keeps an existing HTTP configuration on HTTP. For the default loopback address it makes the
+bridge optional at launch. If the bridge was offline at startup, resume that HTTP session after
+connecting to load its tools.
+
 Pi and omp use `bro browse` to list and call the same JustBrowse tools. The CLI keeps an MCP
 session per `BRO_SESSION_ID`, so tab ownership survives between calls. It saves screenshot results
 to files for the agent to read. Run these commands inside a Bro pane.

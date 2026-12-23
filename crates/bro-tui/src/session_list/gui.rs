@@ -1,12 +1,8 @@
-//! All sessions in the desktop app: a page over the body (beside the sidebar, as the new-session screen is). Its
-//! heading and how many run; the filters (all, the ones that need you, the ones working) and the search; then the
-//! sessions, one row each: its agent's mark, its name, its project and login, what its state is about, its state
-//! and when it last did anything. A window wide enough shows the picked session in full beside the list: why it
-//! waits or what it's working on, the prompt you sent, its folder and branch, and a button that opens it.
-//!
-//! A click picks a row; a click on the picked row (or a double click, or Enter) opens the session on its own.
+//! All sessions on desktop. Project tiles match the sidebar, agent marks match
+//! the session tabs. A wide window also shows details for the selected row.
 
 use super::{Entry, Filter, Outcome, SessionList, State, ago, empty_words};
+use crate::app::gui::{Look, project_icon};
 use crate::app::gui::actions::Action;
 use crate::app::gui::kit::brand::{self, Mark};
 use crate::app::gui::kit::{Cursor, Style, Ui, radius, size, weight, widgets};
@@ -23,44 +19,65 @@ pub(crate) const NEW: usize = 3;
 pub(crate) const OPEN: usize = 4;
 const FIELD: usize = 5;
 const AREA: usize = 6;
+const CLEAR: usize = 7;
+const FULL_WIDTH: usize = 8;
 /// + the filter's place in [`Filter::EVERY`]
 pub(crate) const FILTER: usize = 10;
 /// + the row's place in the list
 pub(crate) const ROW: usize = 1000;
 
+const END_ROW: usize = usize::MAX / 2;
 const PAD: f32 = 24.0;
 const HEAD_H: f32 = 36.0;
-const ROW_H: f32 = 56.0;
-const COLUMNS_H: f32 = 30.0;
-/// The state column, and the one that says when it last did anything.
-const STATE_W: f32 = 112.0;
+const ROW_H: f32 = 66.0;
+const COLUMNS_H: f32 = 36.0;
+const STATE_W: f32 = 108.0;
 const UPDATED_W: f32 = 72.0;
-/// Below this the picked session isn't shown in full beside the list.
-const PREVIEW_MIN: f32 = 860.0;
+const PREVIEW_MIN: f32 = 968.0;
 
 const I_ALERT: &str = "\u{F0026}";
 const I_DONE: &str = "\u{F012C}";
-const I_GRID: &str = "\u{F0570}";
+pub(crate) const I_GRID: &str = "\u{F0570}";
+pub(crate) const I_LIST: &str = "\u{F0572}";
 const I_FOLDER: &str = "\u{F0256}";
 const I_BRANCH: &str = "\u{F062C}";
 const I_CLOCK: &str = "\u{F0954}";
 const I_TEAM: &str = "\u{F0849}";
 const I_TASKS: &str = "\u{F0E4E}";
 
-/// Target `n` was clicked.
+fn painted_row(v: &SessionList, k: usize) -> Option<PaneId> {
+    let id = *v.painted.get(k)?;
+    v.view().iter().any(|e| e.pane == id).then_some(id)
+}
+
+/// A second click at the same spot must never close the row that moved into it.
+pub(crate) fn middle(v: &SessionList, n: usize, count: u32) -> Outcome {
+    if n < ROW || count > 1 {
+        return Outcome::None;
+    }
+    let k = n - if n >= END_ROW { END_ROW } else { ROW };
+    painted_row(v, k).map_or(Outcome::None, Outcome::CloseSession)
+}
+
 pub(crate) fn click(v: &mut SessionList, n: usize, _p: Point, _mods: KeyModifiers, count: u32) -> Outcome {
     match n {
         CLOSE => Outcome::Close,
         TILES => Outcome::Tiles,
+        FULL_WIDTH => Outcome::FullWidth,
         NEW => Outcome::New,
         OPEN => v.open(),
+        CLEAR => {
+            v.query.clear();
+            v.settle();
+            Outcome::None
+        }
         n if (FILTER..FILTER + Filter::EVERY.len()).contains(&n) => {
             v.set_filter(Filter::EVERY[n - FILTER]);
             Outcome::None
         }
+        n if n >= END_ROW => middle(v, n, count),
         n if n >= ROW => {
-            let Some(pane) = v.view().get(n - ROW).map(|e| e.pane) else { return Outcome::None };
-            // a double click opens whichever row it lands on
+            let Some(pane) = painted_row(v, n - ROW) else { return Outcome::None };
             if count >= 2 {
                 v.sel = Some(pane);
             }
@@ -97,263 +114,386 @@ fn state_mark(ui: &mut Ui, c: Point, state: State) {
     }
 }
 
-/// A session's mark: the one the app gave for it, else its agent's.
-fn mark_of(marks: &[(PaneId, Mark)], e: &Entry, ui: &Ui) -> Mark {
-    if let Some((_, m)) = marks.iter().find(|(id, _)| *id == e.pane) {
-        return *m;
+type Marks = (PaneId, Mark, Look);
+
+fn marks_for(marks: &[Marks], e: &Entry) -> (Mark, Look) {
+    if let Some((_, agent, project)) = marks.iter().find(|(id, ..)| *id == e.pane) {
+        return (*agent, *project);
     }
-    if e.orchestrator {
-        return Mark::Glyph("\u{F04CE}", Some(ui.t.gold));
-    }
-    match e.harness {
-        Some(h) => brand::harness(h),
-        None => Mark::Glyph("\u{F018D}", None),
+    (e.harness.map_or(Mark::Glyph("\u{F018D}", None), brand::harness), Look::Letter)
+}
+
+fn project_tile(ui: &mut Ui, r: Rect, e: &Entry, look: Look) {
+    if e.project_key == crate::panes::term::ORCHESTRATOR_KEY {
+        ui.round(r, r.w * 0.27, ui.t.gold.with_alpha(0.12));
+        ui.icon(r, "\u{F04CE}", r.w * 0.65, ui.t.gold);
+    } else {
+        project_icon(ui, r, &e.project_name, ui.t.project(&e.project_key, ui.theme), look);
     }
 }
 
-fn project_color(ui: &Ui, e: &Entry) -> Color {
-    if e.orchestrator { ui.t.gold } else { ui.t.project(&e.project_key, ui.theme) }
-}
-
-/// Draw the list over `area` (the body). `marks`: each session's mark, as its tab shows it.
-pub(crate) fn draw(v: &mut SessionList, ui: &mut Ui, area: Rect, marks: &[(PaneId, Mark)], focused: bool) -> bool {
+fn heading(ui: &mut Ui, head: Rect, many: bool) {
     let t = ui.t;
-    ui.sheet(area, radius::OVERLAY, t.surface, t.hairline);
-    ui.block(area);
-    let pad = if area.w < 520.0 { 14.0 } else { PAD };
-    let inner = area.inset(pad);
-    if inner.w < 120.0 || inner.h < 140.0 {
-        return true;
-    }
-
-    // the heading, how many run, and on the right every session tiled, a new one and close
-    let head = Rect::new(inner.x, inner.y, inner.w, HEAD_H);
-    let title = ui.line("All sessions", Style::new(20.0, weight::SEMIBOLD, t.text), None);
-    ui.draw(&title, Point::new(head.x, head.y + (head.h - title.h) / 2.0));
-    let running = format!("{} running", v.entries.len());
-    let rb = ui.line(&running, Style::new(size::SMALL, weight::MEDIUM, t.muted), None);
     let close = Rect::new(head.right() - 32.0, head.y + 2.0, 32.0, 32.0);
     if widgets::icon_button(ui, close, page::I_CLOSE, t.muted, Action::Overlay(CLOSE)) {
-        widgets::tooltip(ui, close, "Close · esc");
+        widgets::tooltip(ui, close, "Back to workspace · Esc");
     }
     let mut right = close.x - 8.0;
-    for (label, kind, target, tip) in [("New session", widgets::Kind::Secondary, NEW, "Start a session"), ("Tile all", widgets::Kind::Ghost, TILES, "Every session side by side · ctrl+t")] {
-        let w = widgets::button_width(ui, label);
-        if right - w < head.x + title.w + rb.w + 40.0 || (target == TILES && v.entries.len() < 2) {
+    for (label, glyph, kind, target, tip) in [
+        ("New session", "\u{F0415}", widgets::Kind::Secondary, NEW, "New session"),
+        ("Tile all", I_GRID, widgets::Kind::Ghost, TILES, "Tile all sessions · Ctrl+T"),
+        ("Full width", I_LIST, widgets::Kind::Ghost, FULL_WIDTH, "Show all sessions in one column"),
+    ] {
+        if matches!(target, TILES | FULL_WIDTH) && !many {
             continue;
         }
-        let b = Rect::new(right - w, head.y + 2.0, w, 32.0);
-        if widgets::button(ui, b, label, kind, Action::Overlay(target)) {
+        let w = widgets::button_width(ui, label);
+        // Leave space for both layout switches, even beside a wide sidebar.
+        let reserve = if many { match target { NEW => 80.0, TILES => 40.0, _ => 0.0 } } else { 0.0 };
+        let compact = right - w < head.x + 142.0 + reserve;
+        if compact && right - 32.0 < head.x + 72.0 { break; }
+        let width = if compact { 32.0 } else { w };
+        let b = Rect::new(right - width, head.y + 2.0, width, 32.0);
+        let action = Action::Overlay(target);
+        let hot = if compact { widgets::icon_button(ui, b, glyph, t.text, action) } else { widgets::button(ui, b, label, kind, action) };
+        if hot {
             widgets::tooltip(ui, b, tip);
         }
         right = b.x - 8.0;
     }
-    if head.x + title.w + 12.0 + rb.w < right {
-        ui.draw(&rb, Point::new(head.x + title.w + 12.0, head.y + (head.h - rb.h) / 2.0 + 3.0));
-    }
+    ui.label_in(Rect { w: right - head.x, ..head }, "All sessions", Style::new(20.0, weight::SEMIBOLD, t.text), Align::Left);
+}
 
-    // the filters with how many each holds, and the search
-    let bar = Rect::new(inner.x, head.bottom() + 14.0, inner.w, page::FIELD_H);
-    let labels: Vec<String> = Filter::EVERY.iter().map(|f| format!("{}  {}", f.label(), v.count(*f))).collect();
-    let segs: Vec<page::Seg> = Filter::EVERY
-        .iter()
-        .zip(&labels)
-        .map(|(f, label)| {
-            let mut seg = page::Seg::new(label);
-            if *f == Filter::NeedsYou && v.count(*f) > 0 {
-                seg.ink = Some(t.warn);
+/// Keep search available even when it needs a line of its own.
+fn toolbar(v: &SessionList, ui: &mut Ui, bar: Rect, focused: bool) -> f32 {
+    let t = ui.t;
+    let style = Style::new(size::BODY, weight::SEMIBOLD, t.text);
+    let small = Style::new(size::SMALL, weight::MEDIUM, t.muted);
+    let tabs = Filter::EVERY.map(|f| {
+        let count = v.count(f).to_string();
+        let width = ui.measure(f.label(), style).ceil();
+        let number = ui.measure(&count, small).ceil().max(9.0);
+        (f, width, count, number)
+    });
+    let words = tabs.iter().map(|(_, w, ..)| w).sum::<f32>();
+    let counts = tabs.iter().map(|(.., w)| w + 6.0).sum::<f32>();
+    let full = words + counts + 4.0 * 24.0;
+    let stacked = bar.w < full + 208.0;
+    let field_w = if stacked { bar.w } else { (bar.w - full - 32.0).min(300.0) };
+    let field = Rect::new(bar.right() - field_w, bar.y, field_w, page::FIELD_H);
+    let clear = !v.query.is_empty();
+    let input = Rect { w: field.w - if clear { 34.0 } else { 0.0 }, ..field };
+    page::input(ui, input, page::I_SEARCH, &v.query, "Search sessions", true, focused, false, Action::Overlay(FIELD));
+    if clear {
+        let r = Rect::new(field.right() - 30.0, field.y + 1.0, 30.0, 30.0);
+        if widgets::icon_button(ui, r, page::I_CLOSE, t.muted, Action::Overlay(CLEAR)) {
+            widgets::tooltip(ui, r, "Clear search · Esc");
+        }
+    }
+    let y = if stacked { field.bottom() + 4.0 } else { bar.y };
+    let show_counts = bar.w >= words + counts + 4.0 * 12.0;
+    let compact = bar.w < words + 4.0 * 10.0;
+    let gap = ((bar.w - words - if show_counts { counts } else { 0.0 }) / 4.0).clamp(0.0, 24.0);
+    let mut x = bar.x;
+    let bottom = y + 42.0;
+    ui.hline(bar.x, bottom, bar.w, t.hairline);
+    for (i, (f, width, count, number)) in tabs.iter().enumerate() {
+        let on = v.filter == *f;
+        let w = if compact { bar.w / 5.0 } else if show_counts { width + number + 6.0 } else { *width };
+        let r = Rect::new(x, y, w, 36.0);
+        let hit = Rect::new(x - gap * 0.3, y, w + gap * 0.6, 42.0);
+        let hot = ui.hover_amount(("session-filter", i), hit);
+        let ink = if on { t.text } else { t.muted.mix(t.text, hot) };
+        let counter = if *f == Filter::NeedsYou && count != "0" { t.warn } else { t.muted };
+        if compact && i > 0 {
+            let state = [State::NeedsYou, State::Working, State::Done, State::Idle][i - 1];
+            state_mark(ui, r.center(), state);
+        } else {
+            ui.label_in(r, f.label(), style.color(ink), if compact { Align::Center } else { Align::Left });
+            if show_counts {
+                ui.label_in(r, count, small.color(counter), Align::Right);
             }
-            seg
-        })
-        .collect();
-    let chosen = Filter::EVERY.iter().position(|f| *f == v.filter);
-    let seg_w = page::segmented(ui, Point::new(bar.x, bar.y), bar.h, &segs, chosen, size::SMALL, "sessions-filter", |i| Action::Overlay(FILTER + i));
-    let field_w = (bar.w - seg_w - 16.0).min(300.0);
-    if field_w >= 130.0 {
-        page::input(ui, Rect::new(bar.right() - field_w, bar.y, field_w, bar.h), page::I_SEARCH, &v.query, "Search sessions", true, focused, false, Action::Overlay(FIELD));
+        }
+        if on {
+            ui.round(Rect::new(x, bottom - 2.0, w, 2.5), 1.25, t.accent);
+        }
+        if !show_counts && hot > 0.5 {
+            widgets::tooltip(ui, r, &format!("{} · {count}", f.label()));
+        }
+        ui.hit(hit, Action::Overlay(FILTER + i));
+        x += w + gap;
     }
+    bottom
+}
 
-    // the keys along the bottom
-    let footer = Rect::new(inner.x, inner.bottom() - page::FOOTER_H + 8.0, inner.w, page::FOOTER_H - 8.0);
-    let first = page::hints(ui, footer, &[("⏎", "open"), ("↑↓", "move"), ("tab", "filter"), ("type", "search"), ("esc", "close")]);
-    if first.w > 0.0 {
-        ui.hit(first, Action::Overlay(OPEN));
+pub(crate) fn draw(v: &mut SessionList, ui: &mut Ui, area: Rect, marks: &[Marks], focused: bool) -> bool {
+    let t = ui.t;
+    ui.sheet(area, radius::OVERLAY, t.surface, t.hairline);
+    ui.block(area);
+    v.painted.clear();
+    let pad = if area.w < 520.0 || area.h < 440.0 { 12.0 } else { PAD };
+    let mut inner = area.inset(pad);
+    if inner.w < 120.0 || inner.h < 140.0 {
+        return true;
     }
-
-    // the sessions, and the picked one in full beside them
-    let main = Rect::new(inner.x, bar.bottom() + 14.0, inner.w, (footer.y - 8.0 - bar.bottom() - 14.0).max(0.0));
-    let view: Vec<Entry> = v.view().into_iter().cloned().collect();
-    let picked = v.selected().cloned();
-    let preview_w = if area.w >= PREVIEW_MIN && picked.is_some() { (main.w * 0.34).clamp(280.0, 400.0) } else { 0.0 };
-    let list = Rect::new(main.x, main.y, main.w - if preview_w > 0.0 { preview_w + 16.0 } else { 0.0 }, main.h);
-    ui.hit_with(list, Action::Overlay(AREA), Cursor::Default);
-    v.set_rows((((list.h - COLUMNS_H) / ROW_H).floor() as usize).saturating_sub(1));
+    if inner.w > 1540.0 {
+        inner.x += ((inner.w - 1540.0) / 2.0).round();
+        inner.w = 1540.0;
+    }
+    let head = Rect { h: HEAD_H, ..inner };
+    heading(ui, head, v.entries.len() > 1);
+    let top = toolbar(v, ui, Rect { y: head.bottom() + 12.0, ..inner }, focused);
+    let footer_h = if inner.h >= 302.0 { page::FOOTER_H } else { 0.0 };
+    let main = Rect::new(inner.x, top, inner.w, (inner.bottom() - footer_h - top).max(0.0));
+    if footer_h > 0.0 {
+        let footer = Rect::new(inner.x, main.bottom() + 8.0, inner.w, footer_h - 8.0);
+        ui.hline(inner.x, main.bottom(), inner.w, t.hairline);
+        let esc = if v.query.is_empty() { "back" } else { "clear search" };
+        let first = page::hints(ui, footer, &[("⏎", "open"), ("↑↓", "move"), ("del", "close session"), ("tab", "filter"), ("esc", esc)]);
+        if first.w > 0.0 {
+            ui.hit(first, Action::Overlay(OPEN));
+        }
+    }
+    let columns = if main.h >= 2.0 * ROW_H + COLUMNS_H { COLUMNS_H } else { 0.0 };
+    v.set_rows(((main.h - columns) / ROW_H).floor() as usize);
+    let view = v.view();
     if view.is_empty() {
-        let msg = empty_words(v);
-        ui.label(Point::new(list.x + 12.0, list.y + 14.0), msg, Style::new(size::BODY, weight::REGULAR, t.muted));
-    } else {
-        draw_rows(v, ui, list, &view, marks);
+        let msg = Rect { h: main.h.min(150.0), ..main };
+        ui.label_in(msg, empty_words(v), Style::new(size::BODY, weight::MEDIUM, t.muted), Align::Center);
+        return true;
     }
-    if let Some(e) = picked.filter(|_| preview_w > 0.0) {
-        let mark = mark_of(marks, &e, ui);
-        draw_preview(ui, Rect::new(list.right() + 16.0, main.y, preview_w, main.h), &e, mark);
+    let sel = view.iter().position(|e| Some(e.pane) == v.sel);
+    let mut list = main;
+    if let Some(k) = sel.filter(|_| main.w >= PREVIEW_MIN && main.h >= 260.0) {
+        let w = (main.w * 0.3).clamp(306.0, 410.0).round();
+        let preview = Rect::new(main.right() - w, top, w, main.h);
+        list.w -= w + 16.0;
+        draw_preview(ui, preview, view[k], marks_for(marks, view[k]), k);
     }
+    ui.hit_with(list, Action::Overlay(AREA), Cursor::Default);
+    draw_rows(ui, list, columns, &view, sel, marks);
+    v.painted = view.iter().map(|e| e.pane).collect();
     true
 }
 
-/// The column names, then the rows: mark, name, where it runs and what it's about; its state; when it last did
-/// anything.
-fn draw_rows(v: &SessionList, ui: &mut Ui, list: Rect, view: &[Entry], marks: &[(PaneId, Mark)]) {
-    let t = ui.t;
-    let narrow = list.w < 460.0;
-    let state_w = if narrow { 30.0 } else { STATE_W };
-    let updated_w = if list.w < 340.0 { 0.0 } else { UPDATED_W };
-    let right = list.right() - 12.0;
-    let state_x = right - updated_w - state_w;
-    // the column names
-    let cs = Style::new(size::CAPTION, weight::SEMIBOLD, t.faint);
-    let cy = list.y + (COLUMNS_H - 15.0) / 2.0 - 2.0;
-    ui.label(Point::new(list.x + page::TEXT_X + 4.0, cy), "Session", cs);
-    if !narrow {
-        ui.label(Point::new(state_x, cy), "Status", cs);
+/// The title can already be the login and model. Avoid printing them twice.
+fn agent_label(e: &Entry) -> &str {
+    if e.who == e.title {
+        return "";
     }
-    if updated_w > 0.0 {
-        ui.label_in(Rect::new(right - updated_w, cy, updated_w, 15.0), "Updated", cs, Align::Right);
-    }
-    ui.hline(list.x, list.y + COLUMNS_H - 4.0, list.w, t.hairline);
+    e.who.strip_suffix(&e.title).and_then(|s| s.strip_suffix(" · ")).unwrap_or(&e.who)
+}
 
-    let rows = Rect::new(list.x, list.y + COLUMNS_H, list.w, (list.h - COLUMNS_H).max(0.0));
+/// Columns shared by the list heading, the results and collapsed workspace rows.
+struct Columns {
+    separate: bool,
+    project_w: f32,
+    state_w: f32,
+    age_w: f32,
+    right: f32,
+    state_x: f32,
+    left: f32,
+    session_x: f32,
+}
+
+fn columns_for(list: Rect) -> Columns {
+    let separate = list.w >= 620.0;
+    let project_w = if separate { (list.w * 0.24).clamp(154.0, 220.0).round() } else { 0.0 };
+    let state_w = if list.w >= 456.0 { STATE_W } else { 28.0 };
+    let age_w = if list.w >= 352.0 { UPDATED_W } else { 0.0 };
+    let right = list.right() - 50.0;
+    let state_x = right - age_w - state_w;
+    let left = list.x + 14.0;
+    let session_x = left + project_w;
+    Columns { separate, project_w, state_w, age_w, right, state_x, left, session_x }
+}
+
+pub(crate) fn row_contents(ui: &mut Ui, rr: Rect, e: &Entry, (agent, project): (Mark, Look)) {
+    let t = ui.t;
+    let Columns { separate, project_w, state_w, age_w, right, state_x, left, session_x } = columns_for(rr);
+    let mid = rr.center().y;
+    let small = Style::new(size::SMALL, weight::REGULAR, t.muted);
+    let name = Style::new(size::TITLE, weight::SEMIBOLD, t.text);
+    project_tile(ui, Rect::new(left, mid - 16.0, 32.0, 32.0), e, project);
+    if separate {
+        let x = left + 43.0;
+        let w = project_w - 57.0;
+        let y = if e.branch.is_some() { mid - 20.0 } else { mid - 10.0 };
+        ui.label_in(Rect::new(x, y, w, 20.0), &e.project_name, Style::new(size::BODY, weight::MEDIUM, t.text), Align::Left);
+        if let Some(branch) = &e.branch {
+            ui.icon(Rect::new(x, mid + 1.0, 13.0, 18.0), I_BRANCH, 13.0, t.faint);
+            ui.label_in(Rect::new(x + 17.0, mid + 1.0, w - 17.0, 18.0), branch, small, Align::Left);
+        }
+        ui.mark(agent, Rect::new(session_x, mid - 19.0, 16.0, 18.0), 16.0, None);
+    }
+    let x = session_x + if separate { 24.0 } else { 43.0 };
+    let w = (state_x - 12.0 - x).max(1.0);
+    let title = ui.label_in(Rect::new(x, mid - 21.0, w, 21.0), &e.title, name, Align::Left);
+    if e.current && title.w + 66.0 <= w {
+        ui.label_in(Rect::new(x + title.w + 10.0, mid - 20.0, 56.0, 20.0), "Current", small, Align::Left);
+    }
+    let detail = e.summary.as_ref().map(|(_, text)| text.as_str()).or(e.prompt.as_deref())
+        .unwrap_or_else(|| agent_label(e));
+    let detail = if detail.is_empty() { &e.cwd } else { detail };
+    let line = Rect::new(x, mid + 1.0, w, 19.0);
+    if separate {
+        let ink = if e.state == State::NeedsYou { t.muted.mix(t.warn, 0.55) } else { t.muted };
+        ui.label_in(line, detail, small.color(ink), Align::Left);
+    } else {
+        let text = format!("{}  ·  {detail}", e.project_name);
+        ui.label_in(line, &text, small, Align::Left);
+    }
+    let status = Rect::new(state_x, mid - 12.0, state_w, 24.0);
+    state_mark(ui, Point::new(state_x + 8.0, mid), e.state);
+    if state_w == STATE_W {
+        ui.label_in(Rect::new(state_x + 21.0, rr.y, state_w - 22.0, rr.h), e.state.label(),
+            small.weight(weight::SEMIBOLD).color(state_color(ui, e.state)), Align::Left);
+    } else if ui.hovered(status) {
+        widgets::tooltip(ui, status, e.state.label());
+    }
+    if age_w > 0.0 {
+        ui.label_in(Rect::new(right - age_w, rr.y, age_w, rr.h), &ago(e.updated_secs), small, Align::Right);
+    }
+}
+
+fn draw_rows(ui: &mut Ui, list: Rect, columns: f32, view: &[&Entry], sel: Option<usize>, marks: &[Marks]) {
+    let t = ui.t;
+    let Columns { separate, project_w, state_w, age_w, right, state_x, left, session_x } = columns_for(list);
+    if columns > 0.0 {
+        let cs = Style::new(size::SMALL, weight::MEDIUM, t.muted);
+        let header = |x, w| Rect::new(x, list.y, w, columns);
+        if separate {
+            ui.label_in(header(left, project_w), "Project", cs, Align::Left);
+        }
+        ui.label_in(header(session_x, state_x - session_x), "Session", cs, Align::Left);
+        if state_w == STATE_W {
+            ui.label_in(header(state_x, state_w), "Status", cs, Align::Left);
+        }
+        if age_w > 0.0 {
+            ui.label_in(header(right - age_w, age_w), "Updated", cs, Align::Right);
+        }
+        ui.hline(list.x, list.y + columns, list.w, t.hairline);
+    }
+    let rows = Rect::new(list.x, list.y + columns, list.w, list.h - columns);
     let content = view.len() as f32 * ROW_H;
-    let sel = v.index();
     let off = page::scroll(ui, "sessions", sel.map(|i| (i as f32 * ROW_H, ROW_H)), content, rows.h);
-    let first = (off / ROW_H).floor().max(0.0) as usize;
-    let last = (((off + rows.h) / ROW_H).ceil() as usize + 1).min(view.len());
+    let first = (off / ROW_H).floor() as usize;
+    let last = ((off + rows.h) / ROW_H).ceil() as usize;
     ui.clip(rows, 0.0);
-    for (k, e) in view.iter().enumerate().take(last).skip(first) {
+    for (k, &e) in view.iter().enumerate().take(last).skip(first) {
         let rr = Rect::new(rows.x, rows.y + k as f32 * ROW_H - off, rows.w, ROW_H);
         let fill = Rect::new(rr.x, rr.y + 2.0, rr.w, rr.h - 4.0);
+        let mid = rr.center().y;
         let on = sel == Some(k);
-        let hot = ui.hover_amount(("sessions-row", e.pane), fill);
+        let hot = ui.hover_amount(("sessions-row", e.pane), rr);
         if on {
             ui.round(fill, radius::CONTROL + 2.0, t.selected);
+            ui.round(Rect::new(rr.x, mid - 15.0, 3.0, 30.0), 1.5, t.accent);
         } else if hot > 0.0 {
             ui.round(fill, radius::CONTROL + 2.0, t.hover.fade(hot));
         }
         ui.hit(rr, Action::Overlay(ROW + k));
-        let mid = rr.y + rr.h / 2.0;
-        ui.mark(mark_of(marks, e, ui), Rect::new(rr.x + 14.0, rr.y, 20.0, rr.h), 18.0, None);
-
-        // right to left: when it last did anything, then its state
-        let color = state_color(ui, e.state);
-        if updated_w > 0.0 {
-            let st = Style::new(size::SMALL, weight::REGULAR, t.faint);
-            ui.label_in(Rect::new(right - updated_w, rr.y, updated_w, rr.h), &ago(e.updated_secs), st, Align::Right);
+        row_contents(ui, rr, e, marks_for(marks, e));
+        let close = Rect::new(rr.right() - 38.0, mid - 15.0, 30.0, 30.0);
+        let hover = ui.hover_amount(("sessions-close", e.pane), close);
+        ui.round(close, radius::CONTROL, t.danger.with_alpha(0.12 * hover));
+        ui.icon(close, page::I_CLOSE, size::SMALL + 2.0 * hover, t.faint.mix(t.muted, hot).mix(t.danger, hover));
+        ui.hit(close, Action::Overlay(END_ROW + k));
+        if hover > 0.5 {
+            widgets::tooltip(ui, close, "Close session");
         }
-        state_mark(ui, Point::new(state_x + 8.0, mid), e.state);
-        if !narrow {
-            let st = Style::new(size::SMALL, if e.state == State::Idle { weight::MEDIUM } else { weight::SEMIBOLD }, color);
-            ui.label_in(Rect::new(state_x + 24.0, rr.y, state_w - 28.0, rr.h), e.state.label(), st, Align::Left);
-        }
-
-        // its name; under it where it runs, who runs it and what its state is about
-        let tx = rr.x + page::TEXT_X + 4.0;
-        let room = (state_x - 14.0 - tx).max(20.0);
-        let mut name = vec![(e.title.clone(), Style::new(size::BODY + 1.0, weight::SEMIBOLD, t.text))];
-        if e.current {
-            name.push(("   you were here".to_string(), Style::new(size::CAPTION, weight::MEDIUM, t.faint)));
-        }
-        let nb = ui.rich(&name, size::BODY + 1.0, Some(room), false, Some(1));
-        let small = Style::new(size::SMALL, weight::REGULAR, t.muted);
-        let mut under = vec![(e.project_name.clone(), small.weight(weight::SEMIBOLD).color(project_color(ui, e))), (format!("  ·  {}", e.who), small)];
-        if let Some((_, text)) = &e.summary {
-            let ink = if e.state == State::NeedsYou { t.text.mix(t.warn, 0.55) } else { t.muted.mix(t.faint, 0.4) };
-            under.push((format!("  ·  {text}"), small.color(ink)));
-        }
-        let ub = ui.rich(&under, size::SMALL, Some(room), false, Some(1));
-        let top = (mid - (nb.h + 3.0 + ub.h) / 2.0).round();
-        ui.draw(&nb, Point::new(tx, top));
-        ui.draw(&ub, Point::new(tx, top + nb.h + 3.0));
     }
     ui.unclip();
     let vis = 0.5 + 0.5 * ui.hover_amount("sessions-bar", rows);
     widgets::scrollbar(ui, rows, content, rows.h, off, vis);
 }
 
-/// The picked session in full: its name and where it runs, its state, what that's about, the prompt you sent, a
-/// few facts, and the button that opens it.
-fn draw_preview(ui: &mut Ui, r: Rect, e: &Entry, mark: Mark) {
+/// Details for the selected session. Put the actions near the information they
+/// affect and reserve space for them even when the window is short.
+fn draw_preview(ui: &mut Ui, r: Rect, e: &Entry, (agent, project): (Mark, Look), index: usize) {
     let t = ui.t;
-    ui.panel(r, radius::OVERLAY, t.control, t.stroke);
-    let pad = 16.0;
-    let x = r.x + pad;
-    let w = r.w - 2.0 * pad;
-    // the button, at the bottom
-    let button = Rect::new(x, r.bottom() - pad - 36.0, w, 36.0);
-    page::main_button(ui, button, "Open session", t.accent, t.on_accent, true, "sessions-open", Action::Overlay(OPEN));
-    ui.clip(Rect::new(r.x, r.y, r.w, (button.y - 8.0 - r.y).max(0.0)), 0.0);
-
-    let mut y = r.y + pad;
-    ui.mark(mark, Rect::new(x, y + 1.0, 22.0, 22.0), 20.0, None);
-    let title = ui.para(&e.title, Style::new(size::HEADING, weight::SEMIBOLD, t.text), w - 32.0, Some(2));
-    ui.draw(&title, Point::new(x + 32.0, y));
-    y += title.h.max(22.0) + 4.0;
-    let small = Style::new(size::SMALL, weight::REGULAR, t.muted);
-    let meta = vec![(e.project_name.clone(), small.weight(weight::SEMIBOLD).color(project_color(ui, e))), (format!("  ·  {}", e.who), small)];
-    let mb = ui.rich(&meta, size::SMALL, Some(w - 32.0), false, Some(1));
-    ui.draw(&mb, Point::new(x + 32.0, y));
-    y += mb.h + 14.0;
-
-    // its state, and when it last did anything
+    let small = Style::new(size::SMALL, weight::MEDIUM, t.muted);
+    let body = Style::new(size::BODY, weight::REGULAR, t.text);
     let color = state_color(ui, e.state);
-    let label = format!("{}  ·  {}", e.state.label(), ago(e.updated_secs));
-    let st = Style::new(size::SMALL, weight::SEMIBOLD, color);
-    let lw = ui.measure(&label, st).min(w - 36.0);
-    let pill = Rect::new(x, y, lw + 36.0, 26.0);
-    ui.round(pill, 13.0, color.with_alpha(if t.light { 0.12 } else { 0.16 }));
-    state_mark(ui, Point::new(pill.x + 14.0, pill.y + 13.0), e.state);
-    ui.label_in(Rect::new(pill.x + 26.0, pill.y, lw + 2.0, pill.h), &label, st, Align::Left);
-    y = pill.bottom() + 14.0;
+    let x = r.x + 22.0;
+    let w = r.w - 26.0;
+    let mut y = r.y + 21.0;
+    let limit = r.bottom() - 56.0;
+    ui.vline(r.x, r.y, r.h, t.hairline);
+    ui.clip(Rect { h: limit - r.y, ..r }, 0.0);
 
-    // what its state is about, then the prompt you sent (when that isn't it already)
-    let mut quotes: Vec<(&str, &str, usize)> = vec![];
-    if let Some((what, text)) = &e.summary {
-        quotes.push((what, text, 7));
+    project_tile(ui, Rect::new(x, y, 38.0, 38.0), e, project);
+    ui.label_in(Rect::new(x + 50.0, y - 2.0, w - 50.0, 21.0), &e.project_name, body.weight(weight::SEMIBOLD), Align::Left);
+    state_mark(ui, Point::new(x + 57.0, y + 30.0), e.state);
+    let state = format!("{}  ·  {}", e.state.label(), ago(e.updated_secs));
+    ui.label_in(Rect::new(x + 69.0, y + 20.0, w - 69.0, 20.0), &state, small.color(color), Align::Left);
+    y += 57.0;
+    let title = ui.para(&e.title, Style::new(18.0, weight::SEMIBOLD, t.text), w, Some(2));
+    ui.draw(&title, Point::new(x, y));
+    y += title.h + 5.0;
+    let who = agent_label(e);
+    if !who.is_empty() {
+        ui.mark(agent, Rect::new(x, y, 16.0, 20.0), 16.0, None);
+        ui.label_in(Rect::new(x + 23.0, y, w - 23.0, 20.0), who, small, Align::Left);
+        y += 20.0;
     }
-    if let Some(p) = e.prompt.as_deref().filter(|_| !matches!(e.summary.as_ref().map(|s| s.0), Some("Working on" | "You asked"))) {
-        quotes.push(("You asked", p, 4));
+    y += 18.0;
+    let summary = e.summary.as_ref().map(|(label, text)| (*label, text.as_str()));
+    let prompt = e.prompt.as_deref().filter(|p| Some(*p) != summary.map(|(_, text)| text));
+    for (what, text) in [summary, prompt.map(|p| ("You asked", p))].into_iter().flatten() {
+        let lines = ((limit - y - 28.0) / 19.0).floor() as usize;
+        if lines == 0 {
+            break;
+        }
+        let ink = if what == "Waiting for you" { color } else { t.muted };
+        ui.label(Point::new(x, y), what, small.weight(weight::SEMIBOLD).color(ink));
+        let quote = ui.para(text, body.color(t.text.mix(t.muted, 0.15)), w, Some(lines.min(6)));
+        ui.draw(&quote, Point::new(x, y + 22.0));
+        y += quote.h + 42.0;
     }
-    for (what, text, lines) in quotes {
-        let body = ui.para(text, Style::new(size::BODY, weight::REGULAR, t.text.mix(t.muted, 0.15)), w - 24.0, Some(lines));
-        let h = 12.0 + 15.0 + 6.0 + body.h + 12.0;
-        let q = Rect::new(x, y, w, h);
-        ui.panel(q, radius::CONTROL + 2.0, t.surface, t.hairline);
-        ui.label(Point::new(q.x + 12.0, q.y + 12.0), what, Style::new(size::CAPTION, weight::SEMIBOLD, if what == "Waiting for you" { color } else { t.faint }));
-        ui.draw(&body, Point::new(q.x + 12.0, q.y + 12.0 + 15.0 + 6.0));
-        y = q.bottom() + 10.0;
-    }
-    y += 4.0;
 
-    // a few facts
-    let mut facts: Vec<(&str, String)> = vec![(I_FOLDER, e.cwd.clone())];
+    let mut facts = vec![(I_FOLDER, e.cwd.clone())];
     if let Some(b) = &e.branch {
         facts.push((I_BRANCH, b.clone()));
     }
-    facts.push((I_CLOCK, format!("open for {}", match crate::util::short_dur(e.open_secs) {
-        now if now == "now" => "a moment".to_string(),
-        other => other,
-    })));
-    if e.background != (0, 0) {
+    let duration = crate::util::short_dur(e.open_secs);
+    facts.push((I_CLOCK, if duration == "now" { "Just opened".into() } else { format!("Open for {duration}") }));
+    if e.background != (0, 0) && !matches!(summary, Some(("Still running", _))) {
         facts.push((I_TASKS, crate::sidebar::background_words(e.background.0, e.background.1)));
     }
     if e.teammates > 0 {
-        facts.push((I_TEAM, format!("leads a team of {}", e.teammates)));
+        facts.push((I_TEAM, format!("Team of {}", e.teammates)));
+    }
+    if limit - y > 40.0 {
+        ui.hline(x, y, w, t.hairline);
+        y += 13.0;
     }
     for (icon, text) in facts {
-        ui.icon(Rect::new(x, y, 16.0, 20.0), icon, size::BODY, t.faint);
-        ui.label_in(Rect::new(x + 24.0, y, w - 24.0, 20.0), &text, small, Align::Left);
-        y += 22.0;
+        if y + 22.0 > limit {
+            break;
+        }
+        let row = Rect::new(x + 24.0, y, w - 24.0, 22.0);
+        ui.icon(Rect::new(x, y, 16.0, row.h), icon, size::TITLE, t.muted);
+        if icon == I_TASKS && y + 40.0 <= limit {
+            let tasks = ui.para(&text, small, row.w, Some(2));
+            ui.draw(&tasks, Point::new(row.x, y + 3.0));
+            y += tasks.h + 10.0;
+        } else {
+            ui.label_in(row, &text, small, Align::Left);
+            if ui.hovered(row) && ui.measure(&text, small) > row.w {
+                widgets::tooltip(ui, row, &text);
+            }
+            y += 25.0;
+        }
     }
     ui.unclip();
+
+    let by = (y + 16.0).min(limit + 8.0);
+    let bw = ((w - 10.0) / 2.0).floor();
+    let close = Rect::new(x, by, bw, 36.0);
+    let open = Rect::new(x + bw + 10.0, by, bw, 36.0);
+    widgets::button(ui, close, "Close session", widgets::Kind::Secondary, Action::Overlay(END_ROW + index));
+    widgets::button(ui, open, "Open session", widgets::Kind::Primary, Action::Overlay(OPEN));
 }
 
 /// The way back to the list, before a session's tabs: an arrow that says where it goes.
@@ -387,7 +527,7 @@ mod tests {
         });
         let t = targets(&hits);
         assert!((0..5).all(|k| t.contains(&(ROW + k))), "every session: {t:?}");
-        assert!([CLOSE, TILES, NEW, OPEN, FILTER, FILTER + 1, FILTER + 2].iter().all(|n| t.contains(n)), "{t:?}");
+        assert!([CLOSE, TILES, FULL_WIDTH, NEW, OPEN, FILTER, FILTER + 1, FILTER + 2].iter().all(|n| t.contains(n)), "{t:?}");
         let p = Point::new(0.0, 0.0);
         // the keys were on the third row: a click on the first picks it, again opens it
         assert_eq!(click(&mut v, ROW, p, KeyModifiers::NONE, 1), Outcome::None);
@@ -400,10 +540,31 @@ mod tests {
         assert_eq!(v.filter, Filter::Working);
         assert_eq!(click(&mut v, ROW + 9, p, KeyModifiers::NONE, 1), Outcome::None, "no such row");
         assert_eq!(click(&mut v, TILES, p, KeyModifiers::NONE, 1), Outcome::Tiles);
+        assert_eq!(click(&mut v, FULL_WIDTH, p, KeyModifiers::NONE, 1), Outcome::FullWidth);
         assert_eq!(click(&mut v, NEW, p, KeyModifiers::NONE, 1), Outcome::New);
         assert_eq!(click(&mut v, CLOSE, p, KeyModifiers::NONE, 1), Outcome::Close);
         wheel(&mut v, None, true);
         assert_eq!(v.sel, Some(3), "the wheel moves the keys a row");
+    }
+
+    #[test]
+    fn close_targets_the_painted_pane_even_if_rows_move() {
+        let mut v = list();
+        let (_, hits) = with_ui("graphite", 1440.0, 900.0, |ui| {
+            draw(&mut v, ui, ui.screen, &[], true);
+        });
+        let t = targets(&hits);
+        assert!((0..5).all(|k| t.contains(&(END_ROW + k))));
+        assert_eq!(t.iter().filter(|n| **n == END_ROW + 2).count(), 2, "row and preview");
+        let close = |v: &mut SessionList, count| click(v, END_ROW, Point::new(0.0, 0.0), KeyModifiers::NONE, count);
+        v.entries.swap(0, 1);
+        assert_eq!(close(&mut v, 1), Outcome::CloseSession(1));
+        assert_eq!(v.sel, Some(3), "closing another row leaves the selection alone");
+        assert_eq!(close(&mut v, 2), Outcome::None);
+        assert_eq!(middle(&v, ROW + 1, 1), Outcome::CloseSession(2));
+        v.set_filter(Filter::Working);
+        assert_eq!(close(&mut v, 1), Outcome::None, "ignore a stale target");
+        assert_eq!(middle(&v, FILTER, 1), Outcome::None);
     }
 
     #[test]
@@ -415,6 +576,8 @@ mod tests {
         });
         let t = targets(&hits);
         assert!(t.contains(&(ROW + 2)), "the picked row is in view, without the preview: {t:?}");
+        assert!(t.contains(&TILES) && t.contains(&FULL_WIDTH));
+        assert!(t.contains(&(END_ROW + 2)) && t.contains(&FIELD) && t.contains(&(FILTER + 4)));
         v.paste("nothing like this");
         let (_, hits) = with_ui("paper", 1200.0, 700.0, |ui| {
             let r = ui.screen;
@@ -422,5 +585,8 @@ mod tests {
         });
         let t = targets(&hits);
         assert!(!t.iter().any(|n| *n >= ROW) && t.contains(&CLOSE), "{t:?}");
+        assert!(t.contains(&CLEAR));
+        click(&mut v, CLEAR, Point::new(0.0, 0.0), KeyModifiers::NONE, 1);
+        assert!(v.query.is_empty() && v.sel.is_some());
     }
 }

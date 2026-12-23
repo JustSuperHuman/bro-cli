@@ -19,6 +19,42 @@ const SKILL_FILES: [&str; 1] = ["SKILL.md"];
 /// The control API JustWatch serves (its port is `web.port` in its config; 6767 by default).
 pub const API: &str = "http://localhost:6767";
 
+/// Optional, per-machine mapping in ~/.bro/telegram.toml. Only group aliases
+/// cross the process boundary. JustWatch owns the chat IDs and credentials.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelegramRoutes {
+    fallback: Option<String>,
+    groups: std::collections::BTreeMap<String, Vec<PathBuf>>,
+}
+
+pub(crate) fn telegram_group(cwd: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(crate::paths::bro_dir().join("telegram.toml")).ok()?;
+    let routes: TelegramRoutes = toml::from_str(&raw).ok()?;
+    let valid = |id: &str| !id.is_empty() && id.len() <= 64 && !id.eq_ignore_ascii_case("all")
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    let mut roots = std::collections::HashMap::new();
+    for (id, paths) in &routes.groups {
+        if !valid(id) { return None; }
+        for path in paths {
+            if !path.is_absolute() { return None; }
+            if let Some(previous) = roots.insert(crate::util::path_key(path), id)
+                && previous != id
+            {
+                return None;
+            }
+        }
+    }
+    // Walk whole path components, nearest root first. A sibling called
+    // "app-old" must never inherit "app" just because it shares a prefix.
+    for path in crate::util::normalize_path(cwd).ancestors() {
+        if let Some(group) = roots.get(&crate::util::path_key(path)) {
+            return Some((*group).clone());
+        }
+    }
+    routes.fallback.filter(|id| valid(id))
+}
+
 /// `[justwatch]` in `~/.bro/v2.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

@@ -174,7 +174,7 @@ pub fn of_computer(computer: &Value, service: Option<&str>, now_ms: i64, own_ver
             "access turned off",
             vec![
                 format!("On {name}, open Bro's Settings → Remote Control → JustConnect and check the access switches."),
-                "Or run `bro computers enable` in a terminal there. Nothing is reinstalled: access comes back at once.".into(),
+                "For system access, run `bro computers enable` there. Bro reuses an existing link.".into(),
             ],
         );
         return d;
@@ -186,8 +186,8 @@ pub fn of_computer(computer: &Value, service: Option<&str>, now_ms: i64, own_ver
             format!("{name} hasn't finished setting up."),
             "set-up not finished",
             vec![
-                format!("On {name}, run `bro computers enable` and approve the administrator prompt. The install takes about a minute."),
-                "If the prompt was declined, running it again asks once more.".into(),
+                format!("On {name}, open Settings → Remote Control → JustConnect and turn on System desktop and commands."),
+                "Bro checks for an existing agent. If it needs approval, save the file from your RMM administrator where Settings shows. Otherwise follow the installation prompt.".into(),
             ],
         );
         return d;

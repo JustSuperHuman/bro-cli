@@ -488,8 +488,8 @@ pub fn detect() -> Status {
     let dirs = search_dirs();
     let mut status = Status::new();
     if let Some(found) = crate::justtools::installed() {
-        // switched on is what counts as installed
-        if let Some(paste) = crate::justpaste::supported().then(|| crate::justpaste::status(&found).ok().flatten()).flatten().filter(|p| p.running) {
+        // A previous installer could stop between starting the tray and enabling sign-in.
+        if let Some(paste) = crate::justpaste::supported().then(|| crate::justpaste::status(&found).ok().flatten()).flatten().filter(crate::justpaste::Status::installed) {
             status.insert(Tool::JustPaste, crate::justpaste::describe(&paste).into());
         }
         status.insert(Tool::JustTools, found.version.unwrap_or_else(|| "installed".into()));

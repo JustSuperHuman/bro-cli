@@ -5,7 +5,7 @@
 //! waits on the board for the agent, and **Send changes** tells its session to read it.
 //!
 //! The board is the file `slop/storyboard.json` in the project. A background thread watches it and hands each
-//! new version over ([`Shared`]); every change made here is written by another, so nothing on the UI thread
+//! new version over ([`Shared`]). It also writes changes in order so nothing on the UI thread
 //! touches the disk. The demo's board is a fixture kept in memory.
 //!
 //! This file is the state, the keys and the terminal UI's drawing; `storyboard/gui.rs` draws it in the window.
@@ -25,8 +25,8 @@ use ratatui::style::Modifier;
 use ratatui::text::Span;
 use ratatui::Frame;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// How often the board's file is looked at.
@@ -41,8 +41,8 @@ struct Shared {
     seq: AtomicU64,
     /// why the last write failed
     error: Mutex<Option<String>>,
-    /// the view is gone
-    stop: AtomicBool,
+    /// Edits still waiting to reach disk.
+    pending: AtomicU64,
 }
 
 /// Something you changed, by the scene's id (the agent may have moved scenes about since it was drawn).
@@ -51,6 +51,7 @@ pub(crate) enum Change {
     /// the film's title or treatment (`None`), or a scene's text
     Text(Option<String>, Field, String),
     Approve(String, bool),
+    ApproveAll(Vec<String>),
     Keyframe(String, usize),
     Take(String, usize),
 }
@@ -62,6 +63,15 @@ impl Change {
             Change::Text(None, field, text) => b.set_text(None, *field, text),
             Change::Text(Some(id), field, text) => at(b, id).is_some_and(|i| b.set_text(Some(i), *field, text)),
             Change::Approve(id, on) => at(b, id).is_some_and(|i| b.approve(i, *on)),
+            Change::ApproveAll(ids) => {
+                let mut changed = false;
+                for id in ids {
+                    if let Some(i) = at(b, id).filter(|&i| b.scenes[i].note.is_empty()) {
+                        changed |= b.approve(i, true);
+                    }
+                }
+                changed
+            }
             Change::Keyframe(id, n) => at(b, id).is_some_and(|i| b.pick_keyframe(i, *n)),
             Change::Take(id, n) => at(b, id).is_some_and(|i| b.pick_take(i, *n)),
         }
@@ -89,7 +99,8 @@ pub struct StoryboardView {
     pub slopcannon: bool,
     shared: Arc<Shared>,
     seen: u64,
-    watching: bool,
+    writer: Option<mpsc::Sender<Change>>,
+    send_after_save: bool,
     /// the demo's board lives here and nowhere else
     memory: bool,
     pub board: Option<Board>,
@@ -108,54 +119,93 @@ pub struct StoryboardView {
 impl StoryboardView {
     /// The storyboard of `project`, beside the session with this id.
     pub fn new(project: PathBuf, session: Option<String>, harness: Option<Harness>) -> StoryboardView {
-        StoryboardView { project, session, harness, slopcannon: false, shared: Arc::default(), seen: 0, watching: false, memory: false, board: None, sel: 0, edit: None, told: None, scroll: 0.0, reveal: true, detail_scroll: 0.0 }
+        StoryboardView { project, session, harness, slopcannon: false, shared: Arc::default(), seen: 0, writer: None, send_after_save: false, memory: false, board: None, sel: 0, edit: None, told: None, scroll: 0.0, reveal: true, detail_scroll: 0.0 }
     }
 
     /// The demo's: a film part-way made, kept in memory.
     pub fn demo(project: PathBuf, session: Option<String>) -> StoryboardView {
         let mut v = StoryboardView::new(project, session, Some(Harness::Claude));
-        (v.board, v.memory, v.watching, v.slopcannon) = (Some(demo_board()), true, true, true);
+        (v.board, v.memory, v.slopcannon) = (Some(demo_board()), true, true);
         v
     }
 
-    /// Start watching the board's file (once), waking this pane whenever it changes.
+    /// The same worker watches the board and saves edits in input order. Dropping the pane
+    /// closes the queue after the last edit, even if the user closed it immediately after Save.
     pub(crate) fn watch(&mut self, waker: Waker) {
-        if std::mem::replace(&mut self.watching, true) {
+        if self.memory || self.writer.is_some() {
             return;
         }
+        let (tx, rx) = mpsc::channel::<Change>();
         let (shared, project) = (self.shared.clone(), self.project.clone());
-        let _ = std::thread::Builder::new().name("bro-storyboard-watch".into()).spawn(move || {
+        let worker = std::thread::Builder::new().name("bro-storyboard".into()).spawn(move || {
             let file = storyboard::path(&project);
             let mut last = None;
-            let mut first = true;
-            while !shared.stop.load(Ordering::Relaxed) {
+            loop {
                 let now = std::fs::metadata(&file).ok().map(|m| (m.modified().ok(), m.len()));
-                if first || now != last {
-                    first = false;
-                    last = now;
+                if last != Some(now) {
                     let board = crate::services::guard("storyboard::load", || storyboard::load(&project)).ok().flatten();
-                    // a half-written file reads as nothing: what was there stays until it reads again
+                    // A half-written file may be complete on the next poll.
                     if board.is_some() || now.is_none() {
+                        last = Some(now);
                         *shared.board.lock() = board;
-                        shared.seq.fetch_add(1, Ordering::Relaxed);
+                        shared.seq.fetch_add(1, Ordering::Release);
                         waker.wake();
                     }
                 }
-                std::thread::sleep(WATCH_EVERY);
+                let edit = match rx.recv_timeout(WATCH_EVERY) {
+                    Ok(edit) => edit,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                let done = crate::services::guard("storyboard::update", || storyboard::update(&project, |b| (edit.apply(b), ())));
+                match done {
+                    Ok(Ok((_, board))) => {
+                        *shared.board.lock() = Some(board);
+                        *shared.error.lock() = None;
+                    }
+                    Ok(Err(e)) => *shared.error.lock() = Some(format!("Couldn’t save the storyboard. {e}")),
+                    Err(e) => *shared.error.lock() = Some(e),
+                }
+                shared.seq.fetch_add(1, Ordering::Release);
+                shared.pending.fetch_sub(1, Ordering::Release);
+                waker.wake();
             }
         });
+        match worker {
+            Ok(_) => self.writer = Some(tx),
+            Err(e) => *self.shared.error.lock() = Some(format!("Couldn’t open the storyboard. {e}")),
+        }
+    }
+
+    fn saving(&self) -> bool {
+        self.shared.pending.load(Ordering::Acquire) != 0
     }
 
     /// Take what the watcher or a writer left since the last look.
     pub(crate) fn sync(&mut self) {
-        let seq = self.shared.seq.load(Ordering::Relaxed);
-        if self.memory || seq == self.seen {
+        if self.memory || self.saving() {
+            return;
+        }
+        let seq = self.shared.seq.load(Ordering::Acquire);
+        if seq == self.seen {
             return;
         }
         self.seen = seq;
+        let prev = self.scene().map(|s| s.id.clone());
         self.board = self.shared.board.lock().clone();
-        let n = self.scenes().len();
-        self.sel = self.sel.min(n.saturating_sub(1));
+        if self.board.as_ref().is_none_or(|b| b.edits.is_empty()) {
+            self.told = None;
+        }
+        if let Some(i) = self.scenes().iter().position(|s| Some(&s.id) == prev.as_ref()) {
+            self.reveal |= self.sel != i;
+            self.sel = i;
+        } else {
+            self.sel = self.sel.min(self.scenes().len().saturating_sub(1));
+            self.detail_scroll = 0.0;
+            if self.edit.as_ref().is_some_and(|e| e.scene.is_some()) {
+                self.edit = None;
+            }
+        }
     }
 
     pub fn scenes(&self) -> &[Scene] {
@@ -171,26 +221,23 @@ impl StoryboardView {
         self.shared.error.lock().clone()
     }
 
-    /// Make a change: it shows at once and is written to the project behind.
+    /// Apply immediately for drawing. Ignore intermediate snapshots while more edits are queued.
     pub(crate) fn change(&mut self, change: Change, waker: Waker) {
         let Some(board) = &mut self.board else { return };
-        if !change.apply(board) || self.memory {
+        if !change.apply(board) {
             return;
         }
-        let (shared, project) = (self.shared.clone(), self.project.clone());
-        std::thread::spawn(move || {
-            let done = crate::services::guard("storyboard::update", || storyboard::update(&project, |b| (change.apply(b), ())));
-            match done {
-                Ok(Ok((_, board))) => {
-                    *shared.board.lock() = Some(board);
-                    *shared.error.lock() = None;
-                }
-                Ok(Err(e)) => *shared.error.lock() = Some(format!("The storyboard couldn't be saved: {e}")),
-                Err(e) => *shared.error.lock() = Some(e),
-            }
-            shared.seq.fetch_add(1, Ordering::Relaxed);
-            waker.wake();
-        });
+        self.told = None;
+        if self.memory {
+            return;
+        }
+        self.watch(waker);
+        self.shared.pending.fetch_add(1, Ordering::Relaxed);
+        if self.writer.as_ref().is_none_or(|w| w.send(change).is_err()) {
+            self.shared.pending.fetch_sub(1, Ordering::Release);
+            *self.shared.error.lock() = Some("Couldn’t save changes. Reopen the storyboard and try again.".into());
+            self.writer = None;
+        }
     }
 
     /// Select scene `i` (leaving any text being edited as it was typed).
@@ -245,6 +292,13 @@ impl StoryboardView {
         self.change(Change::Text(e.scene, e.field, e.area.text().to_string()), cx.waker());
     }
 
+    pub(crate) fn edited_text(&self) -> bool {
+        self.edit.as_ref().is_some_and(|e| {
+            let scene = e.scene.as_ref().and_then(|id| self.scenes().iter().position(|s| &s.id == id));
+            self.text_of(scene, e.field).is_some_and(|text| text != e.area.text())
+        })
+    }
+
     /// Sign the selected scene off, or take that back.
     pub(crate) fn toggle_approved(&mut self, cx: &Cx) {
         if let Some(s) = self.scene() {
@@ -255,9 +309,7 @@ impl StoryboardView {
     /// Sign off every scene that isn't waiting on a change you asked for.
     pub(crate) fn approve_all(&mut self, cx: &Cx) {
         let ids: Vec<String> = self.scenes().iter().filter(|s| !s.approved && s.note.is_empty()).map(|s| s.id.clone()).collect();
-        for id in ids {
-            self.change(Change::Approve(id, true), cx.waker());
-        }
+        self.change(Change::ApproveAll(ids), cx.waker());
     }
 
     pub(crate) fn pick_keyframe(&mut self, n: usize, cx: &Cx) {
@@ -281,6 +333,19 @@ impl StoryboardView {
     /// Tell the session what you changed (typed into it as a message).
     pub(crate) fn send_changes(&mut self, cx: &mut Cx) {
         self.commit(cx);
+        self.send_when_ready(cx);
+    }
+
+    fn send_when_ready(&mut self, cx: &mut Cx) {
+        if self.saving() {
+            self.send_after_save = true;
+            return;
+        }
+        self.send_after_save = false;
+        self.sync();
+        if self.error().is_some() {
+            return;
+        }
         let Some(b) = &self.board else { return };
         let (Some(sid), Some(text)) = (self.session.clone(), b.nudge(matches!(self.harness, Some(Harness::Claude | Harness::Codex)))) else { return };
         self.told = Some(edits_sig(b));
@@ -315,12 +380,6 @@ impl StoryboardView {
 /// The edits on a board, as a signature: how many, and the newest one's time.
 fn edits_sig(b: &Board) -> (usize, i64) {
     (b.edits.len(), b.edits.iter().map(|e| e.at).max().unwrap_or(0))
-}
-
-impl Drop for StoryboardView {
-    fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
-    }
 }
 
 /// The demo's film: a music video in six scenes, three of them drawn, one filmed, one waiting on a change.
@@ -379,6 +438,9 @@ impl Pane for StoryboardView {
     fn poll(&mut self, cx: &mut Cx) {
         self.watch(cx.waker());
         self.sync();
+        if self.send_after_save {
+            self.send_when_ready(cx);
+        }
     }
 
     fn paste(&mut self, text: &str, _cx: &mut Cx) {
@@ -455,13 +517,28 @@ impl Pane for StoryboardView {
         let title = self.board.as_ref().map(|b| b.title.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Untitled film".into());
         ui::line(f, row(y), vec![Span::styled(" STORYBOARD ", ui::bold_accent(t)), Span::styled(format!(" {title}  "), fg(t.fg).add_modifier(Modifier::BOLD)), Span::styled(self.summary(), muted(t))]);
         y += 2;
-        if self.scenes().is_empty() {
-            ui::line(f, row(y), vec![Span::styled("  No scenes yet. Tell the agent what you want to make and it writes them here.", muted(t))]);
+        if y >= area.bottom() {
             return;
         }
-        let unsent = self.unsent();
-        for (i, s) in self.scenes().iter().enumerate() {
-            if y + 1 >= area.bottom() {
+        if self.scenes().is_empty() {
+            let message = self.error().unwrap_or_else(|| "No scenes yet. Tell the agent what you want to make and it writes them here.".into());
+            ui::line(f, row(y), vec![Span::styled(format!("  {message}"), muted(t))]);
+            return;
+        }
+        let status = self.error().or_else(|| {
+            if self.send_after_save {
+                Some("Saving changes before sending…".to_string())
+            } else if self.unsent() && !editing && self.session.is_some() {
+                Some("Press g to send your changes to the agent.".to_string())
+            } else {
+                None
+            }
+        });
+        let end = area.bottom() - u16::from(status.is_some() && area.bottom() > y + 1);
+        // Keep the selected scene and its three editable lines in view on long boards.
+        let first = self.sel.saturating_sub((end - y).saturating_sub(4) as usize);
+        for (i, s) in self.scenes().iter().enumerate().skip(first) {
+            if y >= end {
                 break;
             }
             let on = i == self.sel;
@@ -485,7 +562,7 @@ impl Pane for StoryboardView {
             // the selected scene opens: what is heard, what is seen, what you asked for
             let field = self.edit.as_ref().map(|e| e.field);
             for (name, which, text) in [("heard", Field::Script, &s.script), ("seen", Field::Direction, &s.direction), ("change", Field::Note, &s.note)] {
-                if y >= area.bottom() || (text.is_empty() && field != Some(which) && which == Field::Note) {
+                if y >= end || (text.is_empty() && field != Some(which) && which == Field::Note) {
                     continue;
                 }
                 let shown = match &self.edit {
@@ -498,8 +575,8 @@ impl Pane for StoryboardView {
                 y += 1;
             }
         }
-        if unsent && y < area.bottom() {
-            ui::line(f, row(area.bottom() - 1), vec![Span::styled("  You changed the board. g sends that to the session.", fg(t.inline))]);
+        if let Some(status) = status.filter(|_| end < area.bottom()) {
+            ui::line(f, row(end), vec![Span::styled(format!("  {status}"), fg(t.inline))]);
         }
     }
 }
@@ -544,7 +621,9 @@ mod tests {
         assert_eq!(v.sel, 1);
         key(&mut v, KeyCode::Char('s'), KeyModifiers::NONE);
         assert_eq!(v.edit.as_ref().map(|e| (e.field, e.area.text().to_string())), Some((Field::Script, "We carry the morning home\nWe carry it slow".into())));
+        assert!(!v.edited_text());
         typed(&mut v, "er");
+        assert!(v.edited_text());
         // j types into the text while it is being edited
         typed(&mut v, "j");
         key(&mut v, KeyCode::Backspace, KeyModifiers::NONE);
@@ -553,7 +632,7 @@ mod tests {
         assert!(v.edit.is_none());
         let b = v.board.as_ref().unwrap();
         assert_eq!(b.scenes[1].script, "We carry the morning home\nWe carry it slower");
-        assert!(!b.scenes[1].approved || b.scenes[1].approved, "your own rewording keeps your sign-off");
+        assert!(b.scenes[1].approved, "your own rewording keeps your sign-off");
         assert!(b.edits_said().iter().any(|e| e == "scene 2 (s2): the script was rewritten"));
         // esc throws a change away
         key(&mut v, KeyCode::Char('t'), KeyModifiers::NONE);
@@ -583,6 +662,49 @@ mod tests {
         let b = v.board.as_ref().unwrap();
         assert_eq!(b.approved(), 5, "every scene but the one waiting on a change");
         assert!(v.unsent());
+    }
+
+    #[test]
+    fn quick_edits_reach_disk_in_order_before_the_agent_is_notified() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().to_path_buf();
+        let mut b = demo_board();
+        b.take_edits();
+        storyboard::save(&project, &mut b).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let svc = Services::offline(fallback_settings(), tx.clone());
+        let theme = crate::theme::get("graphite");
+        let mut actions = vec![];
+        let mut cx = Cx { id: 1, theme: &theme, svc: &svc, tx: &tx, actions: &mut actions, focused: true };
+        let mut v = StoryboardView::new(project.clone(), Some("agent".into()), None);
+        v.board = Some(b);
+        for i in 1..=12 {
+            v.change(Change::Text(Some("s2".into()), Field::Direction, format!("Draft {i}")), cx.waker());
+            v.sync();
+            assert_eq!(v.scenes()[1].direction, format!("Draft {i}"));
+        }
+        v.approve_all(&cx);
+        v.send_changes(&mut cx);
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while cx.actions.is_empty() && std::time::Instant::now() < until {
+            if let Ok(crate::pane::Event::Wake(w)) = rx.recv_timeout(Duration::from_millis(200)) {
+                w.acknowledge();
+                v.poll(&mut cx);
+            }
+        }
+        assert!(matches!(cx.actions.as_slice(), [Action::Tell(id, _)] if id == "agent"));
+        let disk = storyboard::load(&project).unwrap();
+        assert_eq!(disk.scenes[1].direction, "Draft 12");
+        assert_eq!(disk.approved(), 5);
+        assert!(!v.unsent());
+        v.change(Change::Text(Some("s2".into()), Field::Direction, "Again".into()), cx.waker());
+        assert!(v.unsent(), "editing the same field in the same second counts");
+        // Closing immediately after Save drains the queue.
+        drop(v);
+        while std::time::Instant::now() < until && storyboard::load(&project).unwrap().scenes[1].direction != "Again" {
+            let _ = rx.recv_timeout(Duration::from_millis(100));
+        }
+        assert_eq!(storyboard::load(&project).unwrap().scenes[1].direction, "Again");
     }
 
     #[test]

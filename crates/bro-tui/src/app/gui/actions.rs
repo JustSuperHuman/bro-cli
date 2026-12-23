@@ -20,6 +20,10 @@ pub enum Action {
     SideList,
     /// The sidebar list's scrollbar: drag the thumb, or press the track to jump there.
     SideScroll,
+    /// Grid or full-width rows for the current stack.
+    SessionLayout { full_width: bool },
+    /// The workspace's vertical scrollbar.
+    SessionScroll,
     /// Something on a pane.
     Pane(PaneId, PaneAct),
     /// The open overlay's target `n` (its own list from the last frame).

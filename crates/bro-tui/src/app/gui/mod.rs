@@ -37,6 +37,7 @@ mod script;
 mod scroll;
 mod side_menu;
 mod sidebar;
+pub(crate) use {icons::Look, sidebar::project_icon};
 mod startup;
 mod strip;
 pub(crate) mod surface;
@@ -262,6 +263,7 @@ struct PaneState {
 /// A drag in progress.
 #[derive(Clone, Debug)]
 enum Drag {
+    SessionScroll { start_y: f32, offset: f32 },
     Sidebar { start_x: f32, start_w: f32 },
     Media { start_x: f32, start_w: f32 },
     Git { start_x: f32, start_w: f32 },
@@ -488,6 +490,11 @@ impl Gui {
 
     /// Hand an event to the workspace (with the desktop app's own handling for a few).
     fn app_event(&mut self, ev: Event) {
+        if matches!(&ev, Event::Input(crossterm::event::Event::Key(_) | crossterm::event::Event::Paste(_)))
+            && !self.app.overlay.is_open() && !self.app.side_focus
+        {
+            self.layout.scroll.reveal();
+        }
         // Linux uses the same paired viewer in the system browser; its winit GUI
         // has no WebKitGTK event loop. Let the ordinary link handler open it.
         #[cfg(any(windows, target_os = "macos"))]
@@ -593,7 +600,7 @@ impl Gui {
     /// When output from pane `id` has to be on screen: None for at once (the session with the keyboard, or nothing
     /// drawn for a while), else [`AMBIENT`] after the last frame ([`OFFSCREEN`] for a session not on screen).
     fn output_due(&self, id: PaneId) -> Option<Instant> {
-        redraw_due(self.app.focused() == Some(id), self.layout.pane(id).is_some(), self.drawn_at, Instant::now())
+        redraw_due(self.app.focused() == Some(id), self.layout.shows_content(id), self.drawn_at, Instant::now())
     }
 
     /// The session in focus, for the media panel's scope.
@@ -954,12 +961,12 @@ impl Gui {
         // a selection ends when its session leaves the screen (else ctrl+c would copy what you can't see), a
         // focus view's too (or when its session shows its terminal)
         for (id, st) in self.panes.iter_mut() {
-            if st.focus.has_selection() && (self.layout.pane(*id).is_none() || !self.app.focus_view(*id)) {
+            if st.focus.has_selection() && (!self.layout.shows_content(*id) || !self.app.focus_view(*id)) {
                 st.focus.clear_selection();
             }
         }
         for (id, p) in &self.app.panes {
-            if self.layout.pane(*id).is_none()
+            if !self.layout.shows_content(*id)
                 && let Some(m) = p.as_term_ref().and_then(|t| t.mirror()).and_then(|m| term::mirror::Mirror::of(m.as_ref()))
                 && let Some(mut s) = m.try_lock()
                 && s.term.selection.is_some()
@@ -1282,7 +1289,7 @@ fn draw_all(
 ) -> (Option<overlays::Drawn>, chrome::Painted) {
     theme_editor::begin_frame();
     let overlay_open = app.overlay.is_open();
-    let launcher = app.overlay.fills_body();
+    let launcher = app.overlay.fills_body() || app.overlay.visible_session_list().is_some();
     // a studio (a Create Slop session with its storyboard) takes the whole window: the sidebar steps aside while
     // it is in front, and the tabs across the top still go everywhere
     let sidebar_on = app.sidebar && window.w >= layout::SIDEBAR_MIN_WINDOW && !(app.studio_front() && app.strip_on());
@@ -1302,11 +1309,14 @@ fn draw_all(
         else if prefs.media_open { prefs.media_width } else { 0.0 };
     let buttons_w = if buttons.is_some() { caption::BUTTONS_W } else { 0.0 };
     let side_w = if sidebar_on { prefs.sidebar_width } else { 0.0 };
-    let on_screen = app.visible();
+    let on_screen = if app.full_width && app.stacked() { app.focused().into_iter().collect() } else { app.visible() };
     let (mut side_r, mut strip_r, mut media_r, mut body, mut caption_r) = layout::frame(window, side_w, media_w, if strip_on { layout::STRIP } else { 0.0 }, buttons_w);
+    // Leave the same space for the toggle when measuring wrapped tabs and drawing them.
+    let controls = !launcher && app.stacked() && !app.stack_zoom;
+    let toggle_w = if controls && app.stack.len() > 1 { layout::TOGGLE_W } else { 0.0 };
     // crowded tabs that stack take a row more each, the sessions starting below them
     if strip_on {
-        let rows = strip::rows(app, ui, strip_r, window.h);
+        let rows = strip::rows(app, ui, strip_r.split_right(toggle_w).0, window.h);
         if rows > 1 {
             (side_r, strip_r, media_r, body, caption_r) = layout::frame(window, side_w, media_w, strip::TOP + rows as f32 * strip::ROW, buttons_w);
         }
@@ -1326,10 +1336,20 @@ fn draw_all(
         body.h -= height;
         Some(area)
     } else { None };
-    let (boxes, groups, zoomed, grown, all_minimized) = layout::panes(app, body, cell, overlay_open && !launcher, ui.now);
-    let vcols = (body.w / cell.0).floor().max(1.0);
-    let vrows = (body.h / cell.1).floor().max(1.0);
-    *layout = layout::Layout { window, sidebar: side_r, strip: strip_r, media: media_r, body, cell: (body.w / vcols, body.h / vrows), panes: boxes, groups, zoomed, grown, all_minimized };
+    // Use the caption when there are no tabs. Only reserve a row on platforms
+    // where the title bar belongs to the OS, or if the caption is too narrow.
+    let (bar, viewport) = if controls && !strip_on && (toggle_w > 0.0 || !app.minimized.is_empty()) {
+        let width = caption_r.x - body.x;
+        if caption_r.h > 0.0 && width >= toggle_w + 120.0 {
+            (Rect::new(body.x, caption_r.y, width, caption_r.h), body)
+        } else {
+            body.split_top(layout::CAPTION_ROW)
+        }
+    } else { (Rect::ZERO, body) };
+    *layout = layout::Layout {
+        window, sidebar: side_r, strip: strip_r, media: media_r,
+        ..layout::panes(app, viewport, cell, overlay_open && !launcher, layout.scroll)
+    };
     layout::set_resizing(matches!(drag, Some(Drag::Sidebar { .. } | Drag::Media { .. } | Drag::Git { .. } | Drag::Divider { .. } | Drag::TileEdge { .. })));
     let _ = alt_alone;
 
@@ -1375,9 +1395,16 @@ fn draw_all(
     sidebar::draw_sliding(app, ui, side_r, prefs.sidebar_width, side, focused_window, prefs.media_open && !git.open, media.unseen, icons);
     // the session tabs, their line carried on under the window's buttons
     if strip_r.h > 0.0 {
-        strip::draw(app, ui, strip_r, window.h, icons);
-        if caption_r.h > 0.0 {
-            ui.hline(caption_r.x, strip_r.bottom() - ui.hair(), caption_r.w, ui.t.stroke);
+        let (tabs, slot) = strip_r.split_right(toggle_w);
+        // Even a long project name and both scroll arrows must leave the icon clickable.
+        ui.clip(Rect { w: tabs.w, x: tabs.x, ..window }, 0.0);
+        strip::draw(app, ui, tabs, window.h, icons);
+        ui.unclip();
+        if !slot.is_empty() {
+            chrome::layout_toggle(app, ui, Rect { y: slot.y + strip::TOP, h: strip::ROW, ..slot });
+        }
+        if slot.w + caption_r.w > 0.0 {
+            ui.hline(tabs.right(), strip_r.bottom() - ui.hair(), slot.w + caption_r.w, ui.t.stroke);
         }
     }
     // sessions
@@ -1389,8 +1416,12 @@ fn draw_all(
         let active = app.focused().filter(|_| !app.side_focus);
         for st in panes.values_mut() { st.focus.git = None; }
         if let Some(id) = active { panes.entry(id).or_default().focus.git = git.badge(); }
-        painted = chrome::draw_panes(app, ui, layout, panes, tui, focused_window && !git.focused, media, apps);
+        if !bar.is_empty() { chrome::layout_bar(app, ui, bar); }
+        ui.clip(viewport, 0.0);
+        painted = chrome::draw_panes(app, ui, layout, panes, tui, focused_window && !git.focused, media, apps, icons);
         chrome::draw_edges(app, ui, layout);
+        ui.unclip();
+        chrome::scrollbar(ui, layout);
     }
     // pictures and videos beside the sessions (video and animations only run while you can see them)
     media.set_active((media_r.w > 0.0 && !git.open || media.expanded) && focused_window);
@@ -1420,7 +1451,7 @@ fn draw_all(
     // toasts go under a dialog (as in the terminal UI) but over everything else, the launcher included: `draw`
     // paints them here when a dialog is open, `hints::draw` (via `toasts::draw_late`) otherwise
     toasts::draw(app, ui, window);
-    let grid = overlays::draw(app, ui, tui, window, body, focused_window);
+    let grid = overlays::draw(app, ui, tui, window, body, focused_window, icons);
     if media.expanded {
         toasts::draw_late(app, ui, window);
     } else {

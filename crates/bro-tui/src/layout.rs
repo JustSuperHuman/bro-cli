@@ -246,6 +246,12 @@ pub fn stack_rects(area: Rect, ids: &[PaneId]) -> Vec<(PaneId, Rect)> {
     // grid: columns from the area's shape, the last row's panes widen to fill it
     let aspect = area.width as f32 / (area.height as f32 * 2.2).max(1.0);
     let cols = ((n as f32 * aspect).sqrt().round() as usize).clamp(1, n);
+    grid_rects(area, ids, cols)
+}
+
+/// Equal rows with up to `cols` panes each. A short final row uses the full width.
+pub fn grid_rects(area: Rect, ids: &[PaneId], cols: usize) -> Vec<(PaneId, Rect)> {
+    let n = ids.len();
     let rows = n.div_ceil(cols);
     let mut out = vec![];
     for r in 0..rows {

@@ -220,6 +220,19 @@ pub fn pressed(g: &mut Gui, p: Point, button: MouseButton) {
     }
     match hit {
         Some(Action::Toast(i)) => dismiss_toast(g, i),
+        Some(Action::SessionLayout { full_width }) if cb == CButton::Left => {
+            g.app.set_full_width(full_width);
+            g.layout.scroll.reveal();
+        }
+        Some(Action::SessionScroll) if cb == CButton::Left => {
+            if let Some((track, top, h)) = g.layout.bar() {
+                let s = &mut g.layout.scroll;
+                if p.y < top || p.y > top + h {
+                    s.offset = ((p.y - track.y - h / 2.0) / (track.h - h).max(1.0)).clamp(0.0, 1.0) * s.max;
+                }
+                g.drag = Some(Drag::SessionScroll { start_y: p.y, offset: s.offset });
+            }
+        }
         Some(Action::Voice(which)) if cb == CButton::Left => match which {
             0 => {
                 let mut settings = g.app.svc.settings();
@@ -454,6 +467,7 @@ fn pane_press(g: &mut Gui, id: PaneId, act: PaneAct, p: Point, cb: CButton, m: K
             if cb != CButton::Left {
                 return;
             }
+            g.layout.scroll.reveal();
             if m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::SHIFT) {
                 g.app.toggle_priority(id);
                 return;
@@ -593,6 +607,7 @@ pub fn clear_selections(g: &mut Gui, keep: Option<PaneId>) {
 /// The tile edge in the gutter at `p` (the workspace keeps its geometry in cells). With shared borders the line
 /// between two tiles belongs to the right or lower one, so the gutter's near half reaches across to it.
 pub fn tile_edge_at(app: &crate::app::App, layout: &super::layout::Layout, p: Point) -> Option<(PaneId, usize, bool)> {
+    if layout.full_width || !layout.body.contains(p) { return None; }
     let at = |p: Point| app.tile_edge(layout.to_cells(p.x, p.y));
     at(p).or_else(|| {
         if !app.shared_borders() {
@@ -620,7 +635,8 @@ fn edge_press(g: &mut Gui, p: Point, m: KeyModifiers, count: u32) {
         let cells = g.layout.to_cells(p.x, p.y);
         let pressed = crate::priority::Lock { pane: id, ax, far, at: 0 };
         let held = g.app.held_cut(pressed);
-        let same = |a: crate::priority::Lock, b: crate::priority::Lock| crate::priority::same_cut(g.app.body, &g.app.outer, &g.app.tile_regions, a, b);
+        let body = g.app.body_panes();
+        let same = |a: crate::priority::Lock, b: crate::priority::Lock| crate::priority::same_cut(body, &g.app.outer, &g.app.tile_regions, a, b);
         if count == 2 && held.is_some() {
             let keep: Vec<_> = g.app.locks.iter().copied().filter(|l| !same(*l, pressed)).collect();
             g.app.locks = keep;
@@ -654,11 +670,12 @@ pub fn divider_at(g: &Gui, p: Point) -> Option<(Vec<bool>, Dir, ratatui::layout:
 
 /// The split divider near `p` in the gap between two cards.
 pub fn divider_near(app: &crate::app::App, layout: &super::layout::Layout, p: Point) -> Option<(Vec<bool>, Dir, ratatui::layout::Rect)> {
-    let t = app.tabs.get(app.cur).filter(|t| !t.zoom && !app.stacked() && !app.grown)?;
+    if app.grown || !layout.body.contains(p) { return None; }
+    let root = layout.splits.as_ref()?;
     let mut out = vec![];
-    t.root.borders(app.body, &mut vec![], &mut out);
+    root.borders(app.body_panes(), &mut vec![], &mut out);
     for (area, dir, path) in out.into_iter().rev() {
-        let Some(ratio) = t.root.ratio_at(&path) else { continue };
+        let Some(ratio) = root.ratio_at(&path) else { continue };
         let (a, _) = crate::layout::split_rect(area, dir, ratio);
         let line = layout.to_px(a);
         let whole = layout.to_px(area);
@@ -789,6 +806,12 @@ pub fn moved(g: &mut Gui, p: Point) {
         g.sidebar.bar_drag = None;
     }
     match g.drag.clone() {
+        Some(Drag::SessionScroll { start_y, offset }) => {
+            if let Some((track, _, h)) = g.layout.bar() {
+                let s = &mut g.layout.scroll;
+                s.offset = (offset + (p.y - start_y) * s.max / (track.h - h).max(1.0)).clamp(0.0, s.max);
+            }
+        }
         Some(Drag::Sidebar { start_x, start_w }) => {
             let max = (g.layout.window.w * 0.5).max(220.0);
             g.prefs.sidebar_width = (start_w + p.x - start_x).clamp(220.0, max);
@@ -957,6 +980,11 @@ pub fn wheel(g: &mut Gui, p: Point, delta: super::scroll::Wheel) {
         }
         return;
     }
+    if g.layout.scrolls_workspace(p, m.contains(KeyModifiers::SHIFT)) {
+        g.layout.scroll.move_by(-delta.pixels(72.0));
+        g.dirty = true;
+        return;
+    }
     match hit {
         Some(Action::Side(SideHit::Strip(_))) => g.app.strip_wheel(strip_delta(g, delta)),
         Some(Action::Focus(id, _)) => super::focus::wheel(g, id, delta),
@@ -1036,6 +1064,7 @@ pub fn type_text(g: &mut Gui, text: &str) {
         g.media.close_menu();
     }
     let to_terminal = !g.app.overlay.is_open() && g.app.renaming.is_none() && !g.app.side_focus && !g.app.prefix_armed;
+    if to_terminal { g.layout.scroll.reveal(); }
     // a session in focus mode: into its reply box
     if to_terminal
         && let Some(id) = g.app.focused()
@@ -1064,6 +1093,7 @@ pub fn type_text(g: &mut Gui, text: &str) {
 /// A file dropped on the window: its path, pasted where the keyboard is (as terminals do).
 pub fn dropped(g: &mut Gui, path: std::path::PathBuf) {
     g.app.touched();
+    g.layout.scroll.reveal();
     // a picture or a video dropped on the window shows beside the session too
     if super::media::is_media(&path) {
         let owner = g.focused_owner();

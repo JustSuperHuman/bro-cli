@@ -1,5 +1,5 @@
 //! Wire types shared with the Just Terminal clients
-//! (`bro-cli-mobile/src/types.ts`, `tools/terminal-web/src/lib/types.ts`).
+//! (`bro-cli-mobile/src/types.ts`, `web-client/src/model.ts`).
 //! Field names are camelCase on the wire; optional fields are omitted when
 //! absent, exactly like the reference host.
 

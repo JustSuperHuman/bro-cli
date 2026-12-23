@@ -194,6 +194,20 @@ pub struct CommandSpec {
 }
 
 impl CommandSpec {
+    /// Opt in per machine. New sessions must not inherit another project's routing.
+    fn telegram_brief(&mut self, cwd: &std::path::Path) -> Option<String> {
+        const KEY: &str = "BRO_TELEGRAM_GROUP";
+        let Some(group) = crate::justwatch::telegram_group(cwd) else {
+            self.remove_env(KEY);
+            return None;
+        };
+        self.set_env(KEY, group.clone());
+        Some(format!(
+            "Only send to Telegram when the user asks. For this project's updates, use JustWatch group `{group}` ({KEY}). Honor any destination the user names. Check the telegram-alerting skill sender with `--list` and send with `--group`. When using JustWatch HTTP directly, verify with GET {}/api/telegram/groups and pass `group` explicitly to /api/telegram/messages or /api/telegram/files. If the chosen sender cannot verify the destination, leave the message unsent and report it.",
+            crate::justwatch::API
+        ))
+    }
+
     fn set_env(&mut self, key: &str, value: impl Into<String>) {
         self.env.retain(|(k, _)| k != key);
         self.env_remove.retain(|k| k != key);
@@ -452,6 +466,8 @@ fn antigravity(spec: &LaunchSpec, ctx: &LaunchCtx) -> anyhow::Result<CommandSpec
     if spec.profile_id.is_some() || spec.provider_id.is_some() {
         bail!("Antigravity uses the account configured in agy.");
     }
+    let mut cmd = CommandSpec::default();
+    let telegram = cmd.telegram_brief(&spec.cwd);
     let mut args = Vec::new();
     args.extend(antigravity_permission_args(spec.permission).iter().map(|arg| (*arg).to_owned()));
     if let Some(model) = &spec.model {
@@ -463,7 +479,7 @@ fn antigravity(spec: &LaunchSpec, ctx: &LaunchCtx) -> anyhow::Result<CommandSpec
         }
         args.extend(["--conversation".to_owned(), resume.session_id.clone()]);
     } else {
-        let mut brief = Vec::new();
+        let mut brief: Vec<_> = telegram.into_iter().collect();
         if spec.orchestrator {
             brief.push(crate::orchestrator::scoped_prompt(spec.harness, &spec.cwd));
         }
@@ -476,7 +492,7 @@ fn antigravity(spec: &LaunchSpec, ctx: &LaunchCtx) -> anyhow::Result<CommandSpec
     }
     args.extend(spec.extra_args.iter().cloned());
     let (program, args) = program_and_args(Harness::Antigravity.program(), args);
-    Ok(CommandSpec { program, args, label: "antigravity".into(), ..CommandSpec::default() })
+    Ok(CommandSpec { program, args, label: "antigravity".into(), ..cmd })
 }
 
 pub fn antigravity_permission_args(permission: Permission) -> &'static [&'static str] {

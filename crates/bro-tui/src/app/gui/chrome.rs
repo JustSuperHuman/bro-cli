@@ -1,4 +1,4 @@
-//! Session cards: the frame around tiles that share a project and login, each card's header (logo, title,
+//! Session cards: dividers between groups, each card's header (logo, title,
 //! login and model, badges, status, buttons), the terminal or view inside, and the special faces a card can
 //! show (a queued resume, a failed start, a folded sliver, the back of a turned card).
 
@@ -7,7 +7,7 @@ use super::kit::brand::{self, Mark};
 use super::kit::motion::Spring;
 use super::layout::{flow_begin, key_of};
 use super::kit::{Cursor, Style, Ui, radius, size, weight, widgets};
-use super::layout::{GroupBox, Layout, PaneBox};
+use super::layout::{Layout, PaneBox};
 use super::term::draw::{self as tdraw, Palette};
 use super::term::mirror::Mirror;
 use super::tui::{Grid, TuiCanvas};
@@ -64,21 +64,83 @@ pub struct Painted {
     pub card_links: Vec<(Rect, PaneId, String)>,
 }
 
+/// The icon shows the layout a click will open.
+pub fn layout_toggle(app: &App, ui: &mut Ui, slot: Rect) {
+    use crate::session_list::gui::{I_GRID, I_LIST};
+    let (glyph, tip) = if app.full_width { (I_GRID, "Switch to grid") } else { (I_LIST, "Switch to full width") };
+    let r = Rect::new(slot.center().x - 15.0, slot.center().y - 15.0, 30.0, 30.0);
+    if widgets::icon_button(ui, r, glyph, ui.t.text, Action::SessionLayout { full_width: !app.full_width }) {
+        widgets::tooltip(ui, r, tip);
+    }
+}
+
+/// Without project tabs, the window's title row carries the session count and controls.
+pub fn layout_bar(app: &App, ui: &mut Ui, r: Rect) {
+    let t = ui.t;
+    let (left, slot) = r.split_right(if app.stack.len() > 1 { super::layout::TOGGLE_W } else { 0.0 });
+    if !slot.is_empty() { layout_toggle(app, ui, slot); }
+    let left = Rect::new(left.x + 6.0, left.y + 2.0, (left.w - 12.0).max(0.0), (left.h - 4.0).max(0.0));
+    if !app.minimized.is_empty() {
+        let label = format!("{} minimized", app.minimized.len());
+        let button = Rect { w: left.w.min(widgets::button_width(ui, &label)), ..left };
+        let kind = if app.show_minimized { widgets::Kind::Secondary } else { widgets::Kind::Ghost };
+        widgets::button(ui, button, &label, kind, Action::Side(crate::app::SideHit::Minimized));
+    } else {
+        let n = app.stack.len();
+        let label = if n == 1 { "1 session".to_owned() } else { format!("{n} sessions") };
+        ui.label_in(left, &label, Style::new(size::SMALL, weight::MEDIUM, t.muted), Align::Left);
+    }
+}
+
+pub fn scrollbar(ui: &mut Ui, layout: &Layout) {
+    let Some((track, top, h)) = layout.bar() else { return };
+    let hit = Rect::new(track.x - 5.0, layout.body.y, 10.0, layout.body.h);
+    let hot = ui.hover_amount("workspace-bar", hit);
+    let w = 3.0 + 3.0 * hot;
+    let thumb = Rect::new(track.center().x - w / 2.0, top, w, h);
+    ui.round(thumb, w / 2.0, ui.t.text.with_alpha(0.32 + 0.26 * hot));
+    ui.hit_with(hit, Action::SessionScroll, Cursor::Default);
+}
+
+fn summary(app: &App, ui: &mut Ui, id: PaneId, r: Rect, icons: &mut super::icons::Icons) {
+    let t = ui.t;
+    let hot = ui.hover_amount(("session-summary", id), r);
+    ui.glass_panel(r, radius::OVERLAY, t.surface, t.hairline.mix(t.border, hot));
+    ui.round(r, radius::OVERLAY, t.hover.fade(hot));
+    ui.hit(r, Action::Pane(id, PaneAct::Header));
+    let model = app.sidebar_model_at(Some(ui.now));
+    if let Some(info) = model.live.iter().find(|l| l.pane == id)
+        && let Some(entry) = app.session_entry(info, chrono::Utc::now().timestamp_millis())
+    {
+        let look = if info.orchestrator { super::Look::Letter } else { icons.look(&info.project_key, &info.project_root) };
+        let mark = session_mark(app, id, t);
+        crate::session_list::gui::row_contents(ui, r, &entry, (mark, look));
+    } else if let Some(p) = app.panes.get(&id) {
+        ui.label_in(r.inset(12.0), &p.title(), Style::new(size::BODY, weight::MEDIUM, t.text), Align::Left);
+    }
+    let arrow = Rect::new(r.right() - 38.0, r.center().y - 14.0, 28.0, 28.0);
+    ui.icon(arrow, "\u{F0142}", 18.0, t.muted.mix(t.text, hot));
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn draw_panes(app: &mut App, ui: &mut Ui, layout: &Layout, panes: &mut HashMap<PaneId, PaneState>, canvas: &mut TuiCanvas, focused_window: bool, media: &mut super::media::Media, apps: &mut super::apps::Apps) -> Painted {
+pub fn draw_panes(app: &mut App, ui: &mut Ui, layout: &Layout, panes: &mut HashMap<PaneId, PaneState>, canvas: &mut TuiCanvas, focused_window: bool, media: &mut super::media::Media, apps: &mut super::apps::Apps, icons: &mut super::icons::Icons) -> Painted {
     let mut out = Painted::default();
     if layout.all_minimized {
         ui.label_in(layout.body, "All sessions minimized · show minimized in the sidebar", Style::new(size::BODY, weight::MEDIUM, ui.t.muted), Align::Center);
     }
-    // Cards and their group frames spring to their places when tiles come, go or change size (the layout's own
+    // Cards spring to their places when tiles come, go or change size (the layout's own
     // rects, which size every terminal, are already settled: a PTY is resized once, to where its card ends up).
     // A window resize or a drag of an edge snaps instead, staying 1:1 with the pointer.
-    let snap = flow_begin("cards", ui.now, key_of((layout.window.w.round() as i32, layout.window.h.round() as i32, super::layout::resizing())));
+    let direct = layout.full_width || layout.scroll.max > 0.0;
+    let snap = flow_begin("cards", ui.now, key_of((layout.window.w.round() as i32, layout.window.h.round() as i32, super::layout::resizing(), direct))) || direct;
     let arrive = |r: Rect| super::layout::inset(r, 10.0);
-    let places: HashMap<PaneId, Rect> = layout.panes.iter().map(|b| (b.id, ui.flow_rect("cards", key_of(b.id), b.card, arrive(b.card), super::layout::FLOW, snap))).collect();
-    for g in &layout.groups {
-        let rect = ui.flow_rect("groups", key_of(&g.key), g.rect, arrive(g.rect), super::layout::FLOW, snap);
-        draw_group(app, ui, &GroupBox { rect, ..g.clone() });
+    for r in &layout.dividers {
+        let ink = ui.t.muted.with_alpha(0.46);
+        if r.w == 0.0 {
+            ui.vline(r.x, r.y, r.h, ink);
+        } else {
+            ui.hline(r.x, r.y, r.w, ink);
+        }
     }
     let pal = Palette::from_tokens(ui.t, ui.theme);
     let now = Instant::now();
@@ -86,7 +148,12 @@ pub fn draw_panes(app: &mut App, ui: &mut Ui, layout: &Layout, panes: &mut HashM
     // the card with the keyboard last, so its edge stays whole where tiles share a line
     let mut ring = None;
     for b in layout.panes.iter().filter(|b| !b.focused).chain(layout.panes.iter().filter(|b| b.focused)) {
-        let at = places[&b.id];
+        if !b.card.intersects(&layout.body) { continue; }
+        if layout.full_width && b.folded {
+            summary(app, ui, b.id, b.card, icons);
+            continue;
+        }
+        let at = if direct { b.card } else { ui.flow_rect("cards", key_of(b.id), b.card, arrive(b.card), super::layout::FLOW, snap) };
         if b.focused {
             ring = Some((at, b));
         }
@@ -138,46 +205,7 @@ fn draw_focus_ring(app: &App, ui: &mut Ui, ring: Option<(Rect, &PaneBox)>) {
     ui.scene.quad(bro_gfx::Quad::new(px, Color::TRANSPARENT).corners(corners.scale(ui.scale)).border(w, color.with_alpha(0.58 * a)));
 }
 
-fn draw_group(app: &App, ui: &mut Ui, g: &GroupBox) {
-    let t = ui.t;
-    let r = g.rect;
-    // the frame in the project's colour, as the terminal UI's group frame
-    let color = t.project(&g.key, ui.theme);
-    ui.glass_panel(r, radius::OVERLAY, color.with_alpha(if g.focused { 0.05 } else { 0.03 }), color.with_alpha(if g.focused { 0.75 } else { 0.4 }));
-    // the label sits in the frame's top band: what its sessions share (the project, the agent by its logo, the
-    // login and model, a folder that isn't the project's root), then how many there are
-    let ink = if g.focused { t.text } else { t.muted };
-    let st = Style::new(size::SMALL, weight::SEMIBOLD, ink);
-    let quiet = Style::new(size::SMALL, weight::MEDIUM, t.muted);
-    let lr = Rect::new(r.x + 16.0, r.y + 3.0, r.w - 32.0, 16.0);
-    let count = format!("{} session{}", g.count, if g.count == 1 { "" } else { "s" });
-    let mut x = lr.x;
-    let end = lr.right();
-    let Some((id, term)) = g.pane.and_then(|id| app.panes.get(&id).and_then(|p| p.as_term_ref()).map(|term| (id, term))) else {
-        ui.label_in(Rect::new(x, lr.y, (end - x).max(0.0), lr.h), &format!("{}  ·  {count}", g.label), st, Align::Left);
-        return;
-    };
-    let (who, cwd) = who_line(term, true);
-    let put = |ui: &mut Ui, x: &mut f32, text: &str, st: Style| {
-        if *x >= end {
-            return;
-        }
-        let b = ui.line(text, st, Some(end - *x));
-        ui.draw(&b, Point::new(*x, lr.y + (lr.h - b.h) / 2.0));
-        *x += b.w;
-    };
-    put(ui, &mut x, &term.meta.project.name, st);
-    put(ui, &mut x, "  ·  ", quiet);
-    if x + 16.0 < end {
-        ui.mark_badged(session_mark(app, id, t), session_badge(app, id), Rect::new(x, lr.y, 14.0, lr.h), 12.0, None);
-        x += 18.0;
-    }
-    put(ui, &mut x, &who, st);
-    if !cwd.is_empty() {
-        put(ui, &mut x, &format!(" — {cwd}"), quiet);
-    }
-    put(ui, &mut x, &format!("  ·  {count}"), quiet);
-}
+/// Draw one session, including its own project and controls.
 
 #[allow(clippy::too_many_arguments)]
 fn draw_card(app: &mut App, ui: &mut Ui, layout: &Layout, b: &PaneBox, at: Rect, panes: &mut HashMap<PaneId, PaneState>, canvas: &mut TuiCanvas, pal: &Palette, focused_window: bool, out: &mut Painted, media: &mut super::media::Media, apps: &mut super::apps::Apps) {
@@ -577,18 +605,13 @@ fn draw_header_inner(app: &mut App, ui: &mut Ui, b: &PaneBox, r: Rect, accent: C
         let show_location = show_location && avail >= 226.0;
         let location_width = if show_location { (avail * 0.6).clamp(146.0, 420.0) } else { 0.0 };
         let title_width = if show_location { avail - location_width - 16.0 } else { avail };
-        // the session's own title (yours, else the agent's) leads; without one, its login · model does. Inside a
-        // group frame, which names the project and agent, its number leads.
-        let (who, place) = who_line(term, b.grouped);
+        let (who, place) = who_line(term);
         let place = if show_location { String::new() } else { place };
         let (title, meta) = match term.display_title() {
             Some(t) => (t, [place, who].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")),
             None => (who, place),
         };
-        let title = match (b.grouped, b.number) {
-            (true, Some(n)) => format!("{n} · {title}"),
-            _ => title,
-        };
+        // Keep the session's own title first.
         // the one with the keyboard reads strongest; the others muted and lighter
         let focused = b.focused;
         let mut spans = vec![(title, Style::new(size::BODY, if focused { weight::SEMIBOLD } else { weight::MEDIUM }, if focused { t.text } else { t.text.mix(t.muted, 0.35) }))];
@@ -621,9 +644,8 @@ fn draw_header_inner(app: &mut App, ui: &mut Ui, b: &PaneBox, r: Rect, accent: C
     None
 }
 
-/// (login · model, where): "work · opus-5" and "bro-cli-v2 — ~\\src" (the project unless a group frame names it,
-/// then the folder when it isn't the project's root).
-fn who_line(term: &crate::panes::term::Term, grouped: bool) -> (String, String) {
+/// Login and model, then the project and optional working folder.
+fn who_line(term: &crate::panes::term::Term) -> (String, String) {
     let m = &term.meta;
     let who = match m.harness {
         Some(h) => m.label.strip_prefix(&format!("{} · ", h.label())).unwrap_or(&m.label).to_string(),
@@ -633,8 +655,6 @@ fn who_line(term: &crate::panes::term::Term, grouped: bool) -> (String, String) 
         "Orchestrator".to_string()
     } else if m.orchestrator {
         format!("{} · orchestrator", m.project.name)
-    } else if grouped {
-        String::new()
     } else {
         m.project.name.clone()
     };
@@ -1005,7 +1025,7 @@ fn draw_back(app: &mut App, ui: &mut Ui, id: PaneId, content: Rect, _accent: Col
 /// Grips on the gaps between cards: the split divider or tile edge under the pointer lights up, and tile edges
 /// you've held keep a small grip (double-click one to let it go), as the terminal UI's ↔ / ↕ handles do.
 pub fn draw_edges(app: &App, ui: &mut Ui, layout: &Layout) {
-    if app.overlay.is_open() {
+    if app.overlay.is_open() || layout.full_width {
         return;
     }
     let t = ui.t;
@@ -1037,8 +1057,7 @@ pub fn draw_edges(app: &App, ui: &mut Ui, layout: &Layout) {
         return;
     }
     if let Some((path, dir, area)) = super::mouse::divider_near(app, layout, p) {
-        let t2 = app.tabs.get(app.cur);
-        if let Some(ratio) = t2.and_then(|t2| t2.root.ratio_at(&path)) {
+        if let Some(ratio) = layout.splits.as_ref().and_then(|root| root.ratio_at(&path)) {
             let (a, _) = crate::layout::split_rect(area, dir, ratio);
             let (line, whole) = (layout.to_px(a), layout.to_px(area));
             let r = match dir {

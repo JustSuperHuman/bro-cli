@@ -247,6 +247,11 @@ impl App {
     /// Close a pane, asking first if an agent is working in it.
     pub(crate) fn ask_close(&mut self, id: PaneId) {
         let working = self.panes.get(&id).and_then(|p| p.activity()).is_some_and(|a| a != crate::pane::Activity::Idle);
+        if self.session_list_open() {
+            let background = self.panes.get(&id).and_then(|p| p.as_term_ref()).is_some_and(|t| t.background_work() != (0, 0));
+            self.close_list_session(id, working || background);
+            return;
+        }
         if working {
             let title = self.panes.get(&id).map(|p| p.title()).unwrap_or_default();
             self.overlay = Overlay::Confirm(Confirm { text: format!("close {title}?"), detail: "the agent is still busy — it will be stopped".into(), action: ConfirmAction::Close(id) });

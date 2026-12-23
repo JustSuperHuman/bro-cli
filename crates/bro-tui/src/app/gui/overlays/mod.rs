@@ -22,7 +22,7 @@ pub enum Drawn {
     Fallback(Grid),
 }
 
-pub fn draw(app: &mut App, ui: &mut Ui, canvas: &mut TuiCanvas, window: Rect, body: Rect, focused: bool) -> Option<Drawn> {
+pub fn draw(app: &mut App, ui: &mut Ui, canvas: &mut TuiCanvas, window: Rect, body: Rect, focused: bool, icons: &mut super::icons::Icons) -> Option<Drawn> {
     // (the list of every session closes itself when the last one does)
     app.refresh_session_list();
     if !app.overlay.is_open() {
@@ -35,20 +35,30 @@ pub fn draw(app: &mut App, ui: &mut Ui, canvas: &mut TuiCanvas, window: Rect, bo
     app.launcher_asks();
     let prev = ui.layer();
     let start = ui.group_start();
+    // Leave the list in place while asking whether to stop a busy session.
+    if let Some(list) = app.overlay.visible_session_list() {
+        let marks: Vec<_> = list.entries.iter().map(|e| {
+            let project = app.panes.get(&e.pane).and_then(|p| p.as_term_ref())
+                .filter(|_| e.project_key != crate::panes::term::ORCHESTRATOR_KEY)
+                .map_or(super::Look::Letter, |t| icons.look(&e.project_key, &t.meta.project.root));
+            (e.pane, super::chrome::session_mark(app, e.pane, ui.t), project)
+        }).collect();
+        let active = focused && app.session_list_open();
+        if let Some(v) = app.overlay.visible_session_list_mut() {
+            crate::session_list::gui::draw(v, ui, body, &marks, active);
+        }
+        if matches!(app.overlay, Overlay::Confirm(_)) {
+            // Text and pictures are batched separately from fills within a layer.
+            ui.layer();
+        }
+    }
     let native = match &app.overlay {
         Overlay::Palette(_) => palette::draw(app, ui, window, time),
         Overlay::Help(_) => help::draw(app, ui, window, time),
         Overlay::Resume(_) => resume::draw(app, ui, window, time),
         Overlay::Confirm(_) => confirm::draw(app, ui, window, time),
         Overlay::Quips(id) => { let id = *id; super::focus::draw_quips_overlay(app, ui, id, window); true }
-        Overlay::Sessions(v) => {
-            // each session's mark, as its tab shows it
-            let marks: Vec<_> = v.entries.iter().map(|e| (e.pane, super::chrome::session_mark(app, e.pane, ui.t))).collect();
-            match &mut app.overlay {
-                Overlay::Sessions(v) => crate::session_list::gui::draw(v, ui, body, &marks, focused),
-                _ => false,
-            }
-        }
+        Overlay::Sessions(_) => true,
         _ => {
             let alt = app.alt_down.is_some_and(|t| t.elapsed() >= crate::app::alt_hints::HOLD);
             let cx = Cx { svc: &app.svc, keymap: &app.keymap, time, focused, alt };
@@ -86,6 +96,11 @@ pub fn draw(app: &mut App, ui: &mut Ui, canvas: &mut TuiCanvas, window: Rect, bo
 
 /// Target `n` of the natively drawn overlay was clicked.
 pub fn click(g: &mut Gui, n: usize, p: Point, button: CButton, m: KeyModifiers, count: u32) {
+    if button == CButton::Middle && let Overlay::Sessions(v) = &g.app.overlay {
+        let o = crate::session_list::gui::middle(v, n, count);
+        g.app.session_list_outcome(o);
+        return;
+    }
     if button != CButton::Left {
         return;
     }

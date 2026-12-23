@@ -1,7 +1,7 @@
-//! Token authentication, identical to Just Terminal's:
+//! Pairing tokens, plus separate account authorization for the relay and web client:
 //!
 //! * loopback peers need no token;
-//! * everyone else presents it as `x-terminal-web-token: <token>`,
+//! * other clients without an account session present it as `x-terminal-web-token: <token>`,
 //!   `Authorization: Bearer <token>` or `?token=<token>`;
 //! * the token is 24 random bytes, base64url without padding, persisted in
 //!   `<data_root>/.terminal-web-token`.
@@ -120,7 +120,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 /// Route layer guarding every API and websocket route.
 pub(crate) async fn auth_middleware(
     State(state): State<AppState>,
-    request: Request<axum::body::Body>,
+    mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
     let peer = request
@@ -130,7 +130,13 @@ pub(crate) async fn auth_middleware(
     // A request that came down the account relay carries no pairing token: the account server checked who is
     // asking before it sent it, and only the relay's own door can mark a request this way (`relay.rs`).
     let relayed = request.extensions().get::<crate::relay::RelayPeer>().is_some();
-    if relayed || is_authorized(peer, request.headers(), request.uri(), &state.token) {
+    if !relayed && let Some(session) = crate::web_auth::session(&state, &request) {
+        if !crate::web_auth::allowed(request.uri().path()) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        request.extensions_mut().insert(session);
+        next.run(request).await
+    } else if relayed || is_authorized(peer, request.headers(), request.uri(), &state.token) {
         next.run(request).await
     } else {
         (

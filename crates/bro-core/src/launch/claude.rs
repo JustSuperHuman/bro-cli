@@ -267,6 +267,11 @@ pub(super) fn build(spec: &LaunchSpec, ctx: &LaunchCtx, r: &Resolved) -> anyhow:
         _ => (target_profile.as_str(), backend.as_str()),
     };
     let mut extra_settings = bro_mod(&mut cmd, &mut args, ctx, mod_profile, mod_backend);
+    if let Some(brief) = cmd.telegram_brief(&spec.cwd) {
+        let prompt = caveman::combined_prompt_file(&[brief])?;
+        let end = options_end(&args);
+        args.splice(end..end, [PROMPT_FILE.to_string(), prompt.to_string_lossy().into_owned()]);
+    }
     if spec.orchestrator {
         orchestrator_args(&mut args, &config_dir, ctx, spec)?;
     } else if let (Some(scope), Some(bin)) = (crate::peers::Scope::of(&ctx.claude_env), &ctx.bro_bin) {

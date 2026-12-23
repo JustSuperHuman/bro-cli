@@ -242,6 +242,9 @@ pub struct App {
     pub(crate) stack_focus: Option<PaneId>,
     /// Keep newly opened sessions in the all-sessions grid.
     tile_all: bool,
+    /// Desktop stack with just the focused session open for input.
+    #[cfg(feature = "gui")]
+    full_width: bool,
     /// Sessions kept out of the grid while minimized sessions are hidden.
     minimized: Vec<PaneId>,
     /// Show minimized sessions in the full grid without restoring their state.
@@ -406,6 +409,8 @@ impl App {
             stack: vec![],
             stack_focus: None,
             tile_all: false,
+            #[cfg(feature = "gui")]
+            full_width: false,
             minimized: vec![],
             show_minimized: false,
             tile_project: None,
@@ -506,6 +511,8 @@ impl App {
     }
 
     fn clear_stack(&mut self) {
+        #[cfg(feature = "gui")]
+        { self.full_width = false; }
         self.stack.clear();
         self.stack_focus = None;
         self.stack_zoom = false;

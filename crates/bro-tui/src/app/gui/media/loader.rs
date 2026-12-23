@@ -15,6 +15,8 @@ use std::time::Duration;
 /// The last number in `Image`, `Pdf` and `Player` is the request's: a result for an older one is stale.
 pub enum Job {
     Thumb(PathBuf),
+    /// The storyboard's large preview (up to 460 logical pixels across).
+    Storyboard(PathBuf),
     Image(PathBuf, u32, u64),
     /// a PDF's page (0-based), drawn to fit that many pixels: it comes back as an [`Done::Image`]
     Pdf(PathBuf, usize, u32, u64),
@@ -23,6 +25,7 @@ pub enum Job {
 
 pub enum Done {
     Thumb(PathBuf, Result<Rgba, String>),
+    Storyboard(PathBuf, Result<Rgba, String>),
     Image(PathBuf, u64, Result<Image, String>),
     Player(PathBuf, u64, Result<Player, String>),
 }
@@ -49,6 +52,7 @@ impl Job {
     fn failed(&self, e: &str) -> Done {
         match self {
             Job::Thumb(p) => Done::Thumb(p.clone(), Err(e.into())),
+            Job::Storyboard(p) => Done::Storyboard(p.clone(), Err(e.into())),
             Job::Image(p, _, g) | Job::Pdf(p, _, _, g) => Done::Image(p.clone(), *g, Err(e.into())),
             Job::Player(p, _, g) => Done::Player(p.clone(), *g, Err(e.into())),
         }
@@ -56,6 +60,10 @@ impl Job {
 
     fn run(self) -> Done {
         match self {
+            Job::Storyboard(p) => {
+                let result = bro_media::thumbnail(&p, 1024);
+                Done::Storyboard(p, result)
+            }
             Job::Thumb(p) => {
                 let r = bro_media::thumbnail(&p, THUMB);
                 Done::Thumb(p, r)

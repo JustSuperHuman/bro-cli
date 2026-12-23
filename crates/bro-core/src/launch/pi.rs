@@ -372,6 +372,9 @@ pub(super) fn build(spec: &LaunchSpec, ctx: &LaunchCtx, r: &Resolved) -> anyhow:
     }
     // Both read the file when given a path; omp's help documents the `=` form.
     let mut prompts: Vec<std::path::PathBuf> = vec![];
+    if let Some(brief) = cmd.telegram_brief(&spec.cwd) {
+        prompts.push(crate::caveman::combined_prompt_file(&[brief])?);
+    }
     if automation.managed() {
         prompts.push(automation.prompt_file(spec.harness)?);
     }

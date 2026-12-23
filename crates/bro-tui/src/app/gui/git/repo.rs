@@ -3,12 +3,12 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::HashMap,
-    io::Read,
+    io::{BufWriter, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
-use super::review::Source;
+use super::{Notice, review::Source};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct File {
@@ -22,6 +22,16 @@ pub(super) struct File {
 }
 
 impl File {
+    /// Do not open a Windows device as a working file. A tracked deletion
+    /// still needs to be stageable, and index entries can always be unstaged.
+    pub fn reserved(&self) -> bool {
+        cfg!(windows) && !self.staged && self.kind != 'D' && reserved_path(&self.path)
+    }
+
+    pub fn reserved_message(&self) -> String {
+        reserved_message(&self.path)
+    }
+
     pub fn paths(&self) -> Vec<&str> {
         let mut paths = vec![self.path.as_str()];
         if let Some(old) = &self.old {
@@ -153,14 +163,57 @@ fn command(dir: &Path, program: &str) -> Command {
     cmd
 }
 
+const GIT_OUTPUT: &str = "\n\nGit output\n";
+
+fn reserved_path(path: &str) -> bool {
+    path.split(['/', '\\']).any(bro_core::util::windows_reserved_name)
+}
+
+fn reserved_message(path: &str) -> String {
+    format!("“{path}” uses a reserved Windows name. Rename it or add its path to .git/info/exclude.")
+}
+
+pub(super) fn error_preview(message: &str) -> &str {
+    message.split_once(GIT_OUTPUT).map_or(message, |(reason, _)| reason)
+}
+
+/// Git can print one line-ending warning per file before it reports the
+/// failure. Keep the original output for Copy full message, after the reason.
+pub(super) fn git_failure(op: &str, output: &str) -> String {
+    let output = output.trim();
+    if cfg!(windows) && op == "add" {
+        for line in output.lines() {
+            let path = line
+                .strip_prefix("error: unable to index file '")
+                .or_else(|| line.strip_prefix("error: invalid path '"))
+                .and_then(|p| p.strip_suffix('\''));
+            if let Some(path) = path.filter(|p| reserved_path(p)) {
+                return format!("{}{GIT_OUTPUT}{output}", reserved_message(path));
+            }
+        }
+    }
+    let cause = output
+        .lines()
+        .find(|line| line.starts_with("error: ") || line.starts_with("fatal: "));
+    if let Some(cause) = cause.filter(|line| !output.starts_with(*line)) {
+        let reason = cause.split_once(": ").map_or(cause, |(_, reason)| reason);
+        return format!("git {op} failed. {reason}{GIT_OUTPUT}{output}");
+    }
+    format!("git {op} failed. {output}")
+}
+
 fn run(dir: &Path, program: &str, args: &[&str]) -> Result<String> {
+    run_with_input(dir, program, args, Stdio::null())
+}
+
+fn run_with_input(dir: &Path, program: &str, args: &[&str], input: Stdio) -> Result<String> {
     // Scope literal pathspecs to commands which take user filenames. Inheriting
     // this setting in stash breaks its own internal cleanup of untracked files.
     let mut cmd = command(dir, program);
     if program == "git" && matches!(args[0], "add" | "rm" | "restore") {
         cmd.arg("--literal-pathspecs");
     }
-    let result = cmd.args(args).output().with_context(|| {
+    let result = cmd.stdin(input).args(args).output().with_context(|| {
         if program == "gh" {
             "Can't start GitHub CLI. Install gh and sign in with gh auth login."
         } else {
@@ -173,11 +226,11 @@ fn run(dir: &Path, program: &str, args: &[&str]) -> Result<String> {
         } else {
             &result.stderr
         };
-        bail!(
-            "{program} {} failed. {}",
-            args[0],
-            String::from_utf8_lossy(error).trim()
-        );
+        let output = String::from_utf8_lossy(error);
+        if program == "git" {
+            bail!("{}", git_failure(args[0], &output));
+        }
+        bail!("{program} {} failed. {}", args[0], output.trim());
     }
     // Refuse an unrepresentable filename instead of targeting another file.
     String::from_utf8(result.stdout).context("Git returned text that isn't UTF-8.")
@@ -372,7 +425,12 @@ pub(super) fn scan(dir: &Path, detailed: bool) -> Result<Repo> {
     // Git's numstat omits untracked paths. Only read small regular files, with
     // a total budget, so an unignored build folder doesn't stall refresh.
     let mut remaining = 4 * 1024 * 1024;
-    for file in repo.files.iter_mut().filter(|f| f.kind == '?').take(256) {
+    for file in repo
+        .files
+        .iter_mut()
+        .filter(|f| f.kind == '?' && !f.reserved())
+        .take(256)
+    {
         let path = root.join(&file.path);
         let Ok(meta) = path.symlink_metadata() else { continue };
         if !meta.is_file() || meta.len() > remaining.min(512 * 1024) {
@@ -685,7 +743,64 @@ pub(super) fn verify(repo: &Repo, op: &Op) -> Result<Repo> {
     Ok(current)
 }
 
-pub(super) fn execute(repo: &Repo, op: &Op) -> Result<String> {
+/// Only take the exceptional path when the freshly verified status contains
+/// device names. Send all eligible paths in one Git operation so large repos
+/// don't hit the Windows command-line limit or leave a partially staged batch.
+fn stage_all(current: &Repo) -> Result<Notice> {
+    ensure!(!current.conflicts(), "Resolve and stage each conflict first.");
+    let changes = &current.files[current.staged()..];
+    let skipped: Vec<_> = changes
+        .iter()
+        .filter(|f| f.reserved())
+        .map(|f| f.path.clone())
+        .collect();
+    if skipped.is_empty() {
+        git(&current.root, &["add", "-A", "--", "."])?;
+        return Ok(Notice::Success("Staged all changes.".into()));
+    }
+    let count = changes.len() - skipped.len();
+    if count > 0 {
+        // An anonymous file avoids pipe backpressure when Git prints many
+        // line-ending warnings. Never change ignore files or Git configuration.
+        let mut input = tempfile::tempfile().context("Can't prepare the list of files to stage.")?;
+        {
+            let mut paths = BufWriter::new(&mut input);
+            for file in changes.iter().filter(|f| !f.reserved()) {
+                for path in file.paths() {
+                    paths.write_all(path.as_bytes())?;
+                    paths.write_all(&[0])?;
+                }
+            }
+            paths.flush()?;
+        }
+        input.rewind()?;
+        run_with_input(
+            &current.root,
+            "git",
+            &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            input.into(),
+        )?;
+    }
+    let staged = match count {
+        0 => "Nothing staged.".to_string(),
+        1 => "Staged 1 change.".to_string(),
+        n => format!("Staged {n} changes."),
+    };
+    let summary = if skipped.len() == 1 {
+        format!("{staged} Skipped “{}” because Windows reserves that name.", skipped[0])
+    } else {
+        format!(
+            "{staged} Skipped {} paths with reserved Windows names. Copy this message for the list.",
+            skipped.len()
+        )
+    };
+    Ok(Notice::Skipped {
+        summary,
+        paths: skipped,
+    })
+}
+
+pub(super) fn execute(repo: &Repo, op: &Op) -> Result<Notice> {
     let dir = &repo.root;
     let current = verify(repo, op)?;
     let output = match op {
@@ -695,14 +810,15 @@ pub(super) fn execute(repo: &Repo, op: &Op) -> Result<String> {
             bro_core::projects::clear_cache();
             result
         }
-        Op::Stage(file) | Op::Unstage(file) => {
-            let mut args = if matches!(op, Op::Stage(_)) {
-                ensure!(
-                    file.is_some() || !current.conflicts(),
-                    "Resolve and stage each conflict first."
-                );
-                vec!["add", "-A", "--"]
-            } else if repo.head.is_empty() {
+        Op::Stage(None) => return stage_all(&current),
+        Op::Stage(Some(file)) => {
+            ensure!(!file.reserved(), "{}", file.reserved_message());
+            let mut args = vec!["add", "-A", "--"];
+            args.extend(file.paths());
+            git(dir, &args)?
+        }
+        Op::Unstage(file) => {
+            let mut args = if repo.head.is_empty() {
                 vec!["rm", "--cached", "-r", "--"]
             } else {
                 vec!["restore", "--staged", "--"]
@@ -776,6 +892,7 @@ pub(super) fn execute(repo: &Repo, op: &Op) -> Result<String> {
             if *open {
                 let target = if new { name } else { &repo.destination };
                 return pr(repo, target, message.lines().next().unwrap_or_default(), &repo.base, "")
+                    .map(Notice::Success)
                     .context("Committed and pushed. Couldn't create the pull request");
             }
             output
@@ -785,6 +902,7 @@ pub(super) fn execute(repo: &Repo, op: &Op) -> Result<String> {
             if *open {
                 let title = &repo.history.first().context("No commits yet.")?.subject;
                 return pr(repo, &repo.destination, title, &repo.base, "")
+                    .map(Notice::Success)
                     .context("Pushed. Couldn't create the pull request");
             }
             "Pushed to ".to_owned() + &repo.target()
@@ -829,9 +947,9 @@ pub(super) fn execute(repo: &Repo, op: &Op) -> Result<String> {
         Op::Stash(message) => git(dir, &["stash", "push", "--include-untracked", "-m", message])?,
         Op::Apply(id) => git(dir, &["stash", "apply", id])?,
     };
-    Ok(if output.trim().is_empty() {
+    Ok(Notice::Success(if output.trim().is_empty() {
         format!("{} complete", op.label())
     } else {
         output.trim().into()
-    })
+    }))
 }

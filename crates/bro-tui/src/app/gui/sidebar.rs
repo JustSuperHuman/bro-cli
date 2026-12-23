@@ -11,7 +11,7 @@
 //! the sessions here.
 
 mod compact;
-pub(super) use compact::project_icon;
+pub(crate) use compact::project_icon;
 
 use super::actions::Action;
 use super::chrome::{harness_mark, session_badge, session_mark, status_dot};
@@ -78,7 +78,7 @@ impl SideState {
 
 /// The scrollbar's track and thumb for a list `view` px tall over `content` px scrolled `scroll` down (the same
 /// geometry [`widgets::scrollbar`] draws): (track, thumb top, thumb height).
-fn bar_geometry(view: Rect, content: f32, scroll: f32) -> Option<(Rect, f32, f32)> {
+pub(super) fn bar_geometry(view: Rect, content: f32, scroll: f32) -> Option<(Rect, f32, f32)> {
     if content <= view.h + 0.5 {
         return None;
     }

@@ -47,6 +47,22 @@ impl Overlay {
     pub fn fills_body(&self) -> bool {
         matches!(self, Overlay::Launcher(_) | Overlay::Sessions(_))
     }
+
+    /// Keep the list visible behind its own close confirmation, without
+    /// treating the dialog as an interactive page.
+    pub(super) fn visible_session_list(&self) -> Option<&crate::session_list::SessionList> {
+        match self {
+            Overlay::Sessions(v) | Overlay::Confirm(Confirm { action: ConfirmAction::CloseFromList(_, v), .. }) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub(super) fn visible_session_list_mut(&mut self) -> Option<&mut crate::session_list::SessionList> {
+        match self {
+            Overlay::Sessions(v) | Overlay::Confirm(Confirm { action: ConfirmAction::CloseFromList(_, v), .. }) => Some(v),
+            _ => None,
+        }
+    }
 }
 
 /// What's being resumed.
@@ -101,6 +117,7 @@ pub enum ConfirmAction {
     SystemDesktop(i64),
     Quit,
     Close(PaneId),
+    CloseFromList(PaneId, Box<crate::session_list::SessionList>),
     /// take a project off the sidebar, ending its running sessions
     CloseProject(std::path::PathBuf),
     /// replace the session server, ending its sessions (agents come back resumed)
@@ -179,6 +196,7 @@ impl App {
             }
             (true, ConfirmAction::Quit) => self.quit = true,
             (true, ConfirmAction::Close(id)) => self.close(id),
+            (_, ConfirmAction::CloseFromList(id, list)) => self.return_to_list(list, yes.then_some(id)),
             (true, ConfirmAction::CloseProject(root)) => self.close_project_now(root),
             (true, ConfirmAction::RestartServer) => self.restart_server(),
             (true, ConfirmAction::BringBack) => self.bring_back_lost(),

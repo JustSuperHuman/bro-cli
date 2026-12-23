@@ -14,10 +14,11 @@ use ratatui::{
 };
 
 impl App {
-    /// Where panes go: the whole body (sessions are switched from the sidebar and the session tabs, which sit
-    /// above it).
+    /// The desktop can lay out more rows than fit in the window. Keep the viewport
+    /// in `body` for new terminals and use the full grid for divider and edge drags.
     pub(super) fn body_panes(&self) -> Rect {
-        self.body
+        let bottom = self.outer.iter().map(|(_, r)| r.bottom()).max().unwrap_or(0);
+        Rect { height: self.body.height.max(bottom.saturating_sub(self.body.y)), ..self.body }
     }
 
     pub(super) fn clamp_sidebar_width(width: u16, screen_width: u16) -> u16 {
@@ -123,7 +124,7 @@ impl App {
         }
         // so does the list of every session
         self.refresh_session_list();
-        if let super::overlays::Overlay::Sessions(v) = &mut self.overlay {
+        if let Some(v) = self.overlay.visible_session_list_mut() {
             crate::session_list::draw(f, self.body, v, &t, time);
         }
         self.draw_selection(f);

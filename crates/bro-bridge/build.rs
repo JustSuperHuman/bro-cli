@@ -1,5 +1,5 @@
-//! Embeds the Just Terminal web client (`web/`, a copy of
-//! `tools/terminal-web/dist/client`) into the crate as a static asset table.
+//! Embeds the Bro web client (`web/`, built by `npm run build` in
+//! `web-client/`) into the crate as a static asset table.
 //!
 //! Generates `$OUT_DIR/embedded_client.rs` containing
 //! `static EMBEDDED_CLIENT_ASSETS: &[EmbeddedClientAsset]`. When `web/` is

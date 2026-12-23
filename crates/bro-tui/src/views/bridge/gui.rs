@@ -1,8 +1,6 @@
-//! The bridge view in the desktop app: pairing for the Just Terminal phone app and web client — whether it
-//! runs (with a switch), the pairing QR drawn as real modules, the URLs with their tokens masked until you
-//! reveal them, and a copy button per URL. Keys (t, r, j/k, c) reach [`super::BridgeView`] as before.
+//! Bro's desktop bridge view. Web links start account sign-in. The key and QR code still pair directly.
 
-use super::{BridgeView, mask, show_url};
+use super::{BridgeView, mask, web_address};
 use crate::alerts::Kind;
 use crate::app::gui::actions::Action;
 use crate::app::gui::kit::{Cursor, Style, Ui, radius, size, weight, widgets};
@@ -24,6 +22,8 @@ const REVEAL: usize = 2;
 const URL: usize = 100;
 /// `COPY + i`: copy URL `i`.
 const COPY: usize = 200;
+/// Copy the address without its pairing token.
+const WEB: usize = 300;
 
 const PAD: f32 = 28.0;
 const MAX_W: f32 = 980.0;
@@ -75,12 +75,12 @@ pub(crate) fn draw(v: &mut BridgeView, ui: &mut Ui, area: Rect, cx: &mut Cx) -> 
     let br = Rect::new(head.right() - bw, head.y + 2.0, bw, 32.0);
     icon_text_button(ui, br, "\u{F0425}", label, loud, Action::View(cx.id, POWER));
     header(ui, Rect { w: br.x - 16.0 - head.x, ..head }, &s);
-    let blurb = "Pair the Just Terminal app or open a URL in a browser: your agent sessions show up there live.";
+    let blurb = "Use a web link to sign in with Just Superhuman. The key button and QR code include a private pairing token.";
     let bb = ui.para(blurb, Style::new(size::BODY, weight::REGULAR, t.muted), page.w, Some(2));
     ui.draw(&bb, Point::new(page.x, head.bottom() + 10.0));
 
     let foot_y = area.bottom() - 30.0;
-    hints(ui, Point::new(page.x, foot_y), &[("t", if s.enabled { "turn off" } else { "turn on" }), ("r", if v.reveal { "hide token" } else { "reveal token" }), ("j/k", "pick url"), ("c", "copy url")]);
+    hints(ui, Point::new(page.x, foot_y), &[("w", "copy web link"), ("c", "copy pairing link"), ("j/k", "pick"), ("r", if v.reveal { "hide token" } else { "reveal token" }), ("t", if s.enabled { "turn off" } else { "turn on" })]);
 
     let top = head.bottom() + 10.0 + bb.h + 26.0;
     let body = Rect::new(page.x, top, page.w, (foot_y - 14.0 - top).max(0.0));
@@ -108,7 +108,7 @@ pub(crate) fn draw(v: &mut BridgeView, ui: &mut Ui, area: Rect, cx: &mut Cx) -> 
     y += 30.0;
     v.sel = v.sel.min(st.urls.len().saturating_sub(1));
     for (i, u) in st.urls.iter().enumerate() {
-        url_row(ui, Rect::new(left.x, y, left.w, row_h), i, u, &st.token, v.sel == i, v.reveal, folded, cx);
+        url_row(ui, Rect::new(left.x, y, left.w, row_h), i, u, v.sel == i, v.reveal, folded, cx);
         y += row_h + 4.0;
     }
     y += 18.0;
@@ -192,21 +192,28 @@ fn off(ui: &mut Ui, body: Rect, s: &Snap) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn url_row(ui: &mut Ui, r: Rect, i: usize, url: &str, token: &str, on: bool, reveal: bool, folded: bool, cx: &Cx) {
+fn url_row(ui: &mut Ui, r: Rect, i: usize, url: &str, on: bool, reveal: bool, folded: bool, cx: &Cx) {
     let t = ui.t;
-    let hot = widgets::row(ui, r, ("bridge-url", cx.id, i), on, Action::View(cx.id, URL + i));
+    widgets::row(ui, r, ("bridge-url", cx.id, i), on, Action::View(cx.id, URL + i));
     let k = kind(i, url);
-    // copy, while the row is hovered or picked
+    let address = web_address(url);
     let copy = Rect::new(r.right() - 38.0, r.y + (r.h - 32.0) / 2.0, 32.0, 32.0);
-    let show = if on { 1.0 } else { hot };
-    if show > 0.02 {
-        if widgets::icon_button(ui, copy, "\u{F018F}", t.muted.fade(show), Action::View(cx.id, COPY + i)) {
-            widgets::tooltip(ui, copy, "copy url");
-        }
-    } else {
-        ui.hit(copy, Action::View(cx.id, COPY + i));
+    if address != url && widgets::icon_button(ui, copy, "\u{F0306}", t.muted, Action::View(cx.id, COPY + i)) {
+        widgets::tooltip(ui, copy, "Copy pairing link with access token");
     }
-    let shown = show_url(url, token, reveal);
+    let label = "Copy web link";
+    let width = if r.w < 440.0 { 32.0 } else { icon_text_button_width(ui, label) };
+    let web = Rect::new(copy.x - width - 4.0, copy.y, width, 32.0);
+    let action = Action::View(cx.id, WEB + i);
+    let hovered = if r.w < 440.0 {
+        widgets::icon_button(ui, web, "\u{F018F}", t.inline, action)
+    } else {
+        icon_text_button(ui, web, "\u{F018F}", label, widgets::Kind::Ghost, action)
+    };
+    if hovered {
+        widgets::tooltip(ui, web, "Copy web link without a token");
+    }
+    let shown = if reveal { url } else { address };
     let c = if on { t.text } else { t.text.mix(t.muted, 0.35) };
     let url_st = Style { weight: if on { weight::SEMIBOLD } else { weight::REGULAR }, ..Style::mono(size::BODY, c) };
     let icon_c = if on { t.text } else { t.faint };
@@ -216,13 +223,13 @@ fn url_row(ui: &mut Ui, r: Rect, i: usize, url: &str, token: &str, on: bool, rev
         let l1 = Rect::new(r.x + 12.0, r.y + 7.0, r.w - 60.0, 18.0);
         ui.icon(Rect::new(l1.x, l1.y, 16.0, l1.h), kind_icon(k), size::BODY, icon_c);
         ui.label_in(Rect::new(l1.x + 24.0, l1.y, l1.w - 24.0, l1.h), k, kind_st, Align::Left);
-        ui.label_in(Rect::new(l1.x, r.y + 27.0, (copy.x - 8.0 - l1.x).max(1.0), 20.0), &shown, url_st, Align::Left);
+        ui.label_in(Rect::new(l1.x, r.y + 27.0, (web.x - 8.0 - l1.x).max(1.0), 20.0), shown, url_st, Align::Left);
         return;
     }
     ui.icon(Rect::new(r.x + 12.0, r.y, 18.0, r.h), kind_icon(k), size::TITLE, icon_c);
     ui.label_in(Rect::new(r.x + 40.0, r.y, 100.0, r.h), k, kind_st, Align::Left);
     let x = r.x + 148.0;
-    ui.label_in(Rect::new(x, r.y, (copy.x - 10.0 - x).max(1.0), r.h), &shown, url_st, Align::Left);
+    ui.label_in(Rect::new(x, r.y, (web.x - 10.0 - x).max(1.0), r.h), shown, url_st, Align::Left);
 }
 
 /// The pairing QR from the half-block rows (`█` both halves light, `▀` top, `▄` bottom, ` ` none): its side in
@@ -310,19 +317,6 @@ fn draw_qr(ui: &mut Ui, at: Point, room: f32, n: usize, dark: &[bool]) {
     ui.label_in(Rect::new(cap.x + room / 2.0 - 26.0, cap.y, 100.0, cap.h), "scan to pair", Style::new(size::SMALL, weight::MEDIUM, t.muted), Align::Left);
 }
 
-/// Copy URL `i` (the terminal UI's `c`).
-fn copy(v: &mut BridgeView, i: usize, cx: &mut Cx) {
-    let url = match &cx.svc.state().bridge.status {
-        Avail::Ready(s) => s.urls.get(i).cloned(),
-        _ => None,
-    };
-    if let Some(u) = url {
-        v.sel = i;
-        crate::clip::copy(&u);
-        cx.toast(Kind::Info, "copied the pairing URL (it includes the token)");
-    }
-}
-
 /// Target `n` was clicked.
 pub(crate) fn click(v: &mut BridgeView, n: usize, _p: Point, _mods: KeyModifiers, count: u32, cx: &mut Cx) {
     match n {
@@ -333,12 +327,13 @@ pub(crate) fn click(v: &mut BridgeView, n: usize, _p: Point, _mods: KeyModifiers
             cx.toast(Kind::Bridge, if on { "starting the bridge…" } else { "bridge off" });
         }
         REVEAL => v.reveal = !v.reveal,
-        n if (COPY..COPY + 100).contains(&n) => copy(v, n - COPY, cx),
-        // a double click copies the URL too
+        n if (COPY..COPY + 100).contains(&n) => v.copy_link(n - COPY, false, cx),
+        n if (WEB..WEB + 100).contains(&n) => v.copy_link(n - WEB, true, cx),
+        // Double click copies the displayed URL.
         n if (URL..URL + 100).contains(&n) => {
             v.sel = n - URL;
             if count >= 2 {
-                copy(v, n - URL, cx);
+                v.copy_link(n - URL, !v.reveal, cx);
             }
         }
         _ => {}

@@ -1,4 +1,8 @@
-Connect this computer to your Just Superhuman account with `bro jsh login`, then `bro computers enable`. You can also switch on "System desktop and commands" under Settings → Remote Control → JustConnect. Enabling installs the RMM agent with OS administrator permission. Your account owns the connection; you, account admins and IT Admins can access it.
+Sign in with `bro jsh login`, then run `bro computers enable` or turn on **System desktop and commands** under Settings → Remote Control → JustConnect. This lets you, account admins and authorized support staff control the desktop and run commands. Bro checks for a linked RMM agent first. If the computer needs a new agent, the operating system asks for administrator permission to install it.
+
+If the computer already has an agent that needs linking, Settings shows **Awaiting approval**. Ask your RMM administrator for a JustConnect approval file for this computer and organization. Keep Bro open and save the file at the path shown in Settings (normally `~/.bro/jsh/rmm-claim.json`). Bro waits up to 20 minutes, links the existing agent and deletes the file after success. Select the switch again to cancel. Waiting leaves your phone access unchanged.
+
+If the file arrives later, turn the switch on again or run `bro computers enable --claim-file <file>`. The approval expires 20 minutes after your administrator issues it. Once linked, turning access off and on reuses that link. The agent keeps its current client, site and monitoring policies.
 
 Everything Bro does on another computer goes through that account connection. There is no address to type, no port to open and no key to copy: a computer is reachable when it is on your account, its access is on and Bro is running there.
 
@@ -25,6 +29,8 @@ A computer with Bro closed, or with no Bro at all, still has a page in the app w
 Who can open a computer from a phone is who can reach it anywhere else on the account: you, account admins and IT Admins. Just Superhuman staff can open any account's computers to support it. The Remote Control page names whoever is connected ("James Greene, through your account", with "Just Superhuman support" added for staff), and turning off "System desktop and commands" disconnects them at once. A phone that comes in through the account is never treated as this computer: it can't change the account Bro is signed in to or turn JustConnect on or off here.
 
 Bro older than 2.1.58 can't be opened this way. The app says so, and the computer's page still offers its desktop and command line.
+
+Bro on a computer reaches the computers on the account it is signed in to. Your other accounts, and staff access to customers' computers, open from the phone app or the console.
 
 ## From a terminal
 
@@ -60,6 +66,6 @@ When the account server can't be reached, the worker stays away a little longer 
 
 A request that got no answer is repeated with the same request ID, which the server answers with the job it already made: the work runs once.
 
-`bro computers disable` stops new access and queued work but leaves the monitoring agent installed. Signing out stops the local Bro worker and clears computer selection; disable the computer in JustConnect to stop account access through RMM too. If a job is `unknown`, check its history before submitting it again: delivery may have succeeded without a response.
+`bro computers disable` stops new access and queued work but leaves the monitoring agent installed. To open only your own sessions from your phone after that, run `bro computers phone on` or turn on **Phone and web access**; the desktop and commands stay off. Signing out stops the local Bro worker and clears computer selection; disable the computer in JustConnect to stop account access through RMM too. If a job is `unknown`, check its history before submitting it again: delivery may have succeeded without a response.
 
 Deployment settings, the API contract, platform requirements and the account transfer procedure are in the Tactical RMM repository's `docs/justconnect.md`. A live pilot is required to verify the deployed installer and MeshCentral configuration.

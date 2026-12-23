@@ -77,6 +77,16 @@ pub fn installed() -> Option<Installed> {
     quick_installed().or_else(registered)
 }
 
+/// The bundled stdio server knows the tools even before the browser starts. Only
+/// use it for Bro's own endpoint. Older and third-party bridges still work over HTTP.
+pub(crate) fn stdio_proxy() -> Option<PathBuf> {
+    let install = installed()?;
+    let bridge = if install.quick_install() { "bridge" } else { "app/native-server" };
+    let dir = install.dir.join(bridge).join("dist").join("mcp");
+    let script = dir.join("mcp-server-stdio.js");
+    (script.is_file() && read_json(&dir.join("stdio-config.json"))?.get("url")? == MCP_URL).then_some(script)
+}
+
 fn shipped_skill(root: &Path) -> Option<PathBuf> {
     Some(root.join("skills").join(crate::tool_skills::BROWSER)).filter(|s| s.join("SKILL.md").is_file())
 }
@@ -313,6 +323,10 @@ mod tests {
         assert!(!found.quick_install());
         assert_eq!(shown_folder(), root);
         assert!(after_install().contains(&root.display().to_string()) && after_install().contains("in place of that bridge"));
+        let proxy = root.join("app/native-server/dist/mcp/mcp-server-stdio.js");
+        crate::util::atomic_write(&proxy, b"// proxy").unwrap();
+        crate::util::write_json_pretty(&proxy.with_file_name("stdio-config.json"), &serde_json::json!({"url": MCP_URL})).unwrap();
+        assert_eq!(stdio_proxy(), Some(proxy));
 
         // The upstream bridge from npm ships no skill: its own package folder stands in for the root.
         let npm = sb.home().join("npm/node_modules/mcp-chrome-bridge");

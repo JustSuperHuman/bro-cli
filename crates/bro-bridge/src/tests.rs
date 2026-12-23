@@ -783,6 +783,12 @@ async fn agent_awaiting_input_raises_needs_input() {
         .unwrap();
     assert_eq!(context["agent"], "claude");
     assert_eq!(context["prompt"]["kind"], "single-select");
+    let draft = reqwest::Client::new()
+        .post(harness.url("/api/sessions/agent/compose"))
+        .json(&json!({ "guardPrompt": true, "text": "Save this draft for later" }))
+        .send().await.unwrap();
+    assert_eq!(draft.status(), 409);
+    assert!(harness.seen.lock().is_empty());
     let response = reqwest::Client::new()
         .post(harness.url("/api/sessions/agent/prompt-response"))
         .json(&json!({ "promptId": context["prompt"]["id"], "action": "select", "optionId": "option-1" }))

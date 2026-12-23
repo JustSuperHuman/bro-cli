@@ -1,4 +1,4 @@
-//! Bridge view: pairing for the Just Terminal phone app and web client — URLs, the token (masked until you
+//! Bridge view: access for the Bro phone app and web client — URLs, the token (masked until you
 //! reveal it), a pairing QR, connected clients, and an on/off toggle.
 
 /// Drawn by the desktop app (`bro gui`).
@@ -23,6 +23,28 @@ impl BridgeView {
     pub fn new() -> BridgeView {
         BridgeView::default()
     }
+
+    fn copy_link(&mut self, i: usize, web: bool, cx: &mut Cx) {
+        let url = match &cx.svc.state().bridge.status {
+            Avail::Ready(status) => status.urls.get(i).cloned(),
+            _ => None,
+        };
+        let Some(url) = url else { return };
+        self.sel = i;
+        let address = web_address(&url);
+        if web || address == url {
+            crate::clip::copy(address);
+            cx.toast(Kind::Info, "Copied the web link without a pairing token.");
+        } else {
+            crate::clip::copy(&url);
+            cx.toast(Kind::Info, "Copied the pairing link with its access token. Keep it private.");
+        }
+    }
+}
+
+/// The bridge adds the pairing credential in the query. Account sign-in uses the bare URL.
+fn web_address(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or_default()
 }
 
 /// `abcd…` → `••••••••wxyz` (last four kept).
@@ -53,7 +75,7 @@ impl Pane for BridgeView {
         let t = cx.theme;
         let st = cx.svc.state();
         let b = &st.bridge;
-        let area = ui::hint_line(f, area, &[("t", if b.enabled { "turn off" } else { "turn on" }), ("r", if self.reveal { "hide token" } else { "reveal token" }), ("j/k", "pick url"), ("c", "copy url")], t);
+        let area = ui::hint_line(f, area, &[("w", "copy web link"), ("c", "copy pairing link"), ("j/k", "pick"), ("r", if self.reveal { "hide token" } else { "reveal token" }), ("t", if b.enabled { "turn off" } else { "turn on" })], t);
         let row = |y: u16| Rect { y, height: 1, ..area };
         let mut y = area.y;
         let status = match &b.status {
@@ -68,7 +90,7 @@ impl Pane for BridgeView {
         };
         ui::line(f, row(y), status);
         y += 1;
-        ui::line(f, row(y), vec![Span::styled("  Pair the Just Terminal app or open a URL in a browser: your agent sessions show up there live.", muted(t))]);
+        ui::line(f, row(y), vec![Span::styled("  Use a web link to sign in with Just Superhuman, or scan the QR code to pair a phone.", muted(t))]);
         y += 2;
         let Avail::Ready(s) = &b.status else { return };
         // URLs + token on the left, QR on the right
@@ -123,16 +145,8 @@ impl Pane for BridgeView {
             }
             KeyCode::Char('j') | KeyCode::Down => self.sel += 1,
             KeyCode::Char('k') | KeyCode::Up => self.sel = self.sel.saturating_sub(1),
-            KeyCode::Char('c') | KeyCode::Enter => {
-                let url = match &cx.svc.state().bridge.status {
-                    Avail::Ready(s) => s.urls.get(self.sel).cloned(),
-                    _ => None,
-                };
-                if let Some(u) = url {
-                    crate::clip::copy(&u);
-                    cx.toast(Kind::Info, "copied the pairing URL (it includes the token)");
-                }
-            }
+            KeyCode::Char('c') | KeyCode::Enter => self.copy_link(self.sel, false, cx),
+            KeyCode::Char('w') => self.copy_link(self.sel, true, cx),
             _ => return false,
         }
         true
@@ -142,6 +156,13 @@ impl Pane for BridgeView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_links_keep_the_host_and_port_without_pairing_credentials() {
+        assert_eq!(web_address("http://192.168.0.5:10001/?token=secret"), "http://192.168.0.5:10001/");
+        assert_eq!(web_address("https://[::1]:10002/#secret"), "https://[::1]:10002/");
+        assert_eq!(web_address("http://localhost:10001/"), "http://localhost:10001/");
+    }
 
     #[test]
     fn masking() {

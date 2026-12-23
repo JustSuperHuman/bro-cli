@@ -248,6 +248,8 @@ pub struct Media {
     /// new items since the panel was last looked at
     pub unseen: usize,
     thumbs: HashMap<PathBuf, (Thumb, Option<SystemTime>)>,
+    /// Only selected scenes warrant a larger texture. Keep the last few for quick comparisons.
+    storyboard: Vec<(PathBuf, Thumbnail)>,
     /// thumbnails made as their pictures were pasted, to put up next frame
     primed: Vec<(PathBuf, Rgba)>,
     view: View,
@@ -376,6 +378,7 @@ impl Media {
             expanded: false,
             unseen: 0,
             thumbs: HashMap::new(),
+            storyboard: vec![],
             primed: vec![],
             view: View::None,
             loader: Loader::new(wake.clone()),
@@ -476,6 +479,9 @@ impl Media {
 
     /// The file changed on disk: its thumbnail and (when shown) the view load again.
     fn refresh(&mut self, path: &Path) {
+        if let Some(i) = self.storyboard.iter().position(|(p, _)| p == path) {
+            self.remove_frame(i);
+        }
         if let Some((Thumb::Ready(id, ..), _)) = self.thumbs.remove(path) {
             self.free.push(id);
         }
@@ -520,6 +526,28 @@ impl Media {
             Some((Thumb::Loading, _)) => Thumbnail::Loading,
             Some((Thumb::Failed, _)) => Thumbnail::Failed,
         }
+    }
+
+    fn remove_frame(&mut self, i: usize) {
+        if let (_, Thumbnail::Ready(id, ..)) = self.storyboard.remove(i) {
+            self.free.push(id);
+        }
+    }
+
+    /// Show the small thumbnail immediately if available, then the sharper preview when decoded.
+    pub fn storyboard_frame(&mut self, path: &Path) -> Thumbnail {
+        if let Some((_, state)) = self.storyboard.iter().find(|(p, _)| p == path) {
+            if matches!(state, Thumbnail::Ready(..)) {
+                return *state;
+            }
+        } else {
+            if self.storyboard.len() >= 6 {
+                self.remove_frame(0);
+            }
+            self.storyboard.push((path.into(), Thumbnail::Loading));
+            self.loader.ask(Job::Storyboard(path.into()));
+        }
+        self.thumb(path)
     }
 
     /// A picture just pasted: the thumbnail made from its pixels as it was read off the clipboard, put up before
@@ -618,6 +646,7 @@ impl Media {
     /// load again as they're drawn, the picture or video frame on view uploads again.
     pub fn gpu_lost(&mut self) {
         self.free.clear();
+        self.storyboard.clear();
         self.thumbs.retain(|_, (t, _)| !matches!(t, Thumb::Ready(..)));
         match &mut self.view {
             View::Image { tex, dirty, .. } => {
@@ -663,6 +692,17 @@ impl Media {
         }
         while let Ok(done) = self.loader.done.try_recv() {
             match done {
+                Done::Storyboard(p, result) => {
+                    if let Some((_, state)) = self.storyboard.iter_mut().find(|(path, _)| *path == p) {
+                        if let Thumbnail::Ready(id, ..) = *state {
+                            r.remove_image(id);
+                        }
+                        *state = match result {
+                            Ok(img) => Thumbnail::Ready(r.create_image(img.w, img.h, &img.px), img.w, img.h),
+                            Err(_) => Thumbnail::Failed,
+                        };
+                    }
+                }
                 Done::Thumb(p, Ok(img)) => {
                     let id = r.create_image(img.w, img.h, &img.px);
                     let m = mtime(&p);
@@ -2399,9 +2439,28 @@ mod tests {
         assert_eq!(mime(Path::new("clip.mp4")), Some("video/mp4"));
         assert_eq!(mime(Path::new("song.flac")), Some("audio/flac"));
         assert_eq!(mime(Path::new("doc.pdf")), Some("application/pdf"));
-        assert_eq!(mime(Path::new("scan.tiff")), None);
+        assert_eq!(mime(Path::new("scan.tiff")), Some("image/tiff"));
+        assert_eq!(mime(Path::new("file.unknown")), None);
         assert_eq!(fact_time(Some(1_000)), Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)));
         assert_eq!(fact_time(None), None);
+    }
+
+    #[test]
+    fn storyboard_previews_fall_back_to_thumbnails_and_release_old_textures() {
+        let mut media = Media::new(Arc::new(|| {}));
+        for i in 0..6 {
+            media.storyboard.push((format!("scene{i}.png").into(), Thumbnail::Ready(ImageId(i), 1024, 576)));
+        }
+        let path = Path::new("next.png");
+        media.thumbs.insert(path.into(), (Thumb::Ready(ImageId(9), 256, 144), None));
+        assert!(matches!(media.storyboard_frame(path), Thumbnail::Ready(ImageId(9), 256, 144)));
+        assert!(matches!(media.storyboard_frame(Path::new("scene1.png")), Thumbnail::Ready(ImageId(1), 1024, 576)));
+        assert_eq!(media.storyboard.len(), 6);
+        assert_eq!(media.free, vec![ImageId(0)]);
+        media.refresh(Path::new("scene1.png"));
+        assert_eq!(media.free, vec![ImageId(0), ImageId(1)]);
+        media.gpu_lost();
+        assert!(media.storyboard.is_empty());
     }
 
     #[test]

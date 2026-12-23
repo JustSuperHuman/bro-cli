@@ -292,7 +292,12 @@ fn server_message(body: &Value, status: u16) -> String {
 
 /// `POST /api/connect/v1/device`.
 pub fn start_device(origin: &str) -> anyhow::Result<DeviceStart> {
-    let body = json!({ "client": CLIENT, "device": device_name(), "version": env!("CARGO_PKG_VERSION") });
+    start_device_for(origin, CLIENT)
+}
+
+/// The web bridge needs a separately named, independently revocable sign-in.
+pub fn start_device_for(origin: &str, client: &str) -> anyhow::Result<DeviceStart> {
+    let body = json!({ "client": client, "device": device_name(), "version": env!("CARGO_PKG_VERSION") });
     let url = format!("{origin}/api/connect/v1/device");
     let resp = crate::http::post_json(&url, &body, CALL_TIMEOUT).map_err(|e| transport(origin, e))?;
     if !resp.ok() {

@@ -9,10 +9,18 @@ User-facing behaviour is described in full in `docs/gui.md` ("Focus mode").
 |---|---|---|
 | Desktop GUI | `crates/bro-tui/src/focus.rs` (state), `app/focus.rs` (keys), `app/gui/focus/` (drawing) | `Conversation` in process |
 | Phone | `F:\bro-cli-mobile\src\components\focus/`, `lib/conversation.ts`, `useConversation.ts` | bridge JSON |
-| Web | the phone app through react-native-web | bridge JSON |
+| Web | `crates/bro-bridge/web-client/src/` (`Pane.tsx`, `Focus.tsx`, `model.ts`) | bridge JSON |
 | Terminal UI | not supported | |
 
 Only Claude Code and Codex sessions have a Focus View. Pi, omp, Antigravity, shells, a queued resume and a failed start keep their terminal (`focusable` in `app/focus.rs`).
+
+## Web workspace
+
+- A project has a tab for each session. **All** tiles its sessions. **Focus** and **Terminal** change the current pane only. A shell opens directly in the terminal. Each visible terminal subscribes to its own WebSocket slot and releases it when hidden.
+- Each session keeps its unsent text, attachments, prompt history and view choice while you switch tabs. They live in the page until you reload or disconnect. Enter sends, Shift+Enter adds a line, and Up in an empty draft recalls prompts.
+- Web reads the latest 80 conversation items, with earlier items available in batches of 80. Ctrl+F or Command+F filters the retained chat, including tool details, or searches the terminal scrollback. Escape closes search.
+- A question from `input-context` takes the place of the draft. Answers carry the prompt ID. Web also sends `guardPrompt: true` to `compose` so the bridge checks again before accepting a draft. A rejected draft stays in place.
+- File links and step paths open a session file preview. Markdown replies render without embedded HTML. Model and thinking choices use the desktop's `focus-controls` endpoint.
 
 ## Pipeline
 
@@ -94,6 +102,11 @@ Desktop: `mood_of`, `thinking`, `doing`, `header_status` in `gui/focus/mod.rs`, 
 
 ## Desktop pane sizing
 
+- The layout icon sits at the right end of the session tabs or in the title row when the tabs are hidden. It shows the layout a click will open.
+- Grid keeps sessions from the same project and agent together. Each session has its own header. A divider marks only the boundary between groups. Groups have no outer frame or heading.
+- In **Grid**, session cards keep at least 360 × 280 logical pixels. A narrower workspace uses one column at the available width. Extra rows scroll vertically. The same limits apply to splits, which can stack temporarily when the window narrows.
+- **All sessions → Full width** puts the sessions in one column. The focused row shows its conversation and reply box, pending choice or terminal. Click another row to open it in place. Each session keeps its draft. Keyboard navigation brings the active input into view.
+- The wheel over the active conversation or terminal scrolls that session. Over another session, a header or a gap, it scrolls the workspace. Shift+wheel anywhere over the panels and the scrollbar also move the workspace when it overflows.
 - Ctrl+click the header, conversation, or reply box to grow the session. Ctrl+click it again to restore the layout, or Ctrl+click another session to grow that one. Ctrl+click on a conversation link still opens the link.
 
 ## Desktop search
@@ -105,7 +118,7 @@ Desktop: `mood_of`, `thinking`, `doing`, `header_status` in `gui/focus/mod.rs`, 
 ## Choices
 
 - Read from the live terminal screen, not the transcript: `bro_core::terminal_prompt::choice` (numbered single-select). Other interactive forms stay in the terminal.
-- Desktop reuses the live rows and prompt checks until the session receives output or resizes. Scrolling through history leaves the live prompt alone. Bro checks the live screen again before sending a choice or opening queued questions.
+- Desktop reuses prompt checks until output arrives or the terminal resizes. New output refreshes only the rows it touches. Scrolling through history leaves the live prompt alone. Bro checks the live screen again before sending a choice or opening queued questions.
 - Desktop draws the options as buttons; keys go to the session's own menu. Phone gets the same choice from `crates/bro-bridge/src/prompt.rs` (plus `prompt/codex.rs`).
 - A visible choice takes priority over the reply box; the draft is kept and never sent into a choice.
 - When a phone or web client starts Codex in a folder it selected, Bro accepts the folder access prompt during startup. Codex saves the trust decision.
@@ -132,6 +145,7 @@ Desktop: `mood_of`, `thinking`, `doing`, `header_status` in `gui/focus/mod.rs`, 
 
 ## Media, apps and links
 
+- On desktop, hover over a photo in the reply box and click **×** to remove it from the draft. When there’s room above the photo, the preview stays open as you move to **Open** or **Remove**. Removing a photo keeps the text, the other attachments and the original file.
 - On the phone, the paperclip opens Photos, Files and clipboard images. With Photos access, a fresh screenshot offers **Add** and a separate dismiss action. No picture leaves the phone until selected. A failed upload stays with its draft for retry or removal. Send waits until every attachment is ready.
 - The bridge streams uploads to disk under its own filenames (32 MB per image, 512 MB per video). In chat, images go into the CLI as before. Videos travel as quoted host paths with the caption so agents can use file tools. The phone displays these paths as playable attachments in the conversation. In a raw terminal, attaching inserts the path without pressing Enter.
 
@@ -154,7 +168,10 @@ Desktop: `mood_of`, `thinking`, `doing`, `header_status` in `gui/focus/mod.rs`, 
 
 ## Markdown replies
 
+- On desktop, phone and web, a Codex file citation shows the filename. Select it to open the full path. Code examples keep the original citation text.
+
 - Desktop and phone render CommonMark in native views. Reply prose and headings use the interface font. Code and tables keep the monospaced font. Hard line breaks, nested emphasis, reference links, ordered and task lists, block quotes, GitHub callouts, and aligned table columns keep their meaning.
+- Desktop tables wrap text inside each cell. The tallest cell sets the row height. If the pane is too narrow for readable columns, each value appears under its column heading. Copying a selection across the grid puts tabs between cells and a new line between rows.
 - A Markdown file link keeps the agent’s label and opens the destination at its line. Markup stays inert. Code fences preserve their text and use the file viewer’s syntax colors. The phone can copy a whole code block or show more lines without leaving the reply.
 - Source transcripts stay intact. Desktop uses `gui/focus/markdown.rs` to adapt the parser and caches syntax colors for recently visible fences. The phone uses `src/lib/markdown.ts` for replies and file previews, keeps the source lines for file navigation, and reuses views for unchanged reply blocks as new text arrives.
 
@@ -180,6 +197,6 @@ Desktop: `mood_of`, `thinking`, `doing`, `header_status` in `gui/focus/mod.rs`, 
 ## Changing a rule
 
 1. Parsing or wording: change `bro-core/src/sessions/`, add a test there. Both surfaces pick it up.
-2. Anything under Status, Steps summary, Notes or Replying: change the Rust function and its TypeScript twin named above.
-3. New field: add it to `to_json` in `bro-bridge/src/conversation.rs` and to the types in `lib/conversation.ts`. Only add; older apps must keep working.
+2. For Status, Steps summary, Notes or Replying, check the desktop and phone functions named above and the web equivalents in `web-client/src/model.ts` and `Focus.tsx`. Rebuild the web bundle with `npm run build` in `crates/bro-bridge/web-client`.
+3. Add new fields to `to_json` in `bro-bridge/src/conversation.rs` and to the types in `lib/conversation.ts` and `web-client/src/model.ts`. Keep older apps working.
 4. Update this file.

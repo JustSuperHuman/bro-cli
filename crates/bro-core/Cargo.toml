@@ -25,6 +25,7 @@ memchr.workspace = true
 ignore = "0.4"
 # reading the SVG symbol an agent draws for a project (`icon_maker`); resvg already brings it in
 roxmltree = "0.21"
+pulldown-cmark = { version = "0.13", default-features = false }
 regex.workspace = true
 url.workspace = true
 argon2.workspace = true

@@ -140,6 +140,51 @@ fn toml_str(v: &str) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\""))
 }
 
+/// Codex merges overrides into existing tables. Adding a command to an HTTP
+/// entry (or a URL to stdio) makes the whole profile invalid, even if optional.
+fn browser_args(args: &mut Vec<String>, existing: Option<&toml::Value>, installed: bool) {
+    use crate::justbrowse::{MCP_URL, stdio_proxy};
+    let field = |name: &str| existing?.get(name);
+    if field("enabled").and_then(|v| v.as_bool()) == Some(false) {
+        return;
+    }
+    let mut set = |value: &str| args.extend(["-c".into(), format!("mcp_servers.justbrowse.{value}")]);
+    if existing.is_none() {
+        if !installed {
+            return;
+        }
+        if let Some((script, node)) = stdio_proxy().zip(super::which("node")) {
+            set(&format!("command={}", toml_str(&node.to_string_lossy())));
+            set(&format!("args=[{}]", toml_str(&script.to_string_lossy())));
+            set("env_vars=[\"BRO_SESSION_ID\"]");
+        } else {
+            set(&format!("url={}", toml_str(MCP_URL)));
+            set("env_http_headers={\"x-bro-session-id\"=\"BRO_SESSION_ID\"}");
+        }
+    } else if field("url").and_then(|v| v.as_str()) == Some(MCP_URL) {
+        if field("http_headers").is_none() && field("env_http_headers").is_none() {
+            set("env_http_headers={\"x-bro-session-id\"=\"BRO_SESSION_ID\"}");
+        }
+    } else {
+        // The JustBrowse installer may already have added the bundled proxy.
+        let Some([script]) = field("args").and_then(|v| v.as_array()).map(Vec::as_slice) else { return };
+        let Some(script) = script.as_str() else { return };
+        if !stdio_proxy().is_some_and(|p| crate::util::same_path(&p, std::path::Path::new(script))) {
+            return;
+        }
+        if field("env_vars").is_none() && field("env").and_then(|v| v.get("BRO_SESSION_ID")).is_none() {
+            set("env_vars=[\"BRO_SESSION_ID\"]");
+        }
+    }
+    // Protect older profiles that made the loopback bridge a hard dependency.
+    // Keep shorter timeouts and any custom environment or header configuration.
+    set("required=false");
+    let timeout = field("startup_timeout_sec").and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)));
+    if field("startup_timeout_ms").is_none() && timeout.is_none_or(|s| s > 5.0) {
+        set("startup_timeout_sec=5");
+    }
+}
+
 /// `-c model_provider=bro -c model_providers.bro.…` for a Responses endpoint.
 fn provider_args(name: &str, base_url: &str, with_key: bool) -> Vec<String> {
     let mut a = vec![
@@ -292,19 +337,20 @@ pub(super) fn build(spec: &LaunchSpec, ctx: &LaunchCtx, r: &Resolved) -> anyhow:
     }
     // Instructions bro adds: caveman's rules, the orchestrator's brief.
     let mut added: Vec<String> = vec![];
+    added.extend(cmd.telegram_brief(&spec.cwd));
     if automation.managed() {
         added.push(automation.prompt(Harness::Codex));
     }
     if spec.orchestrator {
         added.push(crate::orchestrator::scoped_prompt(Harness::Codex, &spec.cwd));
     }
+    let config = std::fs::read_to_string(home.join("config.toml")).ok().and_then(|s| s.parse::<toml::Table>().ok());
+    let server = |name: &str| config.as_ref()?.get("mcp_servers")?.get(name);
     if let Some(kit) = &spec.studio {
         // Create Slop: the servers that need no sign-in, session-scoped like the browser's; one this home
         // already declares stays its own (and counts as connected, whatever it needs)
         let facts = super::studio_facts(ctx);
-        let config = std::fs::read_to_string(home.join("config.toml")).ok().and_then(|s| s.parse::<toml::Table>().ok());
-        let own = |name: &str| config.as_ref().is_some_and(|t| t.get("mcp_servers").and_then(|m| m.get(name)).is_some());
-        let (theirs, rest): (Vec<_>, Vec<_>) = crate::studio::servers(kit, &facts).into_iter().partition(|s| own(&s.name));
+        let (theirs, rest): (Vec<_>, Vec<_>) = crate::studio::servers(kit, &facts).into_iter().partition(|s| server(&s.name).is_some());
         let ours: Vec<_> = rest.into_iter().filter(|s| !s.sign_in).collect();
         args.extend(crate::studio::codex_mcp_args(&ours));
         let connected: Vec<_> = ours.into_iter().chain(theirs).collect();
@@ -316,27 +362,20 @@ pub(super) fn build(spec: &LaunchSpec, ctx: &LaunchCtx, r: &Resolved) -> anyhow:
     }
     if !added.is_empty() {
         // `-c` replaces the login's own developer_instructions, so those come first.
-        let own = std::fs::read_to_string(home.join("config.toml"))
-            .ok()
-            .and_then(|s| s.parse::<toml::Table>().ok())
+        let own = config.as_ref()
             .and_then(|t| t.get("developer_instructions").and_then(|v| v.as_str()).map(str::to_string))
             .filter(|s| !s.trim().is_empty());
         let text = own.into_iter().chain(added).map(|s| s.trim_end().to_string()).collect::<Vec<_>>().join("\n\n");
         args.extend(["-c".into(), format!("developer_instructions={}", toml_str(&text))]);
     }
-    let owns_browser = std::fs::read_to_string(home.join("config.toml")).ok()
-        .and_then(|s| s.parse::<toml::Table>().ok())
-        .is_some_and(|t| t.get("mcp_servers").and_then(|m| m.get(crate::justbrowse::SERVER_NAME)).is_some());
-    let browser_override = spec.extra_args.iter().any(|a| a.starts_with("mcp_servers.justbrowse."));
-    if !owns_browser && !browser_override && automation.browser {
-        // Session-scoped: profiles do not need individual `codex mcp add` calls. Do not mix a
-        // default HTTP URL with a user's existing stdio transport, or re-enable their disabled entry.
-        args.extend(["-c".into(), format!("mcp_servers.{}.url={}", crate::justbrowse::SERVER_NAME, toml_str(crate::justbrowse::MCP_URL))]);
-        args.extend(["-c".into(), "mcp_servers.justbrowse.env_http_headers={\"x-bro-session-id\"=\"BRO_SESSION_ID\"}".into()]);
+    let browser_override = spec.extra_args.iter().take_while(|a| a.as_str() != "--").any(|a| {
+        let value = a.strip_prefix("--config=").or_else(|| a.strip_prefix("-c")).unwrap_or(a);
+        value.starts_with("mcp_servers.justbrowse.") || value.starts_with("mcp_servers.justbrowse=")
+    });
+    if !automation.browser_off && !browser_override {
+        browser_args(&mut args, server(crate::justbrowse::SERVER_NAME), automation.browser);
     }
-    let owns_cua = std::fs::read_to_string(home.join("config.toml")).ok()
-        .and_then(|s| s.parse::<toml::Table>().ok())
-        .is_some_and(|t| t.get("mcp_servers").and_then(|m| m.get(crate::cua::SERVER_NAME)).is_some());
+    let owns_cua = server(crate::cua::SERVER_NAME).is_some();
     let cua_override = spec.extra_args.iter().take_while(|a| a.as_str() != "--").any(|a| a.starts_with("mcp_servers.cua-driver."));
     if let Some(binary) = &automation.desktop
         && !owns_cua && !cua_override

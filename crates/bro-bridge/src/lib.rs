@@ -93,6 +93,7 @@ mod state;
 pub mod voice;
 mod vt_stream;
 pub mod watchdog;
+mod web_auth;
 mod ws;
 
 #[cfg(test)]

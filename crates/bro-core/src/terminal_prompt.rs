@@ -37,8 +37,8 @@ pub fn queued_questions(rows: &[String]) -> Option<QueuedQuestions> {
     let end = dialog_end(&lines);
     let tail = &lines[end.saturating_sub(32)..end];
     for (i, line) in tail.iter().enumerate().rev() {
-        let lower = line.trim().to_lowercase();
-        let Some(badge) = lower.strip_prefix("? ") else { continue };
+        let Some(badge) = line.trim().strip_prefix("? ") else { continue };
+        let badge = badge.to_lowercase();
         let mut words = badge.split_whitespace();
         let Some(count) = words.next().and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0) else { continue };
         if !matches!(words.next(), Some("question" | "questions")) || words.next().is_some() { continue; }
@@ -93,15 +93,14 @@ impl Choice {
     }
 }
 
-fn unframed(row: &str) -> String {
+fn unframed(row: &str) -> &str {
     const FRAME: &[char] = &['│', '┃', '║', '╭', '╰', '╮', '╯', '▌', '▐'];
     let t = row.trim_end_matches(|c: char| FRAME.contains(&c) || c.is_whitespace());
     let edge = t.trim_start();
     if edge.starts_with(|c: char| FRAME.contains(&c)) {
         edge.trim_start_matches(|c: char| FRAME.contains(&c))
-            .to_string()
     } else {
-        t.to_string()
+        t
     }
 }
 
@@ -178,11 +177,11 @@ fn is_rule(row: &str) -> bool {
         })
 }
 
-fn lines(rows: &[String]) -> Vec<String> {
+fn lines(rows: &[String]) -> Vec<&str> {
     rows.iter().map(|r| unframed(r)).collect()
 }
 
-fn dialog_end(lines: &[String]) -> usize {
+fn dialog_end(lines: &[&str]) -> usize {
     let end = lines
         .iter()
         .rposition(|l| !l.trim().is_empty())
@@ -191,7 +190,7 @@ fn dialog_end(lines: &[String]) -> usize {
     // the controls. Only that bounded trailer is allowed, never arbitrary output.
     if let Some(divider) = (0..end)
         .rev()
-        .find(|&i| lines[i].trim().starts_with("───") && !is_rule(&lines[i]))
+        .find(|&i| lines[i].trim().starts_with("───") && !is_rule(lines[i]))
     {
         let previous = lines[..divider].iter().rev().find(|l| !l.trim().is_empty());
         let trailer = &lines[divider + 1..end];
@@ -212,7 +211,7 @@ fn dialog_end(lines: &[String]) -> usize {
     end
 }
 
-fn complex(lines: &[String]) -> bool {
+fn complex(lines: &[&str]) -> bool {
     let lower = lines
         .join(" ")
         .split_whitespace()
@@ -257,27 +256,27 @@ pub fn choice(rows: &[String]) -> Option<Choice> {
     let lines = lines(rows);
     let end = dialog_end(&lines);
     let start = end.saturating_sub(64);
-    if complex(&lines[start..end]) {
+    let opts: Vec<usize> = (start..end)
+        .filter(|&i| option_key(lines[i]).is_some())
+        .collect();
+    if opts.len() < 2 || complex(&lines[start..end]) {
         return None;
     }
-    let opts: Vec<usize> = (start..end)
-        .filter(|&i| option(&lines[i]).is_some())
-        .collect();
     let &last = opts.last()?;
-    let col = option(&lines[last])?.1;
+    let col = option(lines[last])?.1;
     if !(last + 1..end).all(|i| {
         lines[i].trim().is_empty()
-            || is_hint(&lines[i])
-            || is_rule(&lines[i])
-            || indent(&lines[i]) > col + 1
+            || is_hint(lines[i])
+            || is_rule(lines[i])
+            || indent(lines[i]) > col + 1
     }) {
         return None;
     }
     let mut group = vec![last];
     let mut at = last;
     while let Some(&prev) = opts.iter().rev().find(|&&j| j < at) {
-        let col = option(&lines[prev])?.1;
-        if (prev + 1..at).all(|k| lines[k].trim().is_empty() || indent(&lines[k]) > col + 1) {
+        let col = option(lines[prev])?.1;
+        if (prev + 1..at).all(|k| lines[k].trim().is_empty() || indent(lines[k]) > col + 1) {
             group.push(prev);
             at = prev;
         } else {
@@ -287,10 +286,10 @@ pub fn choice(rows: &[String]) -> Option<Choice> {
     group.reverse();
     let mut options = vec![];
     for (n, &i) in group.iter().enumerate() {
-        let (key, col, label, focused) = option(&lines[i])?;
+        let (key, col, label, focused) = option(lines[i])?;
         let until = group.get(n + 1).copied().unwrap_or(end);
         let detail: Vec<&str> = (i + 1..until)
-            .map(|k| lines[k].as_str())
+            .map(|k| lines[k])
             .take_while(|l| !l.trim().is_empty())
             .filter(|l| indent(l) > col + 1 && !is_hint(l))
             .map(str::trim)
@@ -318,7 +317,7 @@ pub fn choice(rows: &[String]) -> Option<Choice> {
     let mut question_start = q.saturating_sub(1);
     while question_start > start
         && !lines[question_start - 1].trim().is_empty()
-        && !is_rule(&lines[question_start - 1])
+        && !is_rule(lines[question_start - 1])
     {
         question_start -= 1;
     }
@@ -331,7 +330,7 @@ pub fn choice(rows: &[String]) -> Option<Choice> {
     let mut k = question_start;
     while k > start && context.len() < 6 {
         k -= 1;
-        if is_rule(&lines[k]) {
+        if is_rule(lines[k]) {
             break;
         }
         if !lines[k].trim().is_empty() {
@@ -354,9 +353,11 @@ pub fn choice(rows: &[String]) -> Option<Choice> {
 /// Native editors and menus still need attention even when there is no button
 /// card. Ordinary prose, old menus above an input prompt, and a busy status do not.
 pub fn waiting(rows: &[String]) -> bool {
-    if choice(rows).is_some() || queued_questions(rows).is_some() {
-        return true;
-    }
+    choice(rows).is_some() || queued_questions(rows).is_some() || native_waiting(rows)
+}
+
+/// Check for native controls after ruling out a choice or queue.
+pub fn native_waiting(rows: &[String]) -> bool {
     let lines = lines(rows);
     let end = dialog_end(&lines);
     let tail = &lines[end.saturating_sub(32)..end];
@@ -368,7 +369,6 @@ pub fn waiting(rows: &[String]) -> bool {
     let Some(last) = nonempty.last() else {
         return false;
     };
-    let lower = nonempty.join(" ").to_lowercase();
     // A newer empty composer supersedes old question text above it. Native
     // question editors have an explicit submit/cancel footer after their input.
     if let Some(input) = nonempty.iter().rposition(|l| matches!(*l, "❯" | "›" | ">"))
@@ -438,6 +438,7 @@ pub fn waiting(rows: &[String]) -> bool {
     {
         return true;
     }
+    let lower = nonempty.join(" ").to_lowercase();
     if lower.contains("requests your input") && lower.contains("esc to cancel") {
         return true;
     }

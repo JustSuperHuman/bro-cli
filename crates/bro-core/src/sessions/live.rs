@@ -5,11 +5,11 @@
 //!
 //! Everything here does blocking file I/O: call it from a worker thread, never the TUI thread.
 //! Pi/omp panes are not bound (their insights stay empty).
-use super::{find_in_profile, latest_for_where};
+use super::{SessionInfo, find_in_profile, holders::ProcessTree, latest_for_where};
 use crate::util::{parse_iso_ms, path_key, read_json, same_path};
 use crate::{Harness, paths, profiles};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -239,7 +239,7 @@ impl Binder {
         let (found, every) = match self.spec.harness {
             Harness::Claude => (self.find_claude(), CLAUDE_EVERY),
             Harness::Codex => {
-                let found = self.find_codex().map(|(p, id)| Found::Transcript(p, id));
+                let found = self.find_codex(now).map(|(p, id)| Found::Transcript(p, id));
                 self.attempts += 1;
                 let every = if found.is_some() || self.attempts > CODEX_FAST_ATTEMPTS {
                     CODEX_BOUND_EVERY
@@ -364,8 +364,8 @@ impl Binder {
         Some(Found::Transcript(s.path, Some(s.id)))
     }
 
-    fn find_codex(&mut self) -> Option<(PathBuf, Option<String>)> {
-        if let Some(held) = self.find_codex_held() {
+    fn find_codex(&mut self, now: Instant) -> Option<(PathBuf, Option<String>)> {
+        if let Some(held) = self.find_codex_held(now) {
             return held;
         }
         // a rollout begun before the pane is another Codex's (a resumed one is found by its id below)
@@ -386,6 +386,57 @@ impl Binder {
     }
 }
 
+/// Workers polling together share the two system-wide scans for up to one second.
+/// A pane started since the snapshot and the next search (at least 3s later) both
+/// get a fresh scan. File ownership and the choice of rollout stay per pane.
+struct CodexPoll {
+    at: Instant,
+    captured: SystemTime,
+    local: PathBuf,
+    profiles: PathBuf,
+    processes: ProcessTree,
+    by_folder: HashMap<(String, String), Vec<SessionInfo>>,
+}
+
+impl CodexPoll {
+    fn scan(at: Instant, local: PathBuf, profiles: PathBuf) -> Option<Self> {
+        let captured = SystemTime::now();
+        let processes = ProcessTree::snapshot()?;
+        let mut index = Self { at, captured, local, profiles, processes, by_folder: HashMap::new() };
+        for session in super::list(&super::ListOpts { harnesses: vec![Harness::Codex], limit: super::DEFAULT_LIMIT }) {
+            let (Some(profile), Some(cwd)) = (&session.profile_id, &session.cwd) else { continue };
+            if !cwd.as_os_str().is_empty() {
+                index.by_folder.entry((profile.clone(), path_key(cwd))).or_default().push(session);
+            }
+        }
+        Some(index)
+    }
+
+    fn for_pane(spec: &BindSpec, now: Instant) -> Option<(HashSet<u32>, Vec<SessionInfo>)> {
+        static SHARED: parking_lot::Mutex<Option<CodexPoll>> = parking_lot::Mutex::new(None);
+        let pid = spec.pid?;
+        let local = paths::codex_local_dir();
+        let profiles = paths::codex_profiles_dir();
+        let mut shared = SHARED.lock();
+        if shared.as_ref().is_none_or(|index| {
+            now.saturating_duration_since(index.at) >= Duration::from_secs(1)
+                || spec.started > index.captured
+                || local != index.local
+                || profiles != index.profiles
+        }) {
+            *shared = Self::scan(now, local, profiles);
+        }
+        let index = shared.as_ref()?;
+        let candidates = if spec.cwd.as_os_str().is_empty() {
+            Vec::new()
+        } else {
+            let key = (spec.profile_id.clone().unwrap_or_else(|| "codex:local".into()), path_key(&spec.cwd));
+            index.by_folder.get(&key).cloned().unwrap_or_default()
+        };
+        Some((index.processes.descendants(pid), candidates))
+    }
+}
+
 impl Binder {
     /// The rollout the pane's own processes have open: Codex keeps the one it writes open while it runs, so a
     /// sibling Codex in the same folder (newer, busier, or begun after this pane) is never taken for this one.
@@ -396,10 +447,8 @@ impl Binder {
     /// Every rollout for the folder is a candidate, not only those touched since the pane began: Windows keeps the
     /// time a file was last written at its creation while Codex holds it open, and a pane that came back after bro
     /// restarted may be writing one begun long before. Who holds each is cached, so that's asked about once.
-    fn find_codex_held(&self) -> Option<Option<(PathBuf, Option<String>)>> {
-        let pid = self.spec.pid?;
-        let tree = super::holders::tree(pid)?;
-        let mut candidates = super::recent_for(Harness::Codex, self.spec.profile_id.as_deref(), &self.spec.cwd, SystemTime::UNIX_EPOCH);
+    fn find_codex_held(&self, now: Instant) -> Option<Option<(PathBuf, Option<String>)>> {
+        let (tree, mut candidates) = CodexPoll::for_pane(&self.spec, now)?;
         // a resumed rollout among the folder's older ones, or under another folder
         if let Some(id) = self.spec.resume_id.as_deref()
             && !candidates.iter().any(|s| s.id == id)
@@ -2902,6 +2951,84 @@ mod tests {
         let mut none = Binder::new(BindSpec { pid: Some(u32::MAX - 1), ..spec });
         assert!(!none.poll(Instant::now()));
         assert!(none.path().is_none());
+    }
+
+    fn test_rollout(dir: &Path, cwd: &Path, i: usize) -> PathBuf {
+        let day = dir.join("sessions/2026/10/02");
+        std::fs::create_dir_all(&day).unwrap();
+        let id = format!("019a0000-0000-7000-8000-{i:012}");
+        let path = day.join(format!("rollout-2026-10-02T09-00-00-{id}.jsonl"));
+        let meta = json!({"type": "session_meta", "payload": {"id": id, "cwd": cwd, "originator": "codex-tui"}});
+        let prompt = json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "test task"}]}});
+        std::fs::write(&path, format!("{meta}\n{prompt}\n{}\n", " ".repeat(1024))).unwrap();
+        path
+    }
+
+    #[test]
+    fn shared_poll_separates_logins_and_folders_and_refreshes_for_new_panes() {
+        let sb = sandbox();
+        let mut spec = BindSpec {
+            harness: Harness::Codex, profile_id: None, config_dir: None, pid: Some(std::process::id()),
+            cwd: sb.home().join("app"), started: SystemTime::now(), resume_id: None, fork_source: None,
+        };
+        let local = paths::codex_local_dir();
+        let mine = test_rollout(&local, &spec.cwd, 1);
+        let other = test_rollout(&paths::codex_profiles_dir().join("work"), &spec.cwd, 2);
+        test_rollout(&local, &sb.home().join("other"), 3);
+        let now = Instant::now();
+        let Some((_, found)) = CodexPoll::for_pane(&spec, now) else { return };
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, mine);
+        spec.profile_id = Some("codex:work".into());
+        let (_, found) = CodexPoll::for_pane(&spec, now).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, other);
+        spec.profile_id = None;
+        test_rollout(&local, &spec.cwd, 4);
+        assert_eq!(CodexPoll::for_pane(&spec, now).unwrap().1.len(), 1);
+        assert_eq!(CodexPoll::for_pane(&spec, now + CODEX_SEARCH_EVERY).unwrap().1.len(), 2);
+        test_rollout(&local, &spec.cwd, 5);
+        spec.started = SystemTime::now() + Duration::from_millis(1);
+        assert_eq!(CodexPoll::for_pane(&spec, now + CODEX_SEARCH_EVERY).unwrap().1.len(), 3);
+    }
+
+    /// cargo test --locked --release -p bro-core --lib many_session_binding -- --ignored --nocapture
+    #[test]
+    #[ignore = "release timing for recurring transcript lookups across a workspace"]
+    fn many_session_binding() {
+        let sb = sandbox();
+        let local = paths::codex_local_dir();
+        let mut open = Vec::new();
+        let mut binders = Vec::new();
+        let started = SystemTime::now();
+        for i in 0..164 {
+            let cwd = sb.home().join(format!("project-{i}"));
+            let path = test_rollout(&local, &cwd, i);
+            if i < 14 {
+                open.push(std::fs::OpenOptions::new().append(true).open(&path).unwrap());
+            }
+        }
+        for i in 0..47 {
+            binders.push(Binder::new(BindSpec {
+                harness: Harness::Codex, profile_id: None, config_dir: None, pid: Some(std::process::id()),
+                cwd: sb.home().join(format!("project-{}", i % 14)), started, resume_id: None, fork_source: None,
+            }));
+        }
+        let start = Instant::now();
+        let mut samples = vec![];
+        for round in 0..10 {
+            let now = start + CODEX_BOUND_EVERY * round;
+            let timer = Instant::now();
+            for (i, binder) in binders.iter_mut().enumerate() {
+                assert_eq!(binder.poll(now), round == 0);
+                assert_eq!(binder.session_id().unwrap(), format!("019a0000-0000-7000-8000-{:012}", i % 14));
+            }
+            if round > 0 {
+                samples.push(timer.elapsed());
+            }
+        }
+        samples.sort_unstable();
+        println!("47 Codex lookups, 164 transcripts, 14 projects: median {:?}, slowest {:?}", samples[4], samples[8]);
     }
 
     #[test]

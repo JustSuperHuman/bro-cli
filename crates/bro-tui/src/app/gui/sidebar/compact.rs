@@ -350,7 +350,7 @@ pub(super) fn draw_list(app: &mut App, ui: &mut Ui, list: Rect, s: &mut SideStat
     }
     // the one the session tabs list
     let showing = match &app.scope {
-        StripTab::Project(k) if !app.session_list_open() => Some(k.clone()),
+        StripTab::Project(k) if app.overlay.visible_session_list().is_none() => Some(k.clone()),
         _ => None,
     };
     let current = app.current_project().map(|r| app.svc.project_for(&r).key);
@@ -556,7 +556,7 @@ fn draw_scope(app: &App, ui: &mut Ui, r: Rect, scope: &StripTab, tally: Tally) {
     let id = format!("side-{scope:?}");
     let hot = ui.hover_amount(("side-scope", &id), r);
     // every session's row is the one picked while their list shows
-    let on = if app.session_list_open() { *scope == StripTab::All } else { app.scope == *scope };
+    let on = if app.overlay.visible_session_list().is_some() { *scope == StripTab::All } else { app.scope == *scope };
     row_fill(ui, r, false, on, hot, false);
     ui.hit(r, Action::Side(SideHit::Scope(scope.clone())));
     let (glyph, ink, name) = match scope {

@@ -201,14 +201,14 @@ pub(crate) struct Identity {
 }
 
 impl Identity {
-    fn disk() -> Identity {
+    pub(crate) fn disk() -> Identity {
         Identity { config: Arc::new(jc::load), sign_in: Arc::new(jsh::stored), lock_dir: bro_core::paths::bro_dir().join("jsh") }
     }
 }
 
 /// Returns once remote access is switched off here or the sign-in is no longer `stored`'s: a request the
 /// server is holding for this computer is hung up on, so it can't hand over work nobody will run.
-async fn withdrawn(who: &Identity, computer: &str, stored: &jsh::Stored) {
+pub(crate) async fn withdrawn(who: &Identity, computer: &str, stored: &jsh::Stored) {
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let c = (who.config)();

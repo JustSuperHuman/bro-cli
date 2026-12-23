@@ -53,6 +53,8 @@ async fn embedded_client(State(state): State<AppState>, uri: Uri) -> Response {
         .header(header::CONTENT_TYPE, asset.content_type)
         .header(header::CACHE_CONTROL, cache_control)
         .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer")
+        .header("content-security-policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'")
         .body(Body::from(Bytes::from_static(asset.bytes)))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -196,6 +198,7 @@ pub(crate) fn router(state: AppState) -> Router {
         },
     ));
     let client = Router::new()
+        .route("/api/web/{action}", post(crate::web_auth::handle))
         .fallback(embedded_client)
         .layer(CompressionLayer::new().gzip(true));
     Router::new()
@@ -348,7 +351,11 @@ mod tests {
         // include an index and correctly typed assets.
         if let Some(index) = embedded_asset("index.html") {
             assert!(index.content_type.starts_with("text/html"));
-            assert!(std::str::from_utf8(index.bytes).unwrap().contains("<html"));
+            let html = std::str::from_utf8(index.bytes).unwrap();
+            assert!(html.contains("<html"));
+            for url in html.split('"').filter(|part| part.starts_with("/assets/")) {
+                assert!(embedded_asset(&url[1..]).is_some(), "Missing web asset {url}");
+            }
             assert!(
                 EMBEDDED_CLIENT_ASSETS
                     .iter()

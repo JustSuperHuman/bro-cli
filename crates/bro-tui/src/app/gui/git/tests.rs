@@ -35,6 +35,112 @@ fn do_op(dir: &Path, op: Op) {
     execute(&scan(dir, true).unwrap(), &op).unwrap();
 }
 
+#[test]
+fn git_errors_lead_with_the_cause_and_keep_the_original_output() {
+    let warnings = "warning: in the working copy of 'a', LF will be replaced by CRLF\n".repeat(1000);
+    let output = format!("{warnings}error: open('locked.txt'): Permission denied\nfatal: adding files failed");
+    let notice = repo::git_failure("add", &output);
+    assert_eq!(
+        repo::error_preview(&notice),
+        "git add failed. open('locked.txt'): Permission denied"
+    );
+    assert!(notice.ends_with(&output));
+    let fatal = repo::git_failure("fetch", "warning: redirected\nfatal: repository unavailable");
+    assert!(fatal.starts_with("git fetch failed. repository unavailable"));
+    let direct = "fatal: cannot lock ref\n\nTry again later.";
+    assert_eq!(repo::git_failure("pull", direct), format!("git pull failed. {direct}"));
+    assert_eq!(repo::error_preview(direct), direct);
+}
+
+#[cfg(windows)]
+#[test]
+fn stage_reports_the_reserved_windows_path_behind_line_ending_warnings() {
+    let output = "warning: in the working copy of '.easignore', LF will be replaced by CRLF\r\n\
+        error: short read while indexing NUL\r\n\
+        error: NUL: failed to insert into database\r\n\
+        error: unable to index file 'NUL'\r\n\
+        fatal: adding files failed";
+    let notice = repo::git_failure("add", output);
+    let reason = repo::error_preview(&notice);
+    assert!(reason.contains("NUL") && reason.contains("reserved Windows name"));
+    assert!(reason.contains(".git/info/exclude"));
+    assert!(notice.ends_with(output));
+    assert!(repo::git_failure("add", "error: invalid path 'docs/aux.txt'").starts_with("“docs/aux.txt”"));
+    assert!(!repo::git_failure("add", "error: invalid path 'docs/null.txt'").contains("reserved Windows"));
+}
+
+#[cfg(windows)]
+#[test]
+fn stage_all_skips_devices_in_one_large_literal_batch_and_leaves_them_visible() {
+    let temp = repo_with_commit();
+    let dir = temp.path();
+    fs::write(dir.join("removed.txt"), "delete me").unwrap();
+    git(dir, &["add", "removed.txt"]).unwrap();
+    git(dir, &["commit", "-m", "Before deletion"]).unwrap();
+    fs::remove_file(dir.join("removed.txt")).unwrap();
+    fs::write(dir.join("notes.txt"), "first version").unwrap();
+    git(dir, &["add", "notes.txt"]).unwrap();
+    fs::write(dir.join("notes.txt"), "second version").unwrap();
+    fs::write(dir.join("-[a] café.rs"), "literal").unwrap();
+    // The list exceeds the Windows process command-line limit.
+    for n in 0..300 {
+        fs::write(dir.join(format!("{n:03}-{}.txt", "x".repeat(110))), "valid").unwrap();
+    }
+    let snapshot = scan(dir, true).unwrap();
+    let exclude = dir.join(".git/info/exclude");
+    let before = fs::read(&exclude).ok();
+    // The verbatim path lets us create actual files, not device handles.
+    // They arrive after the scan, so the worker must recheck the live status.
+    let root = dir.canonicalize().unwrap();
+    fs::create_dir(root.join("[nested]")).unwrap();
+    let devices = ["NUL", "[nested]/aux.txt", "[nested]/Lpt1.bak"];
+    for name in devices {
+        fs::write(root.join(name), "keep this").unwrap();
+    }
+    let notice = execute(&snapshot, &Op::Stage(None)).unwrap();
+    assert!(matches!(&notice, Notice::Skipped { paths, .. } if paths.len() == 3));
+    let full = notice.full_text();
+    for name in devices {
+        assert!(full.contains(name), "{full}");
+        assert_eq!(fs::read(root.join(name)).unwrap(), b"keep this");
+    }
+    assert_eq!(fs::read(&exclude).ok(), before);
+    let after = scan(dir, true).unwrap();
+    assert_eq!(after.staged(), 303);
+    assert_eq!(after.files.iter().filter(|f| f.reserved()).count(), 3);
+    assert_eq!(git(dir, &["show", ":notes.txt"]).unwrap(), "second version");
+    assert_eq!(git(dir, &["show", ":-[a] café.rs"]).unwrap(), "literal");
+    assert!(git(dir, &["show", ":removed.txt"]).is_err());
+    let nul = after.files.iter().find(|f| f.path == "NUL").unwrap().clone();
+    assert!(review::load(dir, &Source::File(nul.clone()), false).is_err());
+    assert!(execute(&after, &Op::Stage(Some(nul))).is_err());
+    let index = git(dir, &["ls-files", "--stage", "-z"]).unwrap();
+    let again = execute(&after, &Op::Stage(None)).unwrap();
+    assert!(again.full_text().starts_with("Nothing staged."));
+    assert_eq!(git(dir, &["ls-files", "--stage", "-z"]).unwrap(), index);
+    for name in devices {
+        fs::remove_file(root.join(name)).unwrap();
+    }
+}
+
+#[test]
+fn stage_all_treats_device_names_as_ordinary_files_outside_windows() {
+    let temp = fresh();
+    let root = temp.path().canonicalize().unwrap();
+    fs::write(root.join("NuL.txt"), "device").unwrap();
+    fs::write(root.join("null.txt"), "valid").unwrap();
+    let notice = execute(&scan(temp.path(), true).unwrap(), &Op::Stage(None)).unwrap();
+    let after = scan(temp.path(), true).unwrap();
+    if cfg!(windows) {
+        assert!(matches!(&notice, Notice::Skipped { summary, .. } if summary.contains("NuL.txt")));
+        assert_eq!(after.staged(), 1);
+    } else {
+        assert!(matches!(notice, Notice::Success(_)));
+        assert_eq!(after.staged(), 2);
+    }
+    fs::remove_file(root.join("NuL.txt")).unwrap();
+}
+
 fn blank_commit() -> Op {
     Op::Commit {
         message: String::new(),

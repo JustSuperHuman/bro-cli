@@ -116,6 +116,7 @@ fn draw_inner(f: &mut Frame, r: Rect, l: &mut Launcher, t: &Theme, _time: f64, h
     if hints_y > y {
         let enter = match l.focus {
             Focus::List if l.needs_model() => "pick a model",
+            _ if l.studio.choosing_agent => "use in studio",
             _ => "launch",
         };
         let enter = if l.orchestrator && l.running_orchestrator().is_some() { "go to it" } else { enter };
@@ -545,6 +546,7 @@ fn draw_button(f: &mut Frame, r: Rect, l: &Launcher, t: &Theme, hits: &mut Vec<(
     let (text, style) = match l.spec() {
         Some(_) if l.orchestrator && l.running_orchestrator().is_some() => ("⏎  Go to the orchestrator".to_string(), Style::default().fg(Color::Black).bg(brand).add_modifier(Modifier::BOLD)),
         Some(s) if l.orchestrator => (format!("⏎  Start it on {}", crate::services::launch::label_for(&s).trim_start_matches("orchestrator · ")), Style::default().fg(Color::Black).bg(brand).add_modifier(Modifier::BOLD)),
+        Some(_) if l.studio.choosing_agent => ("⏎  Back to Create Slop".into(), fg(slop_color(t)).add_modifier(Modifier::BOLD)),
         Some(s) => (format!("⏎  Launch {}", crate::services::launch::label_for(&s)), Style::default().fg(Color::Black).bg(brand).add_modifier(Modifier::BOLD)),
         None if !l.installed(l.harness) => (format!("⏎  Install {}", l.harness.label()), Style::default().fg(Color::White).bg(t.danger).add_modifier(Modifier::BOLD)),
         None if l.needs_model() => ("pick a model to launch".to_string(), Style::default().fg(t.muted).bg(tint(t.muted, t))),
@@ -637,22 +639,35 @@ fn draw_studio(f: &mut Frame, area: Rect, l: &mut Launcher, t: &Theme, hits: &mu
         draw_studio_cast(f, cast, l, t, hits);
         draw_studio_tools(f, Rect { x: gap_x + 2, width: TOOLKIT_W, ..body }, l, t, hits);
     } else {
-        // narrow: the cast, then the tools that are on in a line
-        let cast = Rect { height: body.height.saturating_sub(2), ..body };
-        draw_studio_cast(f, cast, l, t, hits);
-        if body.height >= 3 {
+        let pane = Rect { height: body.height.saturating_sub(2), ..body };
+        let tools = l.studio.focus == StudioFocus::Tools;
+        let (next, text) = if tools {
+            draw_studio_tools(f, pane, l, t, hits);
+            (StudioFocus::Cast, format!("tab for cast   {}", l.studio_cast_names().unwrap_or_else(|| "No characters selected".into())))
+        } else {
+            draw_studio_cast(f, pane, l, t, hits);
             let on: Vec<&str> = bro_core::studio::TOOLS.iter().filter(|tool| l.studio_tool_on(tool.id)).map(|tool| tool.name).collect();
-            let text = if !l.studio_ready() { "looking at the toolkit…".to_string() } else if on.is_empty() { "no media tools found on this computer".to_string() } else { on.join(" · ") };
-            ui::line(f, row(body.bottom() - 1), vec![Span::styled("tools  ", muted(t).add_modifier(Modifier::BOLD)), Span::styled(ui::fit(&text, area.width.saturating_sub(8) as usize), fg(t.fg))]);
+            let names = if !l.studio_ready() { "Checking…".to_string() } else if on.is_empty() { "None on".to_string() } else { on.join(" · ") };
+            (StudioFocus::Tools, format!("tab for tools   {names}"))
+        };
+        if body.height >= 3 {
+            let r = row(body.bottom() - 1);
+            ui::line(f, r, vec![Span::styled(ui::fit(&text, area.width as usize), fg(t.fg))]);
+            hits.push((r, Hit::StudioFocus(next)));
         }
     }
     if button_y > y {
         draw_studio_button(f, row(button_y), l, t, hits);
     }
     if hints_y > button_y {
+        if l.studio.key.is_some() {
+            ui::line(f, row(hints_y), ui::hints(&[("⏎", "save key"), ("esc", "cancel")], t));
+            return;
+        }
         let tools = l.studio.focus == StudioFocus::Tools;
+        let fix = l.studio_fix(bro_core::studio::TOOLS[l.studio.tool_sel].id).filter(|_| tools);
         let hints = [
-            ("⏎", "start"),
+            ("⏎", if fix.is_some() { "set up tool" } else { "open studio" }),
             ("space", if tools { "on / off" } else { "cast" }),
             ("type", "find"),
             ("tab", if tools { "cast" } else { "toolkit" }),
@@ -759,16 +774,17 @@ fn draw_studio_tools(f: &mut Frame, area: Rect, l: &Launcher, t: &Theme, hits: &
     use bro_core::studio::{Fix, Ready, TOOLS};
     let focused = l.studio.focus == StudioFocus::Tools;
     let row = |i: u16| Rect { y: area.y + i, height: 1, ..area };
+    if area.height == 0 { return; }
     heading(f, row(0), "toolkit", t);
     if !l.studio_ready() {
         ui::line(f, row(2), vec![Span::styled("looking at what this computer has…", muted(t))]);
         return;
     }
-    let mut y = 2u16;
-    for (i, tool) in TOOLS.iter().enumerate() {
-        if y >= area.height {
-            return;
-        }
+    let mut y = if area.height < 7 { 1u16 } else { 2 };
+    let reserved = if l.studio.key.is_some() { 2 } else { 0 };
+    let rows = area.height.saturating_sub(y + reserved) as usize;
+    let start = window(l.studio.tool_sel, rows);
+    for (i, tool) in TOOLS.iter().enumerate().skip(start).take(rows) {
         let r = row(y);
         let status = l.studio_tool(tool.id);
         let ready = status.map(|s| s.ready).unwrap_or(Ready::No);
@@ -800,7 +816,9 @@ fn draw_studio_tools(f: &mut Frame, area: Rect, l: &Launcher, t: &Theme, hits: &
         y += 1;
     }
     let tool = &TOOLS[l.studio.tool_sel.min(TOOLS.len() - 1)];
-    y += 1;
+    if y + reserved < area.height {
+        y += 1;
+    }
     // the key field, while a key is being typed
     if let Some(entry) = &l.studio.key {
         if y + 1 < area.height
@@ -836,16 +854,20 @@ fn draw_studio_tools(f: &mut Frame, area: Rect, l: &Launcher, t: &Theme, hits: &
 fn draw_studio_button(f: &mut Frame, r: Rect, l: &Launcher, t: &Theme, hits: &mut Vec<(Rect, Hit)>) {
     let go = Style::default().fg(Color::White).bg(slop_color(t)).add_modifier(Modifier::BOLD);
     let wait = Style::default().fg(t.muted).bg(tint(t.muted, t));
-    let (text, style, hit) = if !l.installed(l.harness) {
+    let (text, style, hit) = if l.studio.key.is_some() {
+        ("⏎  Save key".to_string(), go, Hit::Launch)
+    } else if !l.installed(l.harness) {
         (format!("⏎  Install {}", l.harness.label()), Style::default().fg(Color::White).bg(t.danger).add_modifier(Modifier::BOLD), Hit::Install)
+    } else if l.sign_in_needed() {
+        ("⏎  Sign in with Google".to_string(), go, Hit::Launch)
     } else if !l.studio_ready() {
-        ("looking at the toolkit…".to_string(), wait, Hit::Launch)
+        ("Checking tools…".to_string(), wait, Hit::Launch)
     } else if l.spec().is_none() {
         ("⏎  Pick where it runs".to_string(), go, Hit::Launch)
     } else {
         let text = match l.studio_cast_names() {
-            Some(names) => format!("⏎  Start cooking with {names}"),
-            None => "⏎  Start cooking".to_string(),
+            Some(names) => format!("⏎  Open studio with {names}"),
+            None => "⏎  Open studio".to_string(),
         };
         (text, go, Hit::Launch)
     };

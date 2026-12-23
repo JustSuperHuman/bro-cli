@@ -161,6 +161,12 @@ impl Screen {
         })
     }
 
+    /// Plain text of the live rows, independent of the scrollback offset.
+    /// Repeated reads only convert rows whose cells have changed.
+    pub fn live_rows(&mut self) -> impl Iterator<Item = &str> {
+        self.grid_mut().drawing_rows_mut().map(crate::row::Row::text)
+    }
+
     /// Returns the text contents of the terminal logically between two cells.
     /// This will include the remainder of the starting row after `start_col`,
     /// followed by the entire contents of the rows between `start_row` and

@@ -64,6 +64,7 @@ pub(crate) struct AppState {
     /// (see [`crate::media::Access`]). Off until bro says otherwise.
     pub media_anywhere: Arc<AtomicBool>,
     pub token: Arc<String>,
+    pub web_auth: Arc<crate::web_auth::WebAuth>,
     pub data_root: Arc<PathBuf>,
     pub config: Arc<BridgeConfig>,
     pub orchestrator: Arc<Orchestrator>,
@@ -135,6 +136,7 @@ impl AppState {
             known_folders: Arc::new(RwLock::new(Vec::new())),
             media_anywhere: Arc::new(AtomicBool::new(false)),
             token: Arc::new(token),
+            web_auth: Arc::new(crate::web_auth::WebAuth::new(crate::justconnect::Identity::disk())),
             data_root: Arc::new(data_root),
             config: Arc::new(config),
             orchestrator,

@@ -28,6 +28,7 @@ pub(crate) async fn upgrade(
     State(state): State<AppState>,
     peer: Result<ConnectInfo<SocketAddr>, ExtensionRejection>,
     relayed: Option<axum::Extension<crate::relay::RelayPeer>>,
+    web: Option<axum::Extension<crate::web_auth::Session>>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
@@ -36,7 +37,17 @@ pub(crate) async fn upgrade(
     let address = peer.ok().map(|ConnectInfo(peer)| peer.ip().to_canonical());
     // through the account: the Remote Control page names the person beside their phone
     let via = relayed.map(|axum::Extension(peer)| if peer.staff { format!("{} (Just Superhuman support)", peer.label()) } else { peer.label() });
-    ws.on_upgrade(move |socket| client_socket(socket, state, about, address, via))
+    ws.on_upgrade(move |socket| async move {
+        if let Some(axum::Extension(mut session)) = web {
+            tokio::select! {
+                biased;
+                _ = session.closed.changed() => {}
+                _ = client_socket(socket, state, about, address, Some(session.name)) => {}
+            }
+        } else {
+            client_socket(socket, state, about, address, via).await;
+        }
+    })
 }
 
 /// Keeps the connected-client count and the device list accurate however the loop exits.
@@ -141,12 +152,17 @@ async fn deliver(sender: &mut futures_util::stream::SplitSink<WebSocket, Message
 }
 
 async fn client_socket(socket: WebSocket, state: AppState, about: crate::devices::About, address: Option<IpAddr>, via: Option<String>) {
+    let through_account = via.is_some();
     let _guard = ClientGuard::new(&state, about, address, via);
     let (mut sender, mut receiver) = socket.split();
     // Subscribe before `hello` so nothing published after it is missed.
     let mut events = state.events.subscribe();
     let mut shutdown = state.shutdown.subscribe();
-    if *shutdown.borrow() || !deliver(&mut sender, text(&state.hello())).await {
+    let mut hello = state.hello();
+    if through_account {
+        crate::web_auth::strip_pairing(&mut hello);
+    }
+    if *shutdown.borrow() || !deliver(&mut sender, text(&hello)).await {
         return;
     }
     // `hello` carried the last scan; a stale one is redone and arrives as `hosts`.
@@ -213,7 +229,7 @@ async fn client_socket(socket: WebSocket, state: AppState, about: crate::devices
                     .session_id
                     .as_ref()
                     .is_none_or(|id| subscriptions.watches(id));
-                let value = if event.output && !watched {
+                let mut value = if event.output && !watched {
                     if let Some(id) = event.session_id {
                         activity.insert(id, event.value["seq"].clone());
                     }
@@ -228,6 +244,9 @@ async fn client_socket(socket: WebSocket, state: AppState, about: crate::devices
                 } else {
                     event.value
                 };
+                if through_account && value["type"] == "hosts" {
+                    crate::web_auth::strip_pairing(&mut value);
+                }
                 if !deliver(&mut sender, text(&value)).await { break; }
             }
             _ = ping_tick.tick() => {

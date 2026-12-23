@@ -5,7 +5,7 @@
 //! its own settings, so bro saves nothing about it.
 use crate::justtools::{Installed, exe, quiet};
 use anyhow::{Context, bail};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 /// Smart Paste hooks Windows' File Explorer.
@@ -30,6 +30,12 @@ impl Status {
     /// Ctrl+V in Explorer goes through it right now.
     pub fn active(&self) -> bool {
         self.running && !self.paused
+    }
+
+    /// Quick Install sets up both the current session and the next sign-in.
+    /// An interrupted install can leave just the tray process running.
+    pub fn installed(&self) -> bool {
+        self.running && self.at_sign_in
     }
 }
 
@@ -94,6 +100,7 @@ pub fn available(jt: &Installed) -> bool {
     jt.bin.join(exe("justpaste")).is_file()
 }
 
+/// Capture replies from short-lived controls only. Starting the tray uses `launch`.
 fn run(jt: &Installed, args: &[&str]) -> anyhow::Result<String> {
     let out = quiet(&mut Command::new(jt.bin.join(exe("justpaste"))))
         .args(args)
@@ -107,17 +114,83 @@ fn run(jt: &Installed, args: &[&str]) -> anyhow::Result<String> {
     Ok(stdout)
 }
 
+// JustPaste allows five seconds for the tray to become ready. Leave room for a cold start.
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Even with null standard streams, a Windows child can inherit other open handles,
+/// including the pipe of a program running Bro. Disable inheritance at creation so
+/// neither the launcher nor its long-lived tray can keep the installer open.
+/// The arguments are a fixed, already quoted Windows command line.
+#[cfg(windows)]
+fn launch(program: &std::path::Path, args: &str, timeout: Duration) -> anyhow::Result<ExitStatus> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::os::windows::process::ExitStatusExt;
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CreateProcessW, GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW,
+        TerminateProcess, WaitForSingleObject,
+    };
+
+    let path = program.as_os_str();
+    let app: Vec<u16> = path.encode_wide().chain([0]).collect();
+    let mut line: Vec<u16> = "\"".encode_utf16().chain(path.encode_wide())
+        .chain("\" ".encode_utf16()).chain(args.encode_utf16()).chain([0]).collect();
+    let startup = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: app and line are NUL-terminated and live through the call. Windows can
+    // modify line. On success each handle is uniquely owned and closed exactly once.
+    let process = unsafe {
+        if CreateProcessW(
+            app.as_ptr(), line.as_mut_ptr(), null(), null(), 0, CREATE_NO_WINDOW,
+            null(), null(), &startup, &mut info,
+        ) == 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("couldn't start {}", program.display()));
+        }
+        drop(OwnedHandle::from_raw_handle(info.hThread));
+        OwnedHandle::from_raw_handle(info.hProcess)
+    };
+    let handle = process.as_raw_handle();
+    // SAFETY: process owns this handle throughout the wait and exit-code query.
+    unsafe {
+        match WaitForSingleObject(handle, timeout.as_millis() as u32) {
+            WAIT_OBJECT_0 => {
+                let mut code = 0;
+                if GetExitCodeProcess(handle, &mut code) == 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                Ok(ExitStatus::from_raw(code))
+            }
+            WAIT_TIMEOUT => {
+                // Only stop the immediate launcher. The tray belongs to the user.
+                TerminateProcess(handle, 1);
+                bail!("The JustPaste launcher timed out. Run `justpaste --status` to check Smart Paste.");
+            }
+            _ => Err(std::io::Error::last_os_error().into()),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn launch(_: &std::path::Path, _: &str, _: Duration) -> anyhow::Result<ExitStatus> {
+    bail!("Smart Paste requires Windows File Explorer.")
+}
+
 /// A host whose job object forbids breakaway (some terminals, agent sandboxes) can't start the tray
 /// resident itself: `justpaste --enable` refuses rather than start one that dies with the host. WMI
 /// starts it outside every job, the way sign-in would.
 fn enable_outside_job(jt: &Installed) -> anyhow::Result<()> {
     let line = format!("\"{}\" --enable", jt.bin.join(exe("justpaste")).display()).replace('\'', "''");
-    let script = format!("$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = '{line}' }}; exit $r.ReturnValue");
+    let script = format!("$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = '{line}' }} -ErrorAction Stop; exit $r.ReturnValue");
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let ps = format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe");
-    let out = quiet(&mut Command::new(ps)).args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().context("couldn't run PowerShell")?;
-    if !out.status.success() {
-        bail!("WMI couldn't start it either ({})", out.status);
+    // Quote the double quotes around the executable for PowerShell's native argument parser.
+    let args = format!(r#"-NoProfile -NonInteractive -Command "{}""#, script.replace('"', r#"\""#));
+    let status = launch(ps.as_ref(), &args, LAUNCH_TIMEOUT).context("couldn't start JustPaste through PowerShell")?;
+    if !status.success() {
+        bail!("WMI couldn't start JustPaste ({status})");
     }
     Ok(())
 }
@@ -138,8 +211,9 @@ pub fn set(jt: &Installed, on: bool) -> anyhow::Result<Status> {
         bail!("this JustTools has no JustPaste · update JustTools first");
     }
     if on {
-        if let Err(e) = run(jt, &["--enable"]) {
-            enable_outside_job(jt).with_context(|| format!("{e:#}"))?;
+        let result = launch(&jt.bin.join(exe("justpaste")), "--enable", LAUNCH_TIMEOUT)?;
+        if !result.success() {
+            enable_outside_job(jt).with_context(|| format!("justpaste --enable failed ({result})"))?;
         }
         run(jt, &["--startup", "on"])?;
     } else {
@@ -149,6 +223,9 @@ pub fn set(jt: &Installed, on: bool) -> anyhow::Result<Status> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let now = status(jt)?.context("JustPaste disappeared")?;
+        if on && now.running && !now.at_sign_in {
+            bail!("Smart Paste is running, but Windows didn't save the sign-in setting. Run `justpaste --startup on` to retry.");
+        }
         if now.running == on || Instant::now() >= deadline {
             return Ok(now);
         }
@@ -177,6 +254,94 @@ mod tests {
         assert!(file_note(&s).contains("JustPaste copies") && file_note(&Status::default()).contains("normal Windows way"));
         assert_eq!(parse_status("just 2.8.0"), None);
         assert_eq!(parse_status(""), None);
+    }
+
+    #[test]
+    fn interrupted_install_can_resume_without_unpausing_smart_paste() {
+        let running = Status { running: true, ..Status::default() };
+        assert!(!running.installed());
+        assert!(!Status { at_sign_in: true, ..Status::default() }.installed());
+        assert!(Status { at_sign_in: true, paused: true, ..running }.installed());
+    }
+
+    #[cfg(windows)]
+    fn helper(dir: &std::path::Path, role: &str) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "justpaste::tests::launcher_helper", "--ignored", "--nocapture"])
+            .env("BRO_JUSTPASTE_TEST_DIR", dir)
+            .env("BRO_JUSTPASTE_TEST_ROLE", role);
+        cmd
+    }
+
+    // Run copies of the test binary so no test touches Explorer or sign-in settings.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "helper for the JustPaste launcher tests"]
+    fn launcher_helper() {
+        use std::process::Stdio;
+        if std::env::args_os().last().is_some_and(|arg| arg == "stuck") {
+            std::thread::sleep(Duration::from_secs(8));
+            return;
+        }
+        let Some(dir) = std::env::var_os("BRO_JUSTPASTE_TEST_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        match std::env::var("BRO_JUSTPASTE_TEST_ROLE").unwrap().as_str() {
+            "launcher" => {
+                // Like JustPaste, return once the long-lived process has started.
+                let _tray = quiet(&mut helper(&dir, "tray"))
+                    .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+                while !dir.join("ready").exists() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            "tray" => {
+                std::fs::write(dir.join("ready"), []).unwrap();
+                while !dir.join("stop").exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::fs::write(dir.join("exited"), []).unwrap();
+            }
+            _ => panic!("unexpected helper role"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installer_continues_while_the_tray_is_alive() {
+        // The parent captures Bro's output, as a scripted installer would. This
+        // exercises both Bro waiting for JustPaste and the caller waiting for Bro.
+        if std::env::var_os("BRO_JUSTPASTE_TEST_DIR").is_some() {
+            let args = "--exact justpaste::tests::launcher_helper --ignored --nocapture";
+            let status = launch(&std::env::current_exe().unwrap(), args, LAUNCH_TIMEOUT).unwrap();
+            assert!(status.success());
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let result = quiet(&mut Command::new(std::env::current_exe().unwrap()))
+            .args(["--exact", "justpaste::tests::installer_continues_while_the_tray_is_alive", "--nocapture"])
+            .env("BRO_JUSTPASTE_TEST_DIR", dir)
+            .env("BRO_JUSTPASTE_TEST_ROLE", "launcher")
+            .output().unwrap();
+        let alive = dir.join("ready").exists() && !dir.join("exited").exists();
+        std::fs::write(dir.join("stop"), []).unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert!(alive, "installer waited for the tray to exit");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dir.join("exited").exists() {
+            assert!(Instant::now() < deadline, "tray didn't receive the stop signal");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stuck_launcher_times_out() {
+        let args = "--exact justpaste::tests::launcher_helper --ignored --nocapture stuck";
+        let err = launch(&std::env::current_exe().unwrap(), args, Duration::from_millis(250)).unwrap_err();
+        assert!(err.to_string().contains("timed out"));
     }
 
     /// Switches this machine's real Smart Paste off and back on (leaving it on): `cargo test -p bro-core

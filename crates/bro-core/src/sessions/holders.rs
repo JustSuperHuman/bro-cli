@@ -7,23 +7,43 @@
 //!
 //! Blocking: call from a worker thread.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// `root` and every process it started (and they started), None where bro can't tell.
 pub fn tree(root: u32) -> Option<HashSet<u32>> {
-    let parents = imp::parents()?;
-    let mut out = HashSet::from([root]);
-    let mut grew = true;
-    while grew {
-        grew = false;
-        for &(pid, parent) in &parents {
-            if pid != parent && out.contains(&parent) && out.insert(pid) {
-                grew = true;
+    Some(ProcessTree::snapshot()?.descendants(root))
+}
+
+/// One system enumeration can answer questions about many panes.
+#[derive(Default)]
+pub(super) struct ProcessTree {
+    children: HashMap<u32, Vec<u32>>,
+}
+
+impl ProcessTree {
+    pub(super) fn snapshot() -> Option<Self> {
+        let mut tree = Self::default();
+        for (pid, parent) in imp::parents()? {
+            tree.children.entry(parent).or_default().push(pid);
+        }
+        Some(tree)
+    }
+
+    pub(super) fn descendants(&self, root: u32) -> HashSet<u32> {
+        let mut out = HashSet::from([root]);
+        let mut todo = vec![root];
+        while let Some(parent) = todo.pop() {
+            if let Some(children) = self.children.get(&parent) {
+                for &child in children {
+                    if out.insert(child) {
+                        todo.push(child);
+                    }
+                }
             }
         }
+        out
     }
-    Some(out)
 }
 
 /// The processes that have `path` open, None where bro can't tell.
@@ -255,6 +275,15 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_process_tree_keeps_siblings_separate_and_handles_cycles() {
+        let tree = ProcessTree { children: HashMap::from([(1, vec![2, 3]), (2, vec![4]), (4, vec![2])]) };
+        assert_eq!(tree.descendants(1), HashSet::from([1, 2, 3, 4]));
+        assert_eq!(tree.descendants(2), HashSet::from([2, 4]));
+        assert_eq!(tree.descendants(3), HashSet::from([3]));
+        assert_eq!(tree.descendants(99), HashSet::from([99]));
+    }
 
     #[test]
     fn a_tree_holds_its_root_and_the_processes_it_started() {

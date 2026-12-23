@@ -18,8 +18,18 @@ pub(crate) fn api_error(status: StatusCode, message: impl Into<String>) -> Respo
     (status, Json(json!({ "message": message.into() }))).into_response()
 }
 
-pub(crate) async fn bootstrap(State(state): State<AppState>) -> Json<Value> {
-    Json(state.bootstrap())
+pub(crate) async fn bootstrap(State(state): State<AppState>, request: axum::extract::Request) -> Json<Value> {
+    let mut data = state.bootstrap();
+    let web = request.extensions().get::<crate::web_auth::Session>();
+    if web.is_some() || request.extensions().get::<crate::relay::RelayPeer>().is_some() {
+        crate::web_auth::strip_pairing(&mut data);
+    }
+    if let Some(session) = web {
+        data["webAccount"] = json!(session.name);
+    } else if request.extensions().get::<ConnectInfo<SocketAddr>>().is_some_and(|peer| crate::auth::is_loopback(peer.0)) {
+        data["local"] = json!(true);
+    }
+    Json(data)
 }
 
 pub(crate) async fn acp(State(state): State<AppState>) -> Json<Value> {

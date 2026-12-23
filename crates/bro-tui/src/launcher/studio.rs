@@ -58,6 +58,8 @@ pub struct Studio {
     /// tools switched off by hand (every other tool that can be used is on)
     pub off: Vec<String>,
     pub focus: StudioFocus,
+    /// The New session page is choosing a login or model for this studio.
+    pub choosing_agent: bool,
     /// the cursor in the toolkit
     pub tool_sel: usize,
     /// the key field, while a tool's key is being typed (it has the keyboard)
@@ -81,6 +83,9 @@ pub struct Studio {
     /// The window's: how far the cast grid is scrolled, and whether the next draw brings the cursor into view.
     pub scroll: f32,
     pub reveal: bool,
+    /// The toolkit scrolls independently until the next selection needs revealing.
+    pub tool_scroll: f32,
+    pub reveal_tool: bool,
 }
 
 impl Launcher {
@@ -98,6 +103,10 @@ impl Launcher {
 
     /// Switch tabs (the Create Slop tab asks for its roster the first time).
     pub fn set_tab(&mut self, tab: SessionTab) {
+        self.studio.choosing_agent = false;
+        if tab != SessionTab::Slop {
+            self.studio.key = None;
+        }
         match tab {
             SessionTab::Slop => self.enter_studio(),
             other => self.tab = other,
@@ -121,6 +130,37 @@ impl Launcher {
             self.studio.ask = Some(false);
         }
         self.studio_sync();
+    }
+
+    /// Finish the choice back in the studio, with the cast and switches intact.
+    pub(super) fn studio_choose_agent(&mut self) {
+        self.set_tab(SessionTab::New);
+        self.studio.choosing_agent = true;
+        self.focus = if self.needs_model() && self.model().is_none() { Focus::Models } else { Focus::List };
+    }
+
+    pub(super) fn studio_focus(&mut self, focus: StudioFocus) {
+        self.studio.focus = focus;
+        if focus == StudioFocus::Cast {
+            self.studio.key = None;
+        } else {
+            self.studio.reveal_tool = true;
+        }
+    }
+
+    pub(super) fn studio_select_tool(&mut self, i: usize) {
+        self.studio_focus(StudioFocus::Tools);
+        if self.studio.tool_sel != i {
+            self.studio.key = None;
+        }
+        self.studio.tool_sel = i;
+    }
+
+    pub(super) fn studio_select_card(&mut self, i: usize) {
+        let Some(c) = self.studio_cast().get(i).and_then(|&n| self.data.studio.cast.get(n)).cloned() else { return };
+        self.studio_focus(StudioFocus::Cast);
+        self.studio.sel = i;
+        self.studio_toggle(c);
     }
 
     /// The cast as filtered: indices into the roster. What is typed is looked for as it is spelled (spaces
@@ -194,6 +234,10 @@ impl Launcher {
         self.studio_tool(id).is_some_and(|s| s.ready != Ready::No) && !self.studio.off.iter().any(|o| o == id)
     }
 
+    pub fn studio_tool_count(&self) -> usize {
+        studio::TOOLS.iter().filter(|t| self.studio_tool_on(t.id)).count()
+    }
+
     /// Switch a tool that can be used off or back on.
     pub fn studio_toggle_tool(&mut self, id: &str) {
         if !self.studio_tool(id).is_some_and(|s| s.ready != Ready::No) {
@@ -220,16 +264,14 @@ impl Launcher {
     /// Open the key field for tool `i` (one that takes a key).
     pub fn studio_open_key(&mut self, i: usize) {
         let Some(tool) = studio::TOOLS.get(i).filter(|t| studio::key_spec(t.id).is_some()) else { return };
-        self.studio.focus = StudioFocus::Tools;
-        self.studio.tool_sel = i;
+        self.studio_select_tool(i);
         self.studio.key = Some(KeyEntry { tool: tool.id, text: String::new() });
     }
 
     /// Do what gets tool `i` going: install or start it, or open its key field.
     pub fn studio_act(&mut self, i: usize) -> Outcome {
         let Some(tool) = studio::TOOLS.get(i) else { return Outcome::None };
-        self.studio.focus = StudioFocus::Tools;
-        self.studio.tool_sel = i;
+        self.studio_select_tool(i);
         match self.studio_fix(tool.id) {
             Some(Fix::Install(what)) => Outcome::InstallTool(what, false),
             Some(Fix::Start(what)) => Outcome::InstallTool(what, true),
@@ -313,14 +355,10 @@ impl Launcher {
     fn studio_agent(&mut self, d: i32) {
         let all = Harness::ALL;
         let i = all.iter().position(|h| *h == self.harness).unwrap_or(0) as i32;
-        self.harness = all[(i + d).rem_euclid(all.len() as i32) as usize];
-        self.list_filter.clear();
-        self.list_sel = 0;
-        self.focus = Focus::List;
-        self.reset_models();
+        self.set_harness((i + d).rem_euclid(all.len() as i32) - i);
     }
 
-    /// Start cooking: install the agent first, pick where it runs when that's undecided, else launch with the kit.
+    /// Resolve the agent and login before launching with the selected cast and tools.
     pub(super) fn studio_launch(&mut self) -> Outcome {
         if !self.installed(self.harness) {
             return Outcome::Install(self.harness);
@@ -333,11 +371,7 @@ impl Launcher {
         }
         if self.spec().is_none() {
             // nothing to run on yet (a model to pick, no login): the New tab is where that's chosen
-            self.tab = SessionTab::New;
-            if self.needs_model() {
-                self.focus = Focus::Models;
-            }
-            self.hits.clear();
+            self.studio_choose_agent();
             return Outcome::None;
         }
         self.launch()
@@ -365,12 +399,10 @@ impl Launcher {
         let tool = studio::TOOLS[self.studio.tool_sel.min(studio::TOOLS.len() - 1)].id;
         match k.code {
             KeyCode::Esc => {
-                if !self.studio.filter.is_empty() {
-                    self.studio.filter.clear();
-                    self.studio.sel = 0;
-                    self.studio.reveal = true;
-                } else if tools {
-                    self.studio.focus = StudioFocus::Cast;
+                if tools {
+                    self.studio_focus(StudioFocus::Cast);
+                } else if !self.studio.filter.is_empty() {
+                    self.studio_filter(String::clear);
                 } else {
                     return Outcome::Close;
                 }
@@ -379,7 +411,7 @@ impl Launcher {
             KeyCode::Enter if tools && self.studio_fix(tool).is_some() => return self.studio_act(self.studio.tool_sel),
             KeyCode::Enter => return self.studio_launch(),
             KeyCode::Char('k') if ctrl && tools && studio::key_spec(tool).is_some() => self.studio_open_key(self.studio.tool_sel),
-            KeyCode::Tab | KeyCode::BackTab => self.studio.focus = if tools { StudioFocus::Cast } else { StudioFocus::Tools },
+            KeyCode::Tab | KeyCode::BackTab => self.studio_focus(if tools { StudioFocus::Cast } else { StudioFocus::Tools }),
             KeyCode::Right if shift => self.studio_agent(1),
             KeyCode::Left if shift => self.studio_agent(-1),
             KeyCode::Char('n' | 'j') if ctrl => self.studio_step(1),
@@ -427,17 +459,17 @@ impl Launcher {
     }
 
     /// ↑/↓: a row in the cast, a tool in the toolkit.
-    fn studio_step(&mut self, d: i32) {
+    pub(super) fn studio_step(&mut self, d: i32) {
         match self.studio.focus {
             StudioFocus::Cast => self.studio_move(0, d),
-            StudioFocus::Tools => self.studio.tool_sel = (self.studio.tool_sel as i32 + d).clamp(0, studio::TOOLS.len() as i32 - 1) as usize,
+            StudioFocus::Tools => self.studio_select_tool((self.studio.tool_sel as i32 + d).clamp(0, studio::TOOLS.len() as i32 - 1) as usize),
         }
     }
 
     /// Change the filter: the cast has the keyboard again and the cursor goes to the best match.
-    fn studio_filter(&mut self, f: impl FnOnce(&mut String)) {
+    pub(super) fn studio_filter(&mut self, f: impl FnOnce(&mut String)) {
         f(&mut self.studio.filter);
-        self.studio.focus = StudioFocus::Cast;
+        self.studio_focus(StudioFocus::Cast);
         self.studio.sel = 0;
         self.studio.scroll = 0.0;
         self.studio.reveal = true;

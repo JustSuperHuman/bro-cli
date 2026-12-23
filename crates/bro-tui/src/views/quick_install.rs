@@ -151,7 +151,7 @@ impl QuickInstallView {
 
     fn installed(&self, t: Tool, cx: &Cx) -> bool {
         let jt = &cx.svc.state().justtools;
-        if (t == Tool::JustTools && jt.installed.is_some()) || (t == Tool::JustPaste && jt.paste.is_some_and(|p| p.running)) {
+        if (t == Tool::JustTools && jt.installed.is_some()) || (t == Tool::JustPaste && jt.paste.is_some_and(|p| p.installed())) {
             return true;
         }
         self.found.as_ref().is_some_and(|f| f.status.contains_key(&t))

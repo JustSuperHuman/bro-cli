@@ -23,6 +23,7 @@ mod pixels;
 mod sound;
 mod quips;
 mod subagents;
+mod table;
 
 use super::actions::Action;
 use super::kit::breadcrumbs::{crumb_plan, path_parts};
@@ -44,7 +45,7 @@ use bro_core::sessions::tasks::Task;
 use subagents::Subs;
 use bro_gfx::text::{Align, Span as GSpan, TextOpts};
 use bro_gfx::{Color, Fill, Point, Quad, Rect};
-use markdown::{Alignment, Block, BlockQuoteKind, Mark, Span};
+use markdown::{Block, BlockQuoteKind, Mark, Span};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -71,7 +72,7 @@ const CANCEL_DICTATION: usize = 12;
 const SKIP_CLEANUP: usize = 13;
 const OPTION: usize = 100;
 /// + a picture's place in the reply box: its popover's Remove, and Open
-const UNATTACH: usize = 200;
+pub(super) const UNATTACH: usize = 200;
 const SHOW_ATTACHED: usize = 300;
 /// + a row of the model or thinking list, of the commands list
 const MENU_ROW: usize = 400;
@@ -83,7 +84,7 @@ const COPY: usize = 100_000;
 /// + a link's index this frame
 const LINK: usize = 1_000_000;
 /// + a picture's index this frame
-const PICTURE: usize = 2_000_000;
+pub(super) const PICTURE: usize = 2_000_000;
 /// + a failed MCP app card's index this frame: read its page again
 const APP_RETRY: usize = 20;
 const APP_RETRY_END: usize = 100;
@@ -159,9 +160,8 @@ pub struct View {
     pub caret: Option<Rect>,
     /// how many of the latest items show ("Earlier" adds more)
     shown: usize,
-    /// the picture in the reply box whose popover is open, and where the popover was (the pointer can cross to it)
+    /// The picture in the reply box whose preview is open.
     pop: Option<usize>,
-    pop_rect: Option<Rect>,
     /// the commands list's first row shown, and the model list's
     command_top: usize,
     menu_top: usize,
@@ -224,6 +224,8 @@ struct Pos {
 struct Run {
     key: RunKey,
     at: Point,
+    /// Aligned table cells can start their text anywhere inside this width.
+    w: f32,
     layout: Arc<bro_gfx::text::Layout>,
     scale: f32,
     /// what goes before it when it's copied after the run before it, and the mark it's drawn with (a list's)
@@ -233,7 +235,7 @@ struct Run {
 
 impl Run {
     fn rect(&self) -> Rect {
-        Rect::new(self.at.x, self.at.y, self.layout.width() / self.scale, self.layout.height() / self.scale)
+        Rect::new(self.at.x, self.at.y, self.w, self.layout.height() / self.scale)
     }
 }
 
@@ -289,7 +291,6 @@ impl Default for View {
             caret: None,
             shown: HISTORY,
             pop: None,
-            pop_rect: None,
             command_top: 0,
             menu_top: 0,
             quip_fields: [None; 3],
@@ -392,7 +393,12 @@ fn advance(ui: &mut Ui, size: f32) -> f32 {
 
 /// Styled runs wrapped at `w`, `lh` the line height as a multiple of `size`.
 fn lay(ui: &mut Ui, spans: &[(String, Style)], size: f32, lh: f32, w: f32, max_lines: Option<usize>) -> TextBox {
+    lay_aligned(ui, spans, size, lh, w, max_lines, Align::Left)
+}
+
+fn lay_aligned(ui: &mut Ui, spans: &[(String, Style)], size: f32, lh: f32, w: f32, max_lines: Option<usize>, align: Align) -> TextBox {
     let mut o = TextOpts::new(size * ui.scale);
+    o.align = align;
     o.line_height = (size * lh * ui.scale).round();
     o.max_width = Some((w * ui.scale).max(1.0));
     o.wrap = true;
@@ -714,8 +720,9 @@ pub fn draw(app: &mut App, ui: &mut Ui, id: PaneId, content: Rect, focused: bool
     let sid = app.panes.get(&id).and_then(|p| p.as_term_ref()).map(|t| t.meta.sid.clone());
     if let Some(sid) = sid.filter(|_| !v.popup) {
         let fill = card_fill(ui);
+        let clip = v.clip.intersect(&ui.scene.clip().rect.scale(1.0 / ui.scale));
         for (call, a, rect) in cards {
-            apps.want(Want { key: (id, call), sid: sid.clone(), app: a, rect, clip: v.clip, fill, max_h: APP_MAX });
+            apps.want(Want { key: (id, call), sid: sid.clone(), app: a, rect, clip, fill, max_h: APP_MAX });
         }
     }
     // Header links share the conversation's targets, which are rebuilt while it draws.
@@ -765,7 +772,6 @@ struct TextPaint {
     runs: Vec<Run>,
     sel: Option<(Pos, Pos)>,
     part: FindPart,
-    cells: Vec<(FindPart, usize)>,
 }
 
 impl TextPaint {
@@ -776,7 +782,6 @@ impl TextPaint {
         self.gap = "\n\n";
         self.lead.clear();
         self.part = FindPart::Message;
-        self.cells.clear();
     }
 }
 
@@ -877,11 +882,7 @@ impl Paint<'_> {
         // the pieces after the first in a block (a code block's lines, a table's rows) follow on the next line
         let gap = std::mem::replace(&mut tp.gap, "\n");
         let lead = std::mem::take(&mut tp.lead);
-        if tp.cells.is_empty() {
-            self.find.text(ui, tp.part, b, at, 0);
-        } else {
-            for (part, base) in tp.cells.drain(..) { self.find.text(ui, part, b, at, base); }
-        }
+        self.find.text(ui, tp.part, b, at);
         if let Some(sel) = tp.sel
             && let Some(range) = covered(sel, key, b.layout.text.len())
         {
@@ -890,7 +891,7 @@ impl Paint<'_> {
                 ui.round(r, 2.0, ui.t.selection);
             }
         }
-        tp.runs.push(Run { key, at, layout: b.layout.clone(), scale: ui.scale, gap, lead });
+        tp.runs.push(Run { key, at, w: b.w, layout: b.layout.clone(), scale: ui.scale, gap, lead });
     }
 
     fn resolve(&mut self, m: &FileLinkMatch) -> Option<Arc<str>> {
@@ -1664,7 +1665,7 @@ fn item_body(ui: &mut Ui, c: &Typo, it: &Item, blocks: Option<&Vec<Block>>, pics
             if p.draw {
                 let b = ui.line(&setting(text).unwrap_or_default(), Style::mono(c.small, c.faint), Some(w));
                 let at = Point::new(at.x, at.y + (h - b.h) / 2.0);
-                p.find.text(ui, FindPart::Message, &b, at, 0);
+                p.find.text(ui, FindPart::Message, &b, at);
                 ui.draw(&b, at);
             }
             h
@@ -1843,17 +1844,20 @@ fn links_over(ui: &mut Ui, c: &Typo, b: &TextBox, spans: &[Span], at: Point, p: 
 
 /// Wrapped text at `at`: its height. Links get an underline and a target.
 #[allow(clippy::too_many_arguments)]
-fn text_block(ui: &mut Ui, c: &Typo, spans: &[Span], at: Point, w: f32, size: f32, ink: Color, w8: u16, mono: bool, p: &mut Paint) -> f32 {
+fn text_block(ui: &mut Ui, c: &Typo, spans: &[Span], at: Point, w: f32, size: f32, ink: Color, w8: u16, column: Option<Align>, p: &mut Paint) -> f32 {
     let mut runs = styled(c, spans, size, ink, w8, false);
-    if !mono {
+    if column.is_none() {
         for (span, (_, run)) in spans.iter().zip(&mut runs) {
             if !span.code {
                 run.face = Style::new(size, run.weight, run.color).face;
             }
         }
     }
-    let b = lay(ui, &runs, size, LINE, w, None);
+    let mut b = lay_aligned(ui, &runs, size, LINE, w, None, column.unwrap_or(Align::Left));
     if p.draw {
+        if column.is_some() {
+            b.w = w;
+        }
         p.run(ui, &b, at);
         ui.draw(&b, at);
         links_over(ui, c, &b, spans, at, p);
@@ -1903,7 +1907,7 @@ fn said(ui: &mut Ui, c: &Typo, blocks: &[Block], at: Point, w: f32, ink: Color, 
             _ => String::new(),
         };
         let h = match b {
-            Block::Para(spans) => text_block(ui, c, spans, Point::new(at.x, y), w, c.body, ink, weight::REGULAR, false, p),
+            Block::Para(spans) => text_block(ui, c, spans, Point::new(at.x, y), w, c.body, ink, weight::REGULAR, None, p),
             Block::Heading(level, spans) => {
                 let s = c.body
                     * match level {
@@ -1911,7 +1915,7 @@ fn said(ui: &mut Ui, c: &Typo, blocks: &[Block], at: Point, w: f32, ink: Color, 
                         2 => 1.16,
                         _ => 1.04,
                     };
-                text_block(ui, c, spans, Point::new(at.x, y), w, s.round(), if narration { ink } else { c.text }, weight::BOLD, false, p)
+                text_block(ui, c, spans, Point::new(at.x, y), w, s.round(), if narration { ink } else { c.text }, weight::BOLD, None, p)
             }
             Block::Item { depth, mark, spans } => {
                 let indent = (*depth).min(8) as f32 * c.adv * 2.0;
@@ -1927,7 +1931,7 @@ fn said(ui: &mut Ui, c: &Typo, blocks: &[Block], at: Point, w: f32, ink: Color, 
                     ui.draw(&mb, Point::new(at.x + indent, y + (c.lh - mb.h) / 2.0 - (c.lh - c.body * LINE).max(0.0) / 2.0));
                 }
                 let done = matches!(mark, Mark::Check(true));
-                text_block(ui, c, spans, Point::new(at.x + indent + mark_w, y), (w - indent - mark_w).max(40.0), c.body, if done { c.muted } else { ink }, weight::REGULAR, false, p)
+                text_block(ui, c, spans, Point::new(at.x + indent + mark_w, y), (w - indent - mark_w).max(40.0), c.body, if done { c.muted } else { ink }, weight::REGULAR, None, p)
             }
             Block::Quote(spans) => quote(ui, c, spans, None, Point::new(at.x, y), w, p),
             Block::Callout { kind, spans } => quote(ui, c, spans, Some(*kind), Point::new(at.x, y), w, p),
@@ -1938,7 +1942,7 @@ fn said(ui: &mut Ui, c: &Typo, blocks: &[Block], at: Point, w: f32, ink: Color, 
                 }
                 c.lh
             }
-            Block::Table { rows, header, alignment } => table(ui, c, rows, *header, alignment, Point::new(at.x, y), w, ink, block, p),
+            Block::Table { rows, header, alignment } => table::draw(ui, c, rows, *header, alignment, Point::new(at.x, y), w, ink, block, p),
         };
         y += h;
         prev = Some(b);
@@ -1956,7 +1960,7 @@ fn quote(ui: &mut Ui, c: &Typo, spans: &[Span], kind: Option<BlockQuoteKind>, at
     });
     let top = if label.is_some() { c.lh } else { 0.0 };
     let inset = c.adv * 2.0;
-    let h = top + text_block(ui, c, spans, Point::new(at.x + inset, at.y + top), (w - inset).max(40.0), c.body, c.text, weight::REGULAR, false, p);
+    let h = top + text_block(ui, c, spans, Point::new(at.x + inset, at.y + top), (w - inset).max(40.0), c.body, c.text, weight::REGULAR, None, p);
     if p.draw {
         let border = if label.is_some() { c.link } else { c.faint };
         ui.top_fill(Rect::new(at.x, at.y + 2.0, 1.0, (h - 4.0).max(1.0)), 0.0, border);
@@ -2070,84 +2074,6 @@ fn code(ui: &mut Ui, c: &Typo, lang: &str, lines: &[String], at: Point, w: f32, 
         ui.unclip();
     }
     h
-}
-
-/// A table: its columns lined up on the terminal font's grid when they fit, else a row per line.
-#[allow(clippy::too_many_arguments)]
-fn table(ui: &mut Ui, c: &Typo, rows: &[Vec<Vec<Span>>], header: bool, alignment: &[Alignment], at: Point, w: f32, ink: Color, block: usize, p: &mut Paint) -> f32 {
-    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let mut widths = vec![0usize; cols];
-    for r in rows {
-        for (i, cell) in r.iter().enumerate() {
-            widths[i] = widths[i].max(markdown::plain(cell).chars().count());
-        }
-    }
-    let total = widths.iter().sum::<usize>() + 3 * cols.saturating_sub(1);
-    let mut y = at.y;
-    if (total as f32) * c.adv <= w {
-        for (ri, r) in rows.iter().enumerate() {
-            let mut spans: Vec<Span> = vec![];
-            let mut offset = 0;
-            for (i, cell) in r.iter().enumerate() {
-                let len = markdown::plain(cell).chars().count();
-                let spare = widths[i].saturating_sub(len);
-                let left = match alignment.get(i) {
-                    Some(Alignment::Right) => spare,
-                    Some(Alignment::Center) => spare / 2,
-                    _ => 0,
-                };
-                if left > 0 {
-                    spans.push(Span { text: " ".repeat(left), ..Span::default() });
-                    offset += left;
-                }
-                if p.draw && p.text.collect && p.find.search.is_some() {
-                    p.text.cells.push((FindPart::Markdown(block, FindPiece::Cell(ri, i)), offset));
-                }
-                for s in cell {
-                    offset += s.text.len();
-                    let mut s = s.clone();
-                    s.bold |= header && ri == 0;
-                    spans.push(s);
-                }
-                if i + 1 < cols {
-                    let pad = spare - left + 3;
-                    spans.push(Span { text: " ".repeat(pad), ..Span::default() });
-                    offset += pad;
-                }
-            }
-            let h = text_block(ui, c, &spans, Point::new(at.x, y), w + c.adv * 4.0, c.body, ink, weight::REGULAR, true, p);
-            y += h;
-            if header && ri == 0 {
-                if p.draw {
-                    ui.hline(at.x, y + 3.0, (total as f32 * c.adv).min(w), ui.t.hairline);
-                }
-                y += 6.0;
-            }
-        }
-    } else {
-        for (ri, r) in rows.iter().enumerate() {
-            let mut spans: Vec<Span> = vec![];
-            let mut offset = 0;
-            for (i, cell) in r.iter().enumerate() {
-                if i > 0 {
-                    let delimiter = "  ·  ";
-                    spans.push(Span { text: delimiter.into(), ..Span::default() });
-                    offset += delimiter.len();
-                }
-                if p.draw && p.text.collect && p.find.search.is_some() {
-                    p.text.cells.push((FindPart::Markdown(block, FindPiece::Cell(ri, i)), offset));
-                }
-                for s in cell {
-                    offset += s.text.len();
-                    let mut s = s.clone();
-                    s.bold |= header && ri == 0;
-                    spans.push(s);
-                }
-            }
-            y += text_block(ui, c, &spans, Point::new(at.x, y), w, c.body, ink, weight::REGULAR, true, p) + 4.0;
-        }
-    }
-    y - at.y
 }
 
 fn step_icon(kind: StepKind) -> &'static str {
@@ -2479,13 +2405,13 @@ fn did(ui: &mut Ui, c: &Typo, steps: &[Step], i: usize, at: Point, w: f32, open:
                 let shift = (end - width + 4.0).clamp(0.0, start.max(0.0));
                 let origin = Point::new(lx - shift, m - b.h / 2.0);
                 ui.clip(Rect::new(lx, origin.y, width, b.h), 0.0);
-                p.find.text(ui, part, &b, origin, 0);
+                p.find.text(ui, part, &b, origin);
                 ui.draw(&b, origin);
                 ui.unclip();
             } else {
                 let b = ui.rich(&runs, c.small, Some(width), false, Some(1));
                 let origin = Point::new(lx, m - b.h / 2.0);
-                p.find.text(ui, part, &b, origin, 0);
+                p.find.text(ui, part, &b, origin);
                 ui.draw(&b, origin);
             }
             y += row_h;
@@ -2576,7 +2502,7 @@ fn note(ui: &mut Ui, c: &Typo, kind: NoteKind, text: &str, at: Point, w: f32, p:
             if p.draw {
                 let b = ui.line(&text, st, None);
                 let at = Point::new(at.x, at.y + (h - b.h) / 2.0);
-                p.find.text(ui, FindPart::Note, &b, at, 0);
+                p.find.text(ui, FindPart::Note, &b, at);
                 ui.draw(&b, at);
             }
             h
@@ -2588,7 +2514,7 @@ fn note(ui: &mut Ui, c: &Typo, kind: NoteKind, text: &str, at: Point, w: f32, p:
                 let x = at.x + (w - b.w) / 2.0;
                 let mid = at.y + h / 2.0;
                 let at = Point::new(x, mid - b.h / 2.0);
-                p.find.text(ui, FindPart::Note, &b, at, 0);
+                p.find.text(ui, FindPart::Note, &b, at);
                 ui.draw(&b, at);
                 let line_w = ((w - b.w) / 2.0 - 16.0).clamp(0.0, 120.0);
                 ui.hline(x - 12.0 - line_w, mid, line_w, t.hairline);
@@ -2601,7 +2527,7 @@ fn note(ui: &mut Ui, c: &Typo, kind: NoteKind, text: &str, at: Point, w: f32, p:
             if p.draw {
                 ui.icon(Rect::new(at.x, at.y + 1.0, 16.0, 16.0), "\u{F0026}", c.small + 1.0, t.danger);
                 let at = Point::new(at.x + 26.0, at.y);
-                p.find.text(ui, FindPart::Note, &b, at, 0);
+                p.find.text(ui, FindPart::Note, &b, at);
                 ui.draw(&b, at);
             }
             b.h
@@ -2782,6 +2708,7 @@ fn reply_box(app: &mut App, ui: &mut Ui, id: PaneId, r: Rect, focused: bool, c: 
         ui.clip(r, BOX_RADIUS);
     }
     let mut thumbs: Vec<Rect> = vec![];
+    let mut over = None;
     if !attachments.is_empty() {
         let mut p = Paint { draw: true, id, links: vec![], pictures: std::mem::take(&mut v.pictures), sounds: vec![], media: Some(&mut *media), resolve: None, apps: AppPaint::default(), text: TextPaint::default(), find: search::Paint::default(), subs: None, opened: vec![], quip_hover: None };
         for (n, path) in attachments.iter().enumerate() {
@@ -2790,15 +2717,22 @@ fn reply_box(app: &mut App, ui: &mut Ui, id: PaneId, r: Rect, focused: bool, c: 
                 break;
             }
             picture(ui, &mut p, path, pr, THUMB_RADIUS);
-            ui.outline_over(pr, THUMB_RADIUS, 1.0, if v.pop == Some(n) { t.accent.with_alpha(0.75) } else { t.hairline });
+            let hovered = ui.hovered(pr);
+            ui.outline_over(pr, THUMB_RADIUS, 1.0, if hovered || v.pop == Some(n) { t.accent.with_alpha(0.75) } else { t.hairline });
+            if hovered {
+                over = Some(n);
+                // Register after the picture so the close button wins over opening the image.
+                let close = Rect::new(pr.right() - 26.0, pr.y, 26.0, 26.0);
+                let ink = if ui.hovered(close) { t.danger } else { Color::BLACK.with_alpha(0.8) };
+                ui.circle_over(close.center(), 10.0, ink);
+                ui.icon(close, "\u{F0156}", 14.0, Color::WHITE);
+                ui.hit(close, Action::Focus(id, UNATTACH + n));
+            }
             thumbs.push(pr);
         }
         v.pictures = std::mem::take(&mut p.pictures);
         top += ATTACHED + 10.0;
     }
-    let over = thumbs.iter().position(|pr| ui.hovered(*pr));
-    let stays = v.pop_rect.is_some_and(|pr| ui.hovered(pr.outset(12.0)));
-    v.pop = over.or(v.pop.filter(|n| stays && *n < thumbs.len()));
     if let Some(preview) = app.dictation.preview(id) {
         let band = Rect::new(r.x + pad_x, top, r.w - 2.0 * pad_x, VOICE_PREVIEW_H - 8.0);
         ui.round(band, 7.0, t.accent.with_alpha(0.09));
@@ -2944,13 +2878,11 @@ fn reply_box(app: &mut App, ui: &mut Ui, id: PaneId, r: Rect, focused: bool, c: 
     if quip_open {
         quips::draw(app, ui, id, r, &quip_rows, v);
     }
-    v.pop_rect = None;
-    if let Some(n) = v.pop
-        && let (Some(path), Some(anchor)) = (attachments.get(n), thumbs.get(n))
-    {
-        v.pop_rect = Some(attachment_popover(ui, id, path, n, *anchor, media));
-    }
-    v.popup = quip_open || menu.is_some() || !commands.is_empty() || v.pop_rect.is_some();
+    v.pop = over.or(v.pop).filter(|&n| {
+        let Some(&anchor) = thumbs.get(n) else { return false };
+        attachment_popover(ui, id, &attachments[n], n, anchor, over == Some(n), media)
+    });
+    v.popup = quip_open || menu.is_some() || !commands.is_empty() || v.pop.is_some();
 }
 
 pub(super) fn dictation_controls(ui: &mut Ui, id: PaneId, right: f32, mid: f32, room: f32, dictation: &crate::app::dictation::ComposerDictation) -> f32 {
@@ -3240,16 +3172,24 @@ fn commands_list(ui: &mut Ui, id: PaneId, c: &Typo, rows: &[Command], sel: usize
     ui.set_layer(prev);
 }
 
-/// The popover over a picture waiting in the reply box: the picture bigger, its name, and the ways to look at it
-/// or take it off the message (deleting its place in the text doesn't). Returns where it is.
-fn attachment_popover(ui: &mut Ui, id: PaneId, path: &Path, n: usize, anchor: Rect, media: &mut Media) -> Rect {
+/// Keep the preview above the thumbnail so its own remove button stays accessible
+/// even in a short or partially scrolled pane.
+fn attachment_popover(ui: &mut Ui, id: PaneId, path: &Path, n: usize, anchor: Rect, over_thumb: bool, media: &mut Media) -> bool {
     let t = ui.t;
+    let bounds = ui.scene.clip().rect.scale(1.0 / ui.scale).intersect(&ui.screen).inset(8.0);
+    let w = bounds.w.min(248.0);
+    let h = (anchor.y - 10.0 - bounds.y).min(242.0);
+    if w < 180.0 || h < 126.0 || anchor.y >= bounds.bottom() { return false; }
+    let img_h = h - 86.0;
+    let x = (anchor.x - 10.0).clamp(bounds.x, (bounds.right() - w).max(bounds.x));
+    let r = Rect::new(x, anchor.y - 10.0 - h, w, h);
     let prev = ui.layer();
-    let (w, img_h) = (248.0, 156.0);
-    let h = 10.0 + img_h + 10.0 + 18.0 + 10.0 + 28.0 + 10.0;
-    let x = (anchor.x - 10.0).min(ui.screen.right() - w - 8.0).max(ui.screen.x + 8.0);
-    let y = (anchor.y - 10.0 - h).max(ui.screen.y + 8.0);
-    let r = Rect::new(x, y, w, h);
+    // Hover is layer-aware. Checking from the composer would dismiss the
+    // preview just as its Open or Remove button comes under the pointer.
+    if !over_thumb && !ui.hovered(r.outset(12.0)) {
+        ui.set_layer(prev);
+        return false;
+    }
     widgets::card(ui, r, radius::OVERLAY);
     let well = Rect::new(r.x + 10.0, r.y + 10.0, w - 20.0, img_h);
     ui.round(well, radius::CONTROL + 2.0, t.text.with_alpha(0.05));
@@ -3270,7 +3210,7 @@ fn attachment_popover(ui: &mut Ui, id: PaneId, path: &Path, n: usize, anchor: Re
     widgets::button(ui, Rect::new(r.x + 10.0, by, half, 28.0), "Open", widgets::Kind::Secondary, Action::Focus(id, SHOW_ATTACHED + n));
     widgets::button(ui, Rect::new(r.x + 18.0 + half, by, half, 28.0), "Remove", widgets::Kind::Ghost, Action::Focus(id, UNATTACH + n));
     ui.set_layer(prev);
-    r
+    true
 }
 
 // ------------------------------------------------------------------------------- selecting the conversation
@@ -4334,7 +4274,7 @@ mod selection_tests {
 
     fn run(ui: &mut Ui, key: RunKey, text: &str, at: Point, w: f32) -> Run {
         let b = laid(ui, text, w);
-        Run { key, at, layout: b.layout.clone(), scale: ui.scale, gap: "\n\n", lead: String::new() }
+        Run { key, at, w: b.w, layout: b.layout.clone(), scale: ui.scale, gap: "\n\n", lead: String::new() }
     }
 
     fn two_runs() -> Vec<Run> {

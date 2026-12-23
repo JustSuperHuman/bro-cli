@@ -38,8 +38,8 @@ pub fn draw(app: &mut App, ui: &mut Ui, window: Rect, _time: f64) -> bool {
     let band = button_band(ui, r, BAND_H);
     let by = band.y + ((band.h - BUTTON_H) / 2.0).round();
     // the terminal UI's words: " Yes  (y) " / " No (esc) " (the keys go in the hints beside them)
-    let yes_label = "Yes";
-    let no_label = "No";
+    let closing = matches!(c.action, crate::app::overlays::ConfirmAction::CloseFromList(..));
+    let (yes_label, no_label) = if closing { ("Close session", "Cancel") } else { ("Yes", "No") };
     let yw = widgets::button_width(ui, yes_label).max(96.0);
     let nw = widgets::button_width(ui, no_label).max(96.0);
     let yes = Rect::new(r.right() - PAD - yw, by, yw, BUTTON_H);
@@ -47,7 +47,9 @@ pub fn draw(app: &mut App, ui: &mut Ui, window: Rect, _time: f64) -> bool {
     widgets::button(ui, no, no_label, widgets::Kind::Secondary, Action::Overlay(NO));
     widgets::button(ui, yes, yes_label, widgets::Kind::Danger, Action::Overlay(YES));
     let room = no.x - 16.0 - (r.x + PAD);
-    if room > 40.0 {
+    if closing && room > 70.0 {
+        hints(ui, Some(Point::new(r.x + PAD, by + (BUTTON_H - CAP_H) / 2.0)), &[("esc", "cancel")], room);
+    } else if !closing && room > 40.0 {
         hints(ui, Some(Point::new(r.x + PAD, by + (BUTTON_H - CAP_H) / 2.0)), &[("y", "yes"), ("esc", "no")], room);
     }
     arrive(ui, from, r, k);

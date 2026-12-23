@@ -44,12 +44,17 @@ pub struct Grown {
 /// when framed) with `id` grown toward `want`. None when nothing would change: the pane is already big
 /// enough, isn't on screen, or the layout isn't made of straight cuts.
 pub fn prioritize(area: Rect, panes: &[(PaneId, Rect)], regions: &[(Rect, bool)], id: PaneId, want: [u16; 2]) -> Option<Grown> {
+    prioritize_with_min(area, panes, regions, id, want, USEFUL)
+}
+
+/// Keep open neighbours usable. Only a deliberate grow can fold them into title strips.
+pub fn prioritize_with_min(area: Rect, panes: &[(PaneId, Rect)], regions: &[(Rect, bool)], id: PaneId, want: [u16; 2], min: [u16; 2]) -> Option<Grown> {
     if panes.len() < 2 || !panes.iter().any(|(p, _)| *p == id) || panes.iter().any(|(_, r)| r.is_empty()) {
         return None;
     }
     let mut tree = tree(area, panes, regions)?;
     let before = tree.clone();
-    tree.grow(id, want);
+    tree.grow(id, want, min);
     if tree == before {
         return None;
     }
@@ -60,7 +65,7 @@ pub fn prioritize(area: Rect, panes: &[(PaneId, Rect)], regions: &[(Rect, bool)]
         .iter()
         .filter(|(p, old)| {
             let new = at(*p);
-            new.width < old.width.min(USEFUL[0]) || new.height < old.height.min(USEFUL[1])
+            new.width < old.width.min(min[0]) || new.height < old.height.min(min[1])
         })
         .map(|(p, _)| *p)
         .collect();
@@ -87,6 +92,11 @@ pub const LOCK_MIN: [u16; 2] = [16, 5];
 /// move first, so an edge inside a moved one still lands where it was left; of two locks on one cut, the later
 /// wins. A cut never squeezes a pane below [`LOCK_MIN`]. None when nothing would change.
 pub fn lock(area: Rect, panes: &[(PaneId, Rect)], regions: &[(Rect, bool)], locks: &[Lock]) -> Option<Grown> {
+    lock_with_min(area, panes, regions, locks, LOCK_MIN)
+}
+
+/// The window needs room for a session header and composer as well as the terminal.
+pub fn lock_with_min(area: Rect, panes: &[(PaneId, Rect)], regions: &[(Rect, bool)], locks: &[Lock], min: [u16; 2]) -> Option<Grown> {
     if panes.len() < 2 || locks.is_empty() || panes.iter().any(|(_, r)| r.is_empty()) {
         return None;
     }
@@ -101,7 +111,7 @@ pub fn lock(area: Rect, panes: &[(PaneId, Rect)], regions: &[(Rect, bool)], lock
         .collect();
     held.sort_by_key(|(k, ..)| *k);
     for (k, path, l) in held {
-        tree.hold(&path, k, l);
+        tree.hold(&path, k, l, min);
     }
     if tree == before {
         return None;
@@ -269,7 +279,7 @@ impl Tile {
     }
 
     /// Grow `id` along each axis toward `want`.
-    fn grow(&mut self, id: PaneId, want: [u16; 2]) {
+    fn grow(&mut self, id: PaneId, want: [u16; 2], min: [u16; 2]) {
         let Some(path) = self.path(id) else { return };
         for (ax, goal) in want.into_iter().enumerate() {
             let mut need = goal.saturating_sub(self.node(&path).size[ax]) as u32;
@@ -285,15 +295,15 @@ impl Tile {
                     let Kind::Split(_, kids) = &mut self.node_mut(&path[..k]).kind else { continue };
                     let others: Vec<usize> = (0..kids.len()).filter(|&i| i != t).collect();
                     let sizes: Vec<u16> = others.iter().map(|&i| kids[i].size[ax]).collect();
-                    let useful: Vec<u16> = others.iter().map(|&i| kids[i].floor(ax, USEFUL)).collect();
+                    let useful: Vec<u16> = others.iter().map(|&i| kids[i].floor(ax, min)).collect();
                     let folded: Vec<u16> = others.iter().map(|&i| kids[i].floor(ax, FOLDED)).collect();
                     let dist: Vec<u32> = others.iter().map(|&i| i.abs_diff(t) as u32).collect();
                     let new = reduce(&sizes, &useful, &folded, &dist, need, fold);
                     let taken = sizes.iter().map(|&s| s as u32).sum::<u32>() - new.iter().map(|&s| s as u32).sum::<u32>();
                     for (&i, n) in others.iter().zip(new) {
-                        kids[i].fit(ax, n, i < t);
+                        kids[i].fit(ax, n, i < t, min);
                     }
-                    kids[t].grow_toward(ax, taken as u16, id);
+                    kids[t].grow_toward(ax, taken as u16, id, min);
                     need = need.saturating_sub(taken);
                 }
             }
@@ -301,24 +311,24 @@ impl Tile {
     }
 
     /// Add `extra` along `ax`, all of it on the way to `id` (panes beside it in the same column/row widen too).
-    fn grow_toward(&mut self, ax: usize, extra: u16, id: PaneId) {
+    fn grow_toward(&mut self, ax: usize, extra: u16, id: PaneId, min: [u16; 2]) {
         self.size[ax] += extra;
         match &mut self.kind {
             Kind::Leaf(_) => {}
-            Kind::Frame(_, t) => t.grow_toward(ax, extra, id),
+            Kind::Frame(_, t) => t.grow_toward(ax, extra, id, min),
             Kind::Split(a, kids) if *a != ax => {
                 for k in kids {
                     if k.contains(id) {
-                        k.grow_toward(ax, extra, id);
+                        k.grow_toward(ax, extra, id, min);
                     } else {
                         let n = k.size[ax] + extra;
-                        k.fit(ax, n, false);
+                        k.fit(ax, n, false, min);
                     }
                 }
             }
             Kind::Split(_, kids) => {
                 if let Some(k) = kids.iter_mut().find(|k| k.contains(id)) {
-                    k.grow_toward(ax, extra, id);
+                    k.grow_toward(ax, extra, id, min);
                 }
             }
         }
@@ -327,15 +337,15 @@ impl Tile {
     /// Resize to `len` along `ax`, spreading the change over the children: growth in proportion to their
     /// size, shrinking like a level of [`Tile::grow`] measured from the edge nearest the grown pane
     /// (`near_end`: that's the end).
-    fn fit(&mut self, ax: usize, len: u16, near_end: bool) {
+    fn fit(&mut self, ax: usize, len: u16, near_end: bool, min: [u16; 2]) {
         let cur = self.size[ax];
         self.size[ax] = len;
         match &mut self.kind {
             Kind::Leaf(_) => {}
-            Kind::Frame(_, t) => t.fit(ax, len.saturating_sub(2), near_end),
+            Kind::Frame(_, t) => t.fit(ax, len.saturating_sub(2), near_end, min),
             Kind::Split(a, kids) if *a != ax => {
                 for k in kids {
-                    k.fit(ax, len, near_end);
+                    k.fit(ax, len, near_end, min);
                 }
             }
             Kind::Split(_, kids) => {
@@ -345,7 +355,7 @@ impl Tile {
                 } else {
                     let n = kids.len();
                     let dist: Vec<u32> = (0..n).map(|i| if near_end { (n - i) as u32 } else { i as u32 + 1 }).collect();
-                    let useful: Vec<u16> = kids.iter().map(|k| k.floor(ax, USEFUL)).collect();
+                    let useful: Vec<u16> = kids.iter().map(|k| k.floor(ax, min)).collect();
                     let folded: Vec<u16> = kids.iter().map(|k| k.floor(ax, FOLDED)).collect();
                     let mut new = reduce(&sizes, &useful, &folded, &dist, (cur - len) as u32, true);
                     // folding is all or nothing: what it freed beyond the need goes to the largest pane still open
@@ -358,7 +368,7 @@ impl Tile {
                     new
                 };
                 for (k, n) in kids.iter_mut().zip(new) {
-                    k.fit(ax, n, near_end);
+                    k.fit(ax, n, near_end, min);
                 }
             }
         }
@@ -386,9 +396,9 @@ impl Tile {
     }
 
     /// Move the cut at depth `k` on `path` (see [`Tile::cut_of`]) so the pane's edge lands on `l.at`. The two
-    /// children beside the cut trade the room; once one is down to [`LOCK_MIN`] the next one along gives way
+    /// children beside the cut trade the room; once one is down to its minimum the next one along gives way
     /// too, so an edge can be dragged past its neighbour.
-    fn hold(&mut self, path: &[usize], k: usize, l: Lock) {
+    fn hold(&mut self, path: &[usize], k: usize, l: Lock, min: [u16; 2]) {
         let ax = l.ax;
         let start = self.offset(&path[..k], ax);
         // project frames between the cut and the pane: a ring cell each
@@ -397,7 +407,7 @@ impl Tile {
         let i = if l.far { path[k] } else { path[k] - 1 };
         let cut = if l.far { l.at.saturating_add(rings) } else { l.at.saturating_sub(rings) };
         let mut new: Vec<u16> = kids.iter().map(|c| c.size[ax]).collect();
-        let floors: Vec<u16> = kids.iter().map(|c| c.floor(ax, LOCK_MIN)).collect();
+        let floors: Vec<u16> = kids.iter().map(|c| c.floor(ax, min)).collect();
         let sum = |s: &[u16]| s.iter().sum::<u16>();
         let (cur, total) = (sum(&new[..=i]), sum(&new));
         let (lo, hi) = (sum(&floors[..=i]), total.saturating_sub(sum(&floors[i + 1..])));
@@ -415,21 +425,21 @@ impl Tile {
             left -= d;
         }
         for (c, n) in kids.iter_mut().zip(new) {
-            c.scale(ax, n);
+            c.scale(ax, n, min);
         }
     }
 
     /// Resize to `len` along `ax`: growth spread in proportion to the children's sizes, shrinking taken from
-    /// their room above [`LOCK_MIN`] in proportion to that room (from the end, past it, on a tiny screen).
-    fn scale(&mut self, ax: usize, len: u16) {
+    /// their room above the minimum in proportion to that room (from the end, past it, on a tiny screen).
+    fn scale(&mut self, ax: usize, len: u16, min: [u16; 2]) {
         let cur = self.size[ax];
         self.size[ax] = len;
         match &mut self.kind {
             Kind::Leaf(_) => {}
-            Kind::Frame(_, t) => t.scale(ax, len.saturating_sub(2)),
+            Kind::Frame(_, t) => t.scale(ax, len.saturating_sub(2), min),
             Kind::Split(a, kids) if *a != ax => {
                 for k in kids {
-                    k.scale(ax, len);
+                    k.scale(ax, len, min);
                 }
             }
             Kind::Split(_, kids) => {
@@ -437,7 +447,7 @@ impl Tile {
                 let new = if len >= cur {
                     spread(&sizes, len - cur)
                 } else {
-                    let spare: Vec<u32> = kids.iter().map(|k| k.size[ax].saturating_sub(k.floor(ax, LOCK_MIN)) as u32).collect();
+                    let spare: Vec<u32> = kids.iter().map(|k| k.size[ax].saturating_sub(k.floor(ax, min)) as u32).collect();
                     let (need, room) = ((cur - len) as u32, spare.iter().sum::<u32>());
                     let mut new = share(&sizes, &spare, &vec![1; kids.len()], need.min(room));
                     let mut left = need.saturating_sub(room) as u16;
@@ -449,7 +459,7 @@ impl Tile {
                     new
                 };
                 for (k, n) in kids.iter_mut().zip(new) {
-                    k.scale(ax, n);
+                    k.scale(ax, n, min);
                 }
             }
         }

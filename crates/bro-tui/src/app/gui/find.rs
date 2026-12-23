@@ -453,6 +453,7 @@ pub(super) fn open(g: &mut Gui) -> bool {
     }
     find.editing = true;
     find.input.select_all();
+    g.layout.scroll.reveal();
     g.app.touched();
     g.dirty = true;
     true

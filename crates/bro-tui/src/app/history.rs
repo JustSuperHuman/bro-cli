@@ -66,7 +66,7 @@ impl App {
         if matches!(self.overlay, Overlay::Launcher(_)) {
             return Some(Seen::NewSession);
         }
-        if self.session_list_open() {
+        if self.overlay.visible_session_list().is_some() {
             return Some(Seen::SessionList);
         }
         let focus = self.focused()?;
@@ -92,7 +92,11 @@ impl App {
     pub(crate) fn navigate(&mut self, back: bool) {
         // other overlays (a file preview, the palette…) close first, like a dialog in a browser
         if self.overlay.is_open() && !self.overlay.fills_body() {
-            self.overlay = Overlay::None;
+            if self.overlay.visible_session_list().is_some() {
+                self.confirm_answer(false);
+            } else {
+                self.overlay = Overlay::None;
+            }
             return;
         }
         self.record_view();

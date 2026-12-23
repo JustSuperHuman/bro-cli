@@ -154,6 +154,7 @@ pub enum Hit {
     Tool(usize),
     /// Create Slop: fetch the roster again
     StudioRefresh,
+    StudioFocus(studio::StudioFocus),
     /// Create Slop: where it runs (the New tab is where that's chosen)
     RunsOn,
     /// the × in the corner
@@ -295,8 +296,7 @@ impl Launcher {
     }
 
     pub fn show_continue(&mut self) {
-        self.tab = SessionTab::Continue;
-        self.hits.clear();
+        self.set_tab(SessionTab::Continue);
     }
 
     pub fn set_continue_entries(&mut self, entries: Vec<continue_picker::Entry>) {
@@ -460,6 +460,7 @@ impl Launcher {
 
     /// Switch to the orchestrator tab on its smartest harness and login.
     fn enter_orchestrator(&mut self) {
+        self.studio.choosing_agent = false;
         self.orchestrator = true;
         self.no_project |= bro_core::orchestrator::is_global(&self.dir);
         self.harness = self.brain_default();
@@ -1009,9 +1010,13 @@ impl Launcher {
         self.data.providers.iter().any(|p| p.id == id && p.is_google_login())
     }
 
-    fn launch(&self) -> Outcome {
+    fn launch(&mut self) -> Outcome {
         if self.sign_in_needed() && !(self.orchestrator && self.running_orchestrator().is_some()) {
             return Outcome::SignIn;
+        }
+        if self.studio.choosing_agent && self.spec().is_some() {
+            self.set_tab(SessionTab::Slop);
+            return Outcome::None;
         }
         match self.spec() {
             // the orchestrator always gets its own session
@@ -1042,14 +1047,8 @@ impl Launcher {
             Hit::NoProject if self.orchestrator => self.select_no_project(),
             Hit::NoProject => {},
             Hit::Tab(tab) => self.set_tab(tab),
-            Hit::Cast(i) => {
-                self.studio.focus = studio::StudioFocus::Cast;
-                let cast = self.studio_cast();
-                if let Some(c) = cast.get(i).and_then(|&k| self.data.studio.cast.get(k)).cloned() {
-                    self.studio.sel = i;
-                    self.studio_toggle(c);
-                }
-            }
+            Hit::Cast(i) => self.studio_select_card(i),
+            Hit::StudioFocus(focus) => self.studio_focus(focus),
             Hit::Tool(i) => {
                 if let Some(t) = bro_core::studio::TOOLS.get(i) {
                     self.studio.focus = studio::StudioFocus::Tools;
@@ -1068,7 +1067,7 @@ impl Launcher {
                 }
             }
             Hit::StudioRefresh => self.studio.ask = Some(true),
-            Hit::RunsOn => self.set_tab(SessionTab::New),
+            Hit::RunsOn => self.studio_choose_agent(),
             Hit::ContinueScope(all) => self.continue_picker.set_all(all),
             Hit::ContinueRow(_) => return Self::continue_outcome(self.continue_picker.click(pos, mods)),
             Hit::Harness(h) => {
@@ -1110,6 +1109,7 @@ impl Launcher {
             }
             Hit::Perm(p) => self.permission = p,
             Hit::Install => return Outcome::Install(self.harness),
+            Hit::Launch if self.tab == SessionTab::Slop && self.studio.key.is_none() => return self.studio_launch(),
             Hit::Launch => return self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             Hit::Close => return Outcome::Close,
         }
@@ -1131,8 +1131,11 @@ impl Launcher {
             return;
         }
         if self.tab == SessionTab::Slop {
-            self.studio.focus = studio::StudioFocus::Cast;
-            self.studio_move(0, if down { 1 } else { -1 });
+            if self.studio.key.is_none() {
+                let tools = self.hits.iter().any(|(r, h)| r.contains(pos) && matches!(h, Hit::Tool(_)));
+                self.studio_focus(if tools { studio::StudioFocus::Tools } else { studio::StudioFocus::Cast });
+                self.studio_step(if down { 1 } else { -1 });
+            }
             return;
         }
         if let Some(&(_, hit)) = self.hits.iter().find(|(r, _)| r.contains(pos)) {
@@ -1181,6 +1184,8 @@ impl Launcher {
                     self.filter_changed();
                 } else if self.focus != Focus::List {
                     self.focus = Focus::List;
+                } else if self.studio.choosing_agent {
+                    self.set_tab(SessionTab::Slop);
                 } else {
                     return Outcome::Close;
                 }

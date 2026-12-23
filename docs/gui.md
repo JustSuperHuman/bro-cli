@@ -60,13 +60,14 @@ until it is ready. This also handles launches made while the proxy is starting.
   while one works), how many wait on you and how many finished while you were away. A session's tab leads with its
   agent's mark (with the orchestrators listed, its project's icon too) and ends in what it's doing; click it to
   show that session on its own. **All** tiles the project's sessions, and a second click goes back to the one you
-  were on. **All sessions** (alt+0) lists every session you run in place of the panes: the ones waiting
-  on you first, then the ones working, each with its project, login and model, what it waits for or works on, its
-  state and when it last did anything. Filter to **Needs you** or **Working**, or type to search; the session the
-  keys are on shows in full beside the list (the prompt you sent, its folder and branch, how long it's been open).
-  Enter, a double click or **Open session** shows it on its own, and its tabs then lead with an arrow back to the
-  list, on the row you left (the mouse's back button does the same). **Tile all** (ctrl+t in the list, alt+T
-  anywhere) puts every session side by side instead, with no strip over them. Go to a session outside the list (a key, a question in Needs you) and the tabs
+  were on. **All sessions** (Alt+0) puts sessions waiting for you first. Each row shows the project icon,
+  session name, recent activity and status. Type to search by project, session, branch, folder or prompt.
+  Tab cycles through **All**, **Needs you**, **Working**, **Done** and **Idle**. In a wide window, select a
+  row to see its details beside the list.
+  Click **×** on a row or middle-click it to close that session. Delete and Ctrl+W close the selected row.
+  Bro asks before stopping active work and keeps your search and filter in place.
+  Press Enter, double-click a row or choose **Open session** to open it. The back arrow by the tabs and
+  the mouse's back button return you to the row you left. Go to a session outside the list (a key, a question in Needs you) and the tabs
   follow it to its project.
   **Needs you**, at the top of the sidebar, lists every session waiting on you, newest first: what it asks (a
   command to approve, a file to edit, a question its turn ended on, a plan), its project and since when. Click
@@ -75,6 +76,16 @@ until it is ready. This also handles launches made while the proxy is starting.
   again to fold it. **+** beside Projects opens another folder; the search box finds projects by name, folded
   ones too, and questions by what they ask. When there are more tabs than fit, Settings → Appearance → Crowded session tabs
   picks between one row that scrolls and up to three stacked rows.
+- **Working with several sessions.** Open **All sessions** (Alt+0) and choose **Full width** to see every
+  session in one column. Click a row to open its conversation and reply box or its terminal. The other rows
+  show recent activity. Switch rows at any time. Each session keeps its draft.
+  **Tile all** (Ctrl+T in the list, Alt+Shift+T anywhere) opens the grid. Click the list icon at the right
+  of the session tabs to switch to full width. Click the grid icon to switch back. When the tabs are hidden,
+  look for the icon in the title row. Sessions from the same project and agent stay together, with a line
+  between groups.
+  When the grid gets crowded, Bro moves panels onto more rows. Scroll over a header, a gap or another
+  session to see those rows. The wheel inside your active conversation or terminal still scrolls its history.
+  Shift+scroll over any panel or drag the scrollbar on the right to move the whole workspace.
 - **Project icons.** Each project wears an icon in the sidebar and on its sessions' tabs. bro finds one by itself: first an
   icon in the nearest `.bro` folder inside the project, then the nearest favicon or app icon (`favicon.svg`,
   `apple-touch-icon.png`, `icon.png`…, in `public/`, `app/`, `assets/` or wherever it is), then the nearest logo,
@@ -130,6 +141,8 @@ session’s launch folder, including when you work in a linked worktree. If the 
 choose **Initialize Git**. Drag the panel’s left edge to resize it, or expand it to fill the workspace.
 
 In **Changes**, click a filename to read its diff. Check a file to stage it or clear the check to unstage it.
+On Windows, **Stage all** skips paths with reserved names such as `NUL` and stages the rest. The skipped
+files stay in **Changes** with a warning. Choose **Copy full message** to see every skipped path.
 If you edit a staged file, it appears in both sections. The staged diff shows what will go into the commit.
 **Discard changes** restores the working file from the index after you confirm.
 

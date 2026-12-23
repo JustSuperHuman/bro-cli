@@ -109,7 +109,8 @@ pub fn is_relay_address(address: IpAddr) -> bool {
 /// What stays at the computer: its own sign-in and account settings, and the endpoints meant for programs
 /// running here (agents' tools), which a person on a phone has no use for.
 pub(crate) fn closed_to_relay(method: &Method, path: &str) -> bool {
-    path == "/api/jsh/login"
+    path.starts_with("/api/web/")
+        || path == "/api/jsh/login"
         || path == "/api/jsh/logout"
         || (path.starts_with("/api/justconnect/") && method != Method::GET)
         || path == "/mcp"

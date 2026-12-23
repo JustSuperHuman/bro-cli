@@ -83,6 +83,7 @@ pub(super) fn load(root: &Path, source: &Source, ignore_spaces: bool) -> Result<
     }
     let mut no_index = false;
     match source {
+        Source::File(f) if f.reserved() => anyhow::bail!("{}", f.reserved_message()),
         Source::File(f) if f.kind == '?' => {
             no_index = true;
             args.extend(["--no-index", "--", "/dev/null", &f.path]);

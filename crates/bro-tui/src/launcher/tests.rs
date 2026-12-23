@@ -837,7 +837,7 @@ fn create_slop_draws_in_the_terminal_and_takes_clicks() {
     let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
     term.draw(|f| view::draw(f, f.area(), &mut l, &theme, 0.0)).unwrap();
     let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-    for want in ["Create Slop", "runs on", "Claudia", "Chinese Bone", "toolkit", "JustImagine", "running on port 8793", "Start cooking", "characters · character.slop.cc"] {
+    for want in ["Create Slop", "runs on", "Claudia", "Chinese Bone", "toolkit", "JustImagine", "running on port 8793", "Open studio", "characters · character.slop.cc"] {
         assert!(text.contains(want), "the tab shows {want:?}");
     }
     assert_eq!(l.studio.cols, 1, "a list here: ↑/↓ move a row");
@@ -859,8 +859,12 @@ fn create_slop_draws_in_the_terminal_and_takes_clicks() {
     let s = launched(l.click(p, KeyModifiers::NONE));
     assert_eq!(s.harness, Harness::Codex);
     assert_eq!(s.studio.unwrap().cast.len(), 1);
-    // narrow terminals keep the cast and say which tools are on
+    // Narrow terminals show either pane, with a way back to the other.
     let mut term = Terminal::new(TestBackend::new(70, 24)).unwrap();
+    term.draw(|f| view::draw(f, f.area(), &mut l, &theme, 0.0)).unwrap();
+    let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+    assert!(text.contains("tab for cast") && text.contains("Chinese Bone") && text.contains("Remotion"), "{text}");
+    key(&mut l, KeyCode::Tab);
     term.draw(|f| view::draw(f, f.area(), &mut l, &theme, 0.0)).unwrap();
     let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
     assert!(text.contains("Chinese Bone") && text.contains("tools") && text.contains("JustImagine"), "{text}");

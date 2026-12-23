@@ -250,7 +250,7 @@ impl Paint<'_> {
         (hit.item == self.item && hit.local.part == part).then_some(&hit.local.bytes)
     }
 
-    pub fn text(&mut self, ui: &mut Ui, part: Part, b: &TextBox, at: Point, base: usize) {
+    pub fn text(&mut self, ui: &mut Ui, part: Part, b: &TextBox, at: Point) {
         let Some(search) = self.search else { return };
         let hits = &search.matches.hits;
         let key = (self.item, part);
@@ -264,23 +264,21 @@ impl Paint<'_> {
         });
         // The match being revealed can still be outside the viewport on this frame.
         if self.target_y.is_none() && let Some(bytes) = self.current_bytes(part) {
-            let range = (base + bytes.start)..(base + bytes.end);
-            self.target_y = selection_rects(&b.layout, at, ui.scale, &range, false).first().map(|r| r.y);
+            self.target_y = selection_rects(&b.layout, at, ui.scale, bytes, false).first().map(|r| r.y);
         }
         let Some(visible) = visible else { return };
         let start = hits.partition_point(|hit| {
             let hit_key = (hit.item, hit.local.part);
-            hit_key < key || (hit_key == key && hit.local.bytes.end + base <= visible.start)
+            hit_key < key || (hit_key == key && hit.local.bytes.end <= visible.start)
         });
         for (index, hit) in hits
             .iter()
             .enumerate()
             .skip(start)
-            .take_while(|(_, hit)| (hit.item, hit.local.part) == key && hit.local.bytes.start + base < visible.end)
+            .take_while(|(_, hit)| (hit.item, hit.local.part) == key && hit.local.bytes.start < visible.end)
         {
-            let range = (base + hit.local.bytes.start)..(base + hit.local.bytes.end);
             let active = Some(index) == search.matches.selected;
-            for rect in selection_rects(&b.layout, at, ui.scale, &range, false) {
+            for rect in selection_rects(&b.layout, at, ui.scale, &hit.local.bytes, false) {
                 ui.round(rect, 2.0, colors(ui, active));
             }
         }

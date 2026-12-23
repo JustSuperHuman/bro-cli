@@ -28,7 +28,7 @@ Linux.
   and start an agent with their MCP servers connected ([docs/create-slop.md](docs/create-slop.md)).
 - **A beautiful desktop app, and the same workspace as a TUI.** GPU-rendered GUI on Windows, macOS and
   Linux; over SSH or with no display, `bro` opens the terminal version with the same sessions and keys.
-- **On your phone.** The Just Terminal mobile and web clients connect to a built-in bridge.
+- **On your phone or in a browser.** [Open Bro on the web](docs/web.md) with your Just Superhuman account or a pairing link.
 
 ## Install
 

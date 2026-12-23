@@ -7,9 +7,9 @@ use serde_json::{Value, json};
 pub const HELP: &str = "bro computers — the computers on your Just Superhuman account
 
   Add or remove this computer
-    bro computers enable [name]           add this computer (asks for administrator permission once)
+    bro computers enable [name]           reuse a linked service or set up this computer
     bro computers enable --claim-file <file>
-                                          add a computer your technician already manages, with their claim
+                                          link an existing agent with its RMM approval file
     bro computers disable                 stop remote access to this computer
     bro computers phone on|off            your own phone opens the sessions here (on by default once signed in)
     bro computers status                  whether this computer is reachable, and where `bro ctl` runs
@@ -27,9 +27,9 @@ pub const HELP: &str = "bro computers — the computers on your Just Superhuman 
 
   Add --json to any command for the raw answer.
 
-Sign in first with `bro jsh login`. You reach the computers you added; account admins and IT Admins reach
-every computer on the account. Keep Bro open on a computer to run sessions there. Turning access off leaves
-the monitoring service installed, so turning it back on is instant.
+Sign in first with `bro jsh login`. Account admins and IT Admins can reach every managed computer.
+Keep Bro open on a computer to run sessions there. Turning off access leaves the service installed.
+To link an existing agent, save its approval as ~/.bro/jsh/rmm-claim.json or use --claim-file.
 ";
 
 pub fn run(args: Vec<String>) -> anyhow::Result<()> {

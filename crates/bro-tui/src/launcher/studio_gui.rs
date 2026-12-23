@@ -5,17 +5,19 @@
 //! at the bottom, and once cast it carries a ring and a check in Create Slop's pink. On the right the toolkit:
 //! every media tool under its own mark, with what this computer has for it said by an icon and a few words. A
 //! tool that is ready has a switch; one that isn't has the button that gets it going (Install, Start, Add key),
-//! and the key is typed into a field in its row. The selected tool opens to show how work with it goes. Under
+//! and the key is typed into a field under the switches. The selected tool shows how work with it goes. Under
 //! the toolkit, where the session runs. The button bottom-right starts it.
 //!
-//! Narrow pages put the tools and where it runs in two lines under the cast.
+//! Narrow pages switch between the same cast and toolkit by click or Tab.
 //!
 //! Portraits come from the window ([`crate::app::gui::cast`]): this draws the ones in `Studio::pictures` and
 //! says which it wanted in `Studio::wanted`.
 
 use super::gui::{self as page, FIELD_H, FOOTER_H, I_ALERT, I_CHECK, I_CLOSE, I_SEARCH};
 use super::studio::{Picture, StudioFocus};
-use super::{Item, Launcher, Outcome, SessionTab};
+use super::{Item, Launcher, Outcome};
+#[cfg(test)]
+use super::SessionTab;
 use crate::app::gui::actions::Action;
 use crate::app::gui::kit::brand;
 use crate::app::gui::kit::motion::Spring;
@@ -39,6 +41,11 @@ const INSTALL: usize = 6;
 const KEY_FIELD: usize = 7;
 const KEY_SAVE: usize = 8;
 const KEY_CANCEL: usize = 9;
+const CLEAR_SEARCH: usize = 10;
+const CAST_TAB: usize = 11;
+const TOOLS_TAB: usize = 12;
+const TOOL_AREA: usize = 13;
+const CLEAR_CAST: usize = 14;
 /// + the tool's place in the toolkit: its row (selects it)
 const TOOL: usize = 100;
 /// + the tool's place in the toolkit: its switch
@@ -55,28 +62,26 @@ const CARD: usize = 10_000;
 // ------------------------------------------------------------------ metrics
 
 /// Below this the toolkit goes under the cast (the New tab's own breakpoints).
-const SIDE_MIN_W: f32 = 860.0;
+const SIDE_MIN_W: f32 = 790.0;
 const SIDE_MIN_H: f32 = 380.0;
 /// The narrowest a card gets, and the room between cards.
-const CARD_MIN: f32 = 148.0;
-const GAP: f32 = 14.0;
+const CARD_MIN: f32 = 144.0;
+const GAP: f32 = 12.0;
 /// A card's height over its width: a portrait.
-const CARD_ASPECT: f32 = 1.34;
-const CARD_RADIUS: f32 = 8.0;
+const CARD_ASPECT: f32 = 1.24;
+const CARD_RADIUS: f32 = 10.0;
 /// Room round the grid inside its clip, for the keyboard's ring.
 const GRID_PAD: f32 = 5.0;
 /// A notch of the wheel.
 const WHEEL: f32 = 110.0;
 const CHIP_H: f32 = 32.0;
-/// A tool's row; open, it also holds what the tool makes (a line or two), its three steps, and its key.
+/// Tool switches stay in place when another tool is selected.
 const TOOL_H: f32 = 52.0;
 const STEP_H: f32 = 19.0;
 /// Where a tool's text starts: past its mark.
 const TOOL_TEXT_X: f32 = 46.0;
 /// The key field's block in an open row: the field with its buttons, and the line under it.
 const KEY_H: f32 = 32.0 + 6.0 + 18.0;
-/// "Add key" in an open row of a tool that works without one.
-const ADD_KEY_H: f32 = 28.0;
 /// Where it runs: heading, agents, the login, permissions.
 const RUNS_H: f32 = 142.0;
 
@@ -96,16 +101,12 @@ pub(crate) fn tone(t: &Tokens) -> Color {
 /// Target `k` of the tab was clicked.
 pub(crate) fn click(l: &mut Launcher, k: usize) -> Outcome {
     if let Some(i) = k.checked_sub(CARD) {
-        let cast = l.studio_cast();
-        if let Some(c) = cast.get(i).and_then(|&n| l.data.studio.cast.get(n)).cloned() {
-            l.studio.focus = StudioFocus::Cast;
-            l.studio.sel = i;
-            l.studio_toggle(c);
-        }
+        l.studio_select_card(i);
         return Outcome::None;
     }
     if let Some(i) = k.checked_sub(UNCAST) {
         if let Some(c) = l.studio.picked.get(i).cloned() {
+            l.studio_focus(StudioFocus::Cast);
             l.studio_toggle(c);
         }
         return Outcome::None;
@@ -119,40 +120,48 @@ pub(crate) fn click(l: &mut Launcher, k: usize) -> Outcome {
         return l.studio_act(i);
     }
     if let Some(tool) = k.checked_sub(SWITCH).and_then(|i| TOOLS.get(i)) {
-        l.studio.tool_sel = k - SWITCH;
+        l.studio.key = None;
+        l.studio_select_tool(k - SWITCH);
         l.studio_toggle_tool(tool.id);
         return Outcome::None;
     }
     if let Some(i) = k.checked_sub(TOOL).filter(|i| *i < TOOLS.len()) {
-        l.studio.focus = StudioFocus::Tools;
-        // another tool: the key field closes with the row it was in
-        if l.studio.tool_sel != i {
-            l.studio.key = None;
-        }
-        l.studio.tool_sel = i;
+        l.studio_select_tool(i);
         return Outcome::None;
     }
     match k {
         KEY_FIELD => {}
         KEY_SAVE => return l.studio_save_key(),
         KEY_CANCEL => l.studio.key = None,
-        FIELD | GRID => {
-            l.studio.focus = StudioFocus::Cast;
-            l.studio.key = None;
+        FIELD | GRID | CAST_TAB => l.studio_focus(StudioFocus::Cast),
+        TOOLS_TAB => l.studio_focus(StudioFocus::Tools),
+        CLEAR_SEARCH => l.studio_filter(String::clear),
+        CLEAR_CAST => {
+            l.studio_focus(StudioFocus::Cast);
+            l.studio.picked.clear();
+            l.studio.touched = true;
         }
         REFRESH => l.studio.ask = Some(true),
-        RUNS_ON => l.set_tab(SessionTab::New),
-        MAIN => return l.studio_launch(),
+        RUNS_ON => l.studio_choose_agent(),
+        MAIN if l.studio.key.is_none() => return l.studio_launch(),
         INSTALL => return Outcome::Install(l.harness),
         _ => {}
     }
     Outcome::None
 }
 
-/// The wheel over the tab scrolls the cast (and the cursor stays where it is: nothing pulls the view back).
-pub(crate) fn wheel(l: &mut Launcher, down: bool) {
-    l.studio.scroll = (l.studio.scroll + if down { WHEEL } else { -WHEEL }).max(0.0);
-    l.studio.reveal = false;
+/// A wheel over a switch or the space between tools should never move the portraits.
+pub(crate) fn wheel(l: &mut Launcher, target: Option<usize>, down: bool) {
+    let d = if down { WHEEL } else { -WHEEL };
+    if matches!(target, Some(TOOL_AREA | TOOLS_TAB | KEY_FIELD | KEY_SAVE | KEY_CANCEL))
+        || target.is_some_and(|k| (TOOL..UNCAST).contains(&k))
+    {
+        l.studio.tool_scroll = (l.studio.tool_scroll + d).max(0.0);
+        l.studio.reveal_tool = false;
+    } else {
+        l.studio.scroll = (l.studio.scroll + d).max(0.0);
+        l.studio.reveal = false;
+    }
 }
 
 // ------------------------------------------------------------------ the tab
@@ -162,7 +171,7 @@ pub(crate) fn draw(l: &mut Launcher, ui: &mut Ui, r: Rect, cx: &Cx) {
     let footer = Rect::new(r.x, r.bottom() - FOOTER_H, r.w, FOOTER_H);
     let body = Rect::new(r.x, r.y, r.w, (footer.y - 20.0 - r.y).max(0.0));
     if body.w >= SIDE_MIN_W && body.h >= SIDE_MIN_H {
-        let side_w = (body.w * 0.34).clamp(320.0, 400.0);
+        let side_w = (body.w * 0.32).clamp(338.0, 404.0);
         let gap = 40.0;
         let cast = Rect::new(body.x, body.y, body.w - side_w - gap, body.h);
         let side = Rect::new(cast.right() + gap, body.y, side_w, body.h);
@@ -172,13 +181,35 @@ pub(crate) fn draw(l: &mut Launcher, ui: &mut Ui, r: Rect, cx: &Cx) {
         draw_tools(l, ui, Rect::new(side.x, side.y, side.w, (runs.y - 16.0 - side.y).max(0.0)), cx);
         draw_runs_on(l, ui, runs);
     } else {
-        // the tools as pills, then where it runs
-        let under = 30.0 + 10.0 + 28.0;
-        let cast = Rect::new(body.x, body.y, body.w, (body.h - under - 14.0).max(0.0));
-        draw_cast(l, ui, cast, cx);
-        let pills = Rect::new(body.x, cast.bottom() + 14.0, body.w, 30.0);
-        draw_tool_pills(l, ui, pills);
-        draw_runs_line(l, ui, Rect::new(body.x, pills.bottom() + 10.0, body.w, 28.0));
+        // One full pane at a time. A keyboard-opened key editor stays visible here too.
+        let tools = l.studio.focus == StudioFocus::Tools;
+        let cast = format!("Cast ({})", l.studio.picked.len());
+        let kit = if l.studio_ready() { format!("Media tools ({} on)", l.studio_tool_count()) } else { "Media tools".into() };
+        let mut x = body.x;
+        for (label, target, selected) in [(&cast, CAST_TAB, !tools), (&kit, TOOLS_TAB, tools)] {
+            let w = widgets::button_width(ui, label);
+            let button = Rect::new(x, body.y, w, 30.0);
+            let kind = if selected { widgets::Kind::Secondary } else { widgets::Kind::Ghost };
+            widgets::button(ui, button, label, kind, Action::Overlay(page::STUDIO + target));
+            if selected {
+                ui.outline(button, radius::CONTROL, 1.0, tone(t));
+            }
+            x += w + 6.0;
+        }
+        agent_chips(l, ui, Point::new(x + 8.0, body.y), 30.0, body.right());
+        let pane = Rect::new(body.x, body.y + 40.0, body.w, (body.h - 40.0).max(0.0));
+        if tools {
+            let runs = if pane.h >= 226.0 { 44.0 } else { 0.0 };
+            draw_tools(l, ui, Rect { h: pane.h - runs, ..pane }, cx);
+            if runs > 0.0 {
+                let line = Rect::new(pane.x, pane.bottom() - 32.0, pane.w, 32.0);
+                let opts = 270.0;
+                draw_account(l, ui, Rect { w: line.w - opts - 10.0, ..line });
+                page::permission_row(l, ui, Rect::new(line.right() - opts, line.y, opts, line.h));
+            }
+        } else {
+            draw_cast(l, ui, pane, cx);
+        }
     }
     draw_footer(l, ui, footer);
 }
@@ -195,7 +226,7 @@ fn draw_cast(l: &mut Launcher, ui: &mut Ui, r: Rect, cx: &Cx) {
     let state = if loading {
         "Fetching the roster".to_string()
     } else if failed {
-        "character.slop.cc didn't answer".to_string()
+        "Roster offline".to_string()
     } else if !l.studio.filter.is_empty() {
         format!("{} of {total}", l.studio_cast().len())
     } else if total == 1 {
@@ -205,25 +236,50 @@ fn draw_cast(l: &mut Launcher, ui: &mut Ui, r: Rect, cx: &Cx) {
     };
     let ss = Style::new(size::SMALL, weight::REGULAR, if failed && !loading { t.warn } else { t.muted });
     let sw = ui.measure(&state, ss);
-    let mut field_w = (r.w - FIELD_H - 12.0).clamp(120.0, 420.0);
-    if r.w - field_w - FIELD_H - 24.0 >= sw {
+    let clear_w = if l.studio.filter.is_empty() { 0.0 } else { FIELD_H + 4.0 };
+    let free = refresh.x - r.x - 8.0 - clear_w;
+    let show_count = free >= sw + 212.0;
+    let field_w = (free - if show_count { sw + 16.0 } else { 0.0 }).min(460.0);
+    if show_count {
         ui.label_in(Rect::new(refresh.x - 10.0 - sw, r.y, sw + 2.0, FIELD_H), &state, ss, Align::Left);
-    } else {
-        field_w = (r.w - FIELD_H - 10.0).max(80.0);
     }
-    let typing = focused && l.studio.key.is_none();
-    page::input(ui, Rect::new(r.x, r.y, field_w, FIELD_H), I_SEARCH, &l.studio.filter, "Find a character", typing, cx.focused, false, Action::Overlay(page::STUDIO + FIELD));
+    let field = Rect::new(r.x, r.y, field_w, FIELD_H);
+    let placeholder = if field.w < 254.0 { "Find a character" } else { "Search by name, creator or tag" };
+    page::input(ui, field, I_SEARCH, &l.studio.filter, placeholder, focused, cx.focused, false, Action::Overlay(page::STUDIO + FIELD));
+    if clear_w > 0.0 {
+        let clear = Rect::new(field.right() + 4.0, r.y, FIELD_H, FIELD_H);
+        if widgets::icon_button(ui, clear, I_CLOSE, t.muted, Action::Overlay(page::STUDIO + CLEAR_SEARCH)) {
+            widgets::tooltip(ui, clear, "Clear search · esc");
+        }
+    }
     if loading {
         ui.spinner(refresh.center(), 6.0, 2.0, t.muted);
     } else if widgets::icon_button(ui, refresh, I_REFRESH, t.muted, Action::Overlay(page::STUDIO + REFRESH)) {
-        widgets::tooltip(ui, refresh, "Fetch the roster again · ctrl+r");
+        widgets::tooltip(ui, refresh, if failed { "Couldn’t load the roster. Try again · ctrl+r" } else { "Refresh characters · ctrl+r" });
     }
     let mut y = r.y + FIELD_H + 12.0;
-    if !l.studio.picked.is_empty() && r.h >= 260.0 {
-        draw_picked(l, ui, Rect::new(r.x, y, r.w, CHIP_H));
-        y += CHIP_H + 12.0;
+    // Reserve the line before the first pick so a second click always finds the same card.
+    if r.h >= 228.0 {
+        let label = Rect::new(r.x, y, 40.0, CHIP_H);
+        widgets::section(ui, label, "Cast");
+        let row = Rect::new(label.right() + 4.0, y, r.w - 44.0, CHIP_H);
+        if l.studio.picked.is_empty() {
+            ui.label_in(row, "Pick a character below or start without one.", Style::new(size::BODY, weight::REGULAR, t.muted), Align::Left);
+        } else {
+            let w = widgets::button_width(ui, "Clear cast");
+            let clear = Rect::new(row.right() - w, y + 2.0, w, 28.0);
+            widgets::button(ui, clear, "Clear cast", widgets::Kind::Ghost, Action::Overlay(page::STUDIO + CLEAR_CAST));
+            draw_picked(l, ui, Rect { w: row.w - w - 6.0, ..row });
+        }
+        y += CHIP_H + 10.0;
     }
     draw_grid(l, ui, Rect::new(r.x, y, r.w, (r.bottom() - y).max(0.0)), cx);
+    // Keep even a filtered-out or remembered cast visible in the strip.
+    for c in &l.studio.picked {
+        if let Some(url) = &c.portrait {
+            l.studio.wanted.push((c.key(), url.clone()));
+        }
+    }
 }
 
 /// Who is cast, in the order chosen: a face, a name and an × each. What doesn't fit is counted.
@@ -235,7 +291,7 @@ fn draw_picked(l: &Launcher, ui: &mut Ui, r: Rect) {
     let mut x = r.x;
     let n = l.studio.picked.len();
     for (i, c) in l.studio.picked.iter().enumerate() {
-        let nw = ui.measure(&c.name, ns).min(150.0);
+        let nw = ui.measure(&c.name, ns).min(150.0).min((r.w - 92.0).max(0.0));
         let w = 4.0 + 24.0 + 8.0 + nw + 4.0 + 22.0 + 4.0;
         // leave room to say how many more there are
         let left = n - i;
@@ -274,7 +330,7 @@ fn draw_grid(l: &mut Launcher, ui: &mut Ui, view: Rect, cx: &Cx) {
     let inner_w = (view.w - 2.0 * GRID_PAD - 10.0).max(CARD_MIN);
     let cols = (((inner_w + GAP) / (CARD_MIN + GAP)).floor() as usize).max(2);
     let cw = ((inner_w - GAP * (cols - 1) as f32) / cols as f32).floor();
-    let ch = (cw * CARD_ASPECT).round();
+    let ch = (cw * CARD_ASPECT).round().min(view.h.max(126.0) - GRID_PAD * 2.0);
     l.studio.cols = cols;
     if cast.is_empty() {
         l.studio.wanted.clear();
@@ -368,7 +424,7 @@ fn draw_card(ui: &mut Ui, card: Rect, c: &Character, key: &str, pic: Option<&Pic
     // the name reads on any picture: a shade rising from the bottom edge
     let shade = Rect::new(card.x, card.y + card.h * 0.44, card.w, card.h * 0.56);
     let sp = ui.px(shade);
-    ui.scene.mid_quad(Quad::new(sp, Fill::Vertical(Color::BLACK.with_alpha(0.0), Color::BLACK.with_alpha(0.84))).corners(Corners::bottom(CARD_RADIUS).scale(ui.scale)));
+    ui.scene.mid_quad(Quad::new(sp, Fill::Vertical(Color::BLACK.with_alpha(0.0), Color::BLACK.with_alpha(0.93))).corners(Corners::bottom(CARD_RADIUS).scale(ui.scale)));
     if hot > 0.0 {
         ui.round_over(card, CARD_RADIUS, Color::WHITE.with_alpha(0.07 * hot));
     }
@@ -377,7 +433,7 @@ fn draw_card(ui: &mut Ui, card: Rect, c: &Character, key: &str, pic: Option<&Pic
         Source::Slop if c.creator.is_empty() => c.home().to_string(),
         Source::Slop => format!("by {}", c.creator),
     };
-    let bs = Style::new(size::CAPTION, weight::MEDIUM, Color::WHITE.with_alpha(0.74));
+    let bs = Style::new(size::CAPTION, weight::MEDIUM, Color::WHITE.with_alpha(0.86));
     let ns = Style::new(size::TITLE, weight::SEMIBOLD, Color::WHITE);
     let room = card.w - 24.0;
     let bb = ui.line(&by, bs, Some(room));
@@ -393,12 +449,12 @@ fn draw_card(ui: &mut Ui, card: Rect, c: &Character, key: &str, pic: Option<&Pic
     if on > 0.02 {
         ui.outline_over(card, CARD_RADIUS, 2.0, pink.fade(on.clamp(0.0, 1.0)));
         ui.circle_over(at, 11.0 * on.max(0.0), pink);
-        ui.icon(Rect::new(at.x - 10.0, at.y - 10.0, 20.0, 20.0), I_CHECK, 13.0 * on.clamp(0.0, 1.15), t.on_bold());
+        ui.icon(Rect::new(at.x - 10.0, at.y - 10.0, 20.0, 20.0), I_CHECK, 13.0 * on.clamp(0.0, 1.15), t.ink_on(pink));
     } else if hot > 0.0 {
         // what a click would do
         ui.outline_over(Rect::new(at.x - 10.0, at.y - 10.0, 20.0, 20.0), 10.0, 1.5, Color::WHITE.with_alpha(0.8 * hot));
     }
-    if cursor {
+    if cursor && !picked {
         ui.outline_over(card.outset(3.0), CARD_RADIUS + 3.0, 1.5, t.text.with_alpha(0.72));
     }
     ui.hit(card, action);
@@ -482,100 +538,86 @@ fn masked(key: &str) -> String {
     if n <= 4 { key.to_string() } else { format!("{}{tail}", "\u{2022}".repeat((n - 4).min(28))) }
 }
 
-/// Every tool under its mark, with what this computer has for it and a switch (or the button that gets it
-/// going); the selected one opens to how work with it goes, and to its key.
-fn draw_tools(l: &Launcher, ui: &mut Ui, r: Rect, cx: &Cx) {
+/// A stable list of switches. Details use the space below it, and a key editor stays pinned there.
+fn draw_tools(l: &mut Launcher, ui: &mut Ui, r: Rect, cx: &Cx) {
     let t = ui.t;
-    let pink = tone(t);
-    // level with the cast's field
-    let top = r.y + (FIELD_H - 20.0) / 2.0;
-    widgets::section(ui, Rect::new(r.x, top, r.w, 20.0), "Toolkit");
+    ui.hit_with(r, Action::Overlay(page::STUDIO + TOOL_AREA), Cursor::Default);
     if !l.studio_ready() {
-        ui.spinner(Point::new(r.x + 8.0, top + 46.0), 5.0, 1.8, t.muted);
-        ui.label_in(Rect::new(r.x + 24.0, top + 36.0, r.w - 24.0, 20.0), "Looking at what this computer has", Style::new(size::BODY, weight::REGULAR, t.muted), Align::Left);
+        ui.spinner(Point::new(r.x + 8.0, r.y + 16.0), 5.0, 1.8, t.muted);
+        ui.label_in(Rect::new(r.x + 24.0, r.y, r.w - 24.0, FIELD_H), "Checking media tools…", Style::new(size::BODY, weight::REGULAR, t.muted), Align::Left);
         return;
     }
-    // how much of the kit can be used, as a row of segments and a count
-    let usable = TOOLS.iter().filter(|tool| l.studio_tool(tool.id).is_some_and(|s| s.ready != Ready::No)).count();
-    let cs = Style::new(size::SMALL, weight::REGULAR, t.muted);
-    let count = if usable == TOOLS.len() { "All ready".to_string() } else { format!("{usable} of {} ready", TOOLS.len()) };
-    let cw = ui.measure(&count, cs);
-    ui.label_in(Rect::new(r.right() - cw - 2.0, top, cw + 2.0, 20.0), &count, cs, Align::Left);
-    let seg_w = TOOLS.len() as f32 * 9.0;
-    widgets::segments(ui, Rect::new(r.right() - cw - 12.0 - seg_w, top + 7.0, seg_w, 6.0), usable as f32 / TOOLS.len() as f32, TOOLS.len(), t.good);
-
-    let focused = l.studio.focus == StudioFocus::Tools;
-    let view = Rect::new(r.x, top + 30.0, r.w, (r.bottom() - top - 30.0).max(0.0));
-    // what a tool makes wraps to a second line when the panel is narrow
-    let ds = Style::new(size::SMALL, weight::REGULAR, t.text.mix(t.muted, 0.25));
-    let text_w = view.w - TOOL_TEXT_X - 14.0;
-    let more = |ui: &mut Ui, i: usize| {
-        let id = TOOLS[i].id;
-        let does = ui.para(TOOLS[i].does, ds, text_w, Some(2));
-        let key = if l.studio.key.as_ref().is_some_and(|k| k.tool == id) {
-            8.0 + KEY_H
-        } else if l.studio_keyless(id) && l.studio_fix(id).is_none() && l.studio.saved != Some(id) {
-            6.0 + ADD_KEY_H
-        } else {
-            0.0
-        };
-        let extra = does.h + 8.0 + TOOLS[i].steps.len() as f32 * STEP_H + key + 10.0;
-        (does, extra)
-    };
-    // The selected tool opens when the panel has the room for it. In a short window every row stays closed
-    // (pointing at one says how it works) and the list follows the cursor. A row whose key is being typed is
-    // always open.
     let sel = l.studio.tool_sel.min(TOOLS.len() - 1);
-    let closed = TOOLS.len() as f32 * (TOOL_H + 2.0);
-    let roomy = view.h >= closed + more(ui, sel).1 || l.studio.key.is_some();
-    let off = if roomy {
-        // an open row taller than the room under it (its key field): the list moves up just enough to show it whole
-        let above = sel as f32 * (TOOL_H + 2.0);
-        (above + TOOL_H + more(ui, sel).1 - view.h).clamp(0.0, above)
+    let selected = &TOOLS[sel];
+    let editing = l.studio.key.is_some();
+    let top = if r.h >= 190.0 {
+        let heading = Rect { h: FIELD_H, ..r };
+        ui.label_in(heading, "Media tools", Style::new(size::TITLE, weight::SEMIBOLD, t.text), Align::Left);
+        let count = format!("{} of {} on", l.studio_tool_count(), TOOLS.len());
+        ui.label_in(heading, &count, Style::new(size::SMALL, weight::REGULAR, t.muted), Align::Right);
+        r.y + FIELD_H + 4.0
     } else {
-        ((sel + 1) as f32 * (TOOL_H + 2.0) - view.h).clamp(0.0, (closed - view.h).max(0.0))
+        r.y
     };
-    let off = ui.ease("launcher-slop-tools-scroll", off, 150.0);
+    let room = r.bottom() - top;
+    let reserved = if editing { (KEY_H + 38.0).min(room) } else { 0.0 };
+    let pitch = ((room - reserved + 2.0) / TOOLS.len() as f32).clamp(42.0, TOOL_H + 2.0);
+    let total = TOOLS.len() as f32 * pitch - 2.0;
+    let text_w = r.w - 28.0;
+    let ds = Style::new(size::SMALL, weight::MEDIUM, t.text);
+    let does = ui.para(selected.does, ds, text_w, Some(2));
+    let detail_h = 12.0 + does.h + 6.0 + selected.steps.len() as f32 * STEP_H + 12.0;
+    let detail = !editing && room >= total + detail_h + 12.0;
+    let view = Rect::new(r.x, top, r.w, (room - reserved).clamp(0.0, total));
+    let max = (total - view.h).max(0.0);
+    let mut off = l.studio.tool_scroll;
+    if std::mem::take(&mut l.studio.reveal_tool) {
+        let y = sel as f32 * pitch;
+        off = off.min(y).max(y + pitch - 2.0 - view.h);
+    }
+    l.studio.tool_scroll = off.clamp(0.0, max);
+    let off = ui.ease("launcher-slop-tools-scroll", l.studio.tool_scroll, 130.0).clamp(0.0, max);
     let mut tip = None;
     ui.clip(view, 0.0);
-    let mut y = view.y - off;
     for (i, tool) in TOOLS.iter().enumerate() {
-        let state = l.studio_tool(tool.id).map(|s| s.ready).unwrap_or(Ready::No);
-        let on = l.studio_tool_on(tool.id);
-        let usable = state != Ready::No;
-        let open = i == sel && roomy;
-        let (does, extra) = more(ui, i);
-        let h = ui.ease(("launcher-slop-tool", i), if open { TOOL_H + extra } else { TOOL_H }, 170.0);
-        let row = Rect::new(view.x, y, view.w, h);
-        y += h + 2.0;
-        if row.y > view.bottom() {
-            break;
+        let row = Rect::new(view.x, view.y + i as f32 * pitch - off, view.w, pitch - 2.0);
+        if row.bottom() <= view.y || row.y >= view.bottom() {
+            continue;
         }
+        let on = l.studio_tool_on(tool.id);
+        let usable = l.studio_tool(tool.id).is_some_and(|s| s.ready != Ready::No);
         let hot = ui.hover_amount(("launcher-slop-tool-row", i), row);
-        if i == sel {
-            ui.round(row, 6.0, if focused { t.selected } else { t.text.with_alpha(0.045) });
+        if i == sel && (l.studio.focus == StudioFocus::Tools || detail) {
+            ui.round(row, 6.0, if l.studio.focus == StudioFocus::Tools { t.selected } else { t.text.with_alpha(0.04) });
         } else if hot > 0.0 {
             ui.round(row, 6.0, t.hover.fade(hot));
         }
-        if !roomy && ui.hovered(row) {
+        if !detail && ui.hovered(row) {
             tip = Some((row.intersect(&view), format!("{}. {}, then {}, then {}.", tool.does, tool.steps[0], lower_first(tool.steps[1]), lower_first(tool.steps[2]))));
         }
         ui.hit(row, Action::Overlay(page::STUDIO + TOOL + i));
 
         // its own mark, standing on the row: in its colour when it can be used, greyed when it can't or is off
         let mark = brand::studio_tool(tool.id);
-        ui.mark(mark, Rect::new(row.x + 10.0, row.y + (TOOL_H - 26.0) / 2.0, 26.0, 26.0), 22.0, (!usable || !on).then_some(t.faint));
+        ui.mark(mark, Rect::new(row.x + 10.0, row.y + (row.h - 26.0) / 2.0, 26.0, 26.0), 22.0, (!usable || !on).then_some(t.faint));
 
         // on the right: a switch for a tool that can be used, else the button that gets it going
         let text_x = row.x + TOOL_TEXT_X;
         let mut right = row.right() - 12.0;
         if usable {
             right -= widgets::SWITCH_W;
-            widgets::switch(ui, Point::new(right, row.y + (TOOL_H - widgets::SWITCH_H) / 2.0), on, Action::Overlay(page::STUDIO + SWITCH + i));
+            widgets::switch(ui, Point::new(right, row.y + (row.h - widgets::SWITCH_H) / 2.0), on, Action::Overlay(page::STUDIO + SWITCH + i));
+            if l.studio_keyless(tool.id) && !editing && l.studio.saved != Some(tool.id) {
+                right -= 38.0;
+                let key = Rect::new(right, row.center().y - 16.0, 32.0, 32.0);
+                if widgets::icon_button(ui, key, I_KEY, t.muted, Action::Overlay(page::STUDIO + ADD_KEY + i)) {
+                    tip = Some((key, format!("Add a key for {} · ctrl+k", tool.name)));
+                }
+            }
         } else if let Some((label, about)) = fix_label(l, tool.id) {
             let bw = widgets::button_width(ui, &label);
             right -= bw;
-            let button = Rect::new(right, row.y + (TOOL_H - 28.0) / 2.0, bw, 28.0);
+            let button = Rect::new(right, row.y + (row.h - 28.0) / 2.0, bw, 28.0);
             let typing = l.studio.key.as_ref().is_some_and(|k| k.tool == tool.id);
             if !typing && widgets::button(ui, button, &label, widgets::Kind::Secondary, Action::Overlay(page::STUDIO + FIX + i)) {
                 tip = Some((button, about));
@@ -584,57 +626,38 @@ fn draw_tools(l: &Launcher, ui: &mut Ui, r: Rect, cx: &Cx) {
         let name_w = (right - 12.0 - text_x).max(40.0);
         let ns = Style::new(size::BODY, weight::SEMIBOLD, if usable && on { t.text } else { t.muted });
         let name = ui.line(tool.name, ns, Some(name_w));
-        ui.draw(&name, Point::new(text_x, row.y + 9.0));
+        ui.draw(&name, Point::new(text_x, row.center().y - 17.0));
         // where it stands: an icon and a few words
         let (glyph, ink, note) = tool_state(l, tool.id, t);
         let dim = usable && !on;
-        ui.icon(Rect::new(text_x - 1.0, row.y + 28.0, 14.0, 16.0), glyph, 13.0, if dim { t.faint } else { ink });
-        let note = if dim { "Switched off for this session".to_string() } else { note };
+        ui.icon(Rect::new(text_x - 1.0, row.center().y + 2.0, 14.0, 16.0), glyph, 13.0, if dim { t.faint } else { ink });
+        let note = if dim { "Off for this session".to_string() } else { note };
         let nb = ui.line(&note, Style::new(size::SMALL, weight::REGULAR, t.muted), Some(name_w - 18.0));
-        ui.draw(&nb, Point::new(text_x + 18.0, row.y + 28.0 + (16.0 - nb.h) / 2.0));
+        ui.draw(&nb, Point::new(text_x + 18.0, row.center().y + 2.0 + (16.0 - nb.h) / 2.0));
 
-        // open: what it makes, how the work goes, and its key
-        let shown = ((h - TOOL_H) / extra).clamp(0.0, 1.0);
-        if shown > 0.05 {
-            ui.clip(Rect::new(row.x, row.y + TOOL_H, row.w, h - TOOL_H), 0.0);
-            ui.draw_faded(&does, Point::new(text_x, row.y + TOOL_H + 2.0), shown);
-            let mut sy = row.y + TOOL_H + 2.0 + does.h + 8.0;
-            for (n, step) in tool.steps.iter().enumerate() {
-                ui.label_in(Rect::new(text_x, sy, 12.0, 18.0), &(n + 1).to_string(), Style::new(size::SMALL, weight::SEMIBOLD, pink.fade(shown)), Align::Left);
-                let sb = ui.line(step, Style::new(size::SMALL, weight::REGULAR, t.muted.fade(shown)), Some(text_w - 18.0));
-                ui.draw(&sb, Point::new(text_x + 18.0, sy + (18.0 - sb.h) / 2.0));
-                sy += STEP_H;
-            }
-            if let Some(entry) = l.studio.key.as_ref().filter(|k| k.tool == tool.id) {
-                draw_key_field(ui, Rect::new(text_x, sy + 8.0, text_w, KEY_H), tool.id, &entry.text, cx);
-            } else if l.studio_keyless(tool.id) && l.studio_fix(tool.id).is_none() && l.studio.saved != Some(tool.id) {
-                // it works without a key; with one it connects by itself
-                if let Some(spec) = tools::key_spec(tool.id) {
-                    let label = format!("Add {}", spec.label.to_lowercase());
-                    let bw = widgets::button_width(ui, &label) + 22.0;
-                    let button = Rect::new(text_x - 8.0, sy + 6.0, bw, ADD_KEY_H);
-                    ui.hit(button, Action::Overlay(page::STUDIO + ADD_KEY + i));
-                    let hot = ui.hover_amount(("launcher-slop-add-key", i), button);
-                    if hot > 0.0 {
-                        ui.round(button, radius::CONTROL, t.text.with_alpha(0.06 * hot));
-                    }
-                    let ink = t.muted.mix(t.text, 0.25 + 0.55 * hot).fade(shown);
-                    ui.icon(Rect::new(button.x + 8.0, button.y, 16.0, button.h), I_KEY, 13.0, ink);
-                    ui.label_in(Rect::new(button.x + 28.0, button.y, bw - 34.0, button.h), &label, Style::new(size::SMALL, weight::MEDIUM, ink), Align::Left);
-                    if ui.hovered(button) {
-                        let why = match tool.id {
-                            tools::ELEVENLABS => "With its own key a session also gets ElevenLabs' server: voice design, sound effects and music.",
-                            tools::SLOPCANNON => "With a token it connects by itself, in Codex too, and its command line works. Make one at slop.cc/account.",
-                            _ => "With a key it connects without the sign-in, and its API works from scripts. Keys are at cloud.higgsfield.ai.",
-                        };
-                        tip = Some((button, format!("{why} · ctrl+k")));
-                    }
-                }
-            }
-            ui.unclip();
-        }
     }
     ui.unclip();
+    if view.h > 10.0 {
+        widgets::scrollbar(ui, view, total, view.h, off, 0.8);
+    }
+    if let Some(entry) = &l.studio.key {
+        let y = r.bottom() - reserved;
+        if reserved >= KEY_H + 26.0 {
+            let name = tools::tool(entry.tool).map_or(entry.tool, |t| t.name);
+            widgets::section(ui, Rect::new(r.x, y + 6.0, r.w, 20.0), name);
+        }
+        draw_key_field(ui, Rect::new(r.x, r.bottom() - KEY_H, r.w, KEY_H), entry.tool, &entry.text, cx);
+    } else if detail {
+        let card = Rect::new(r.x, view.bottom() + 12.0, r.w, detail_h);
+        ui.round(card, radius::OVERLAY, t.text.with_alpha(0.043));
+        ui.draw(&does, Point::new(card.x + 14.0, card.y + 12.0));
+        let mut y = card.y + 18.0 + does.h;
+        for (i, step) in selected.steps.iter().enumerate() {
+            ui.label_in(Rect::new(card.x + 14.0, y, 14.0, STEP_H), &(i + 1).to_string(), Style::new(size::SMALL, weight::SEMIBOLD, tone(t)), Align::Left);
+            ui.label_in(Rect::new(card.x + 32.0, y, text_w - 18.0, STEP_H), step, Style::new(size::SMALL, weight::REGULAR, t.muted), Align::Left);
+            y += STEP_H;
+        }
+    }
     if let Some((row, text)) = tip {
         widgets::tooltip_wrapped(ui, row, &text, 320.0);
     }
@@ -656,7 +679,7 @@ fn draw_key_field(ui: &mut Ui, r: Rect, tool: &str, text: &str, cx: &Cx) {
     if widgets::icon_button(ui, cancel, I_CLOSE, t.muted, Action::Overlay(page::STUDIO + KEY_CANCEL)) {
         widgets::tooltip(ui, cancel, "Cancel · esc");
     }
-    let from = format!("Paste your {} from {}", spec.label.to_lowercase(), spec.page);
+    let from = format!("{} from {}", spec.label, spec.page);
     ui.label_in(Rect::new(r.x, r.y + 38.0, r.w, 18.0), &from, Style::new(size::SMALL, weight::REGULAR, t.muted), Align::Left);
 }
 
@@ -669,45 +692,6 @@ fn lower_first(s: &str) -> String {
     }
 }
 
-/// Narrow pages: the tools as pills in a line, each under its mark; a click switches one, or gets it going
-/// when it can't be used yet.
-fn draw_tool_pills(l: &Launcher, ui: &mut Ui, r: Rect) {
-    let t = ui.t;
-    if !l.studio_ready() {
-        ui.label_in(r, "Looking at what this computer has", Style::new(size::SMALL, weight::REGULAR, t.muted), Align::Left);
-        return;
-    }
-    let mut x = r.x;
-    for (i, tool) in TOOLS.iter().enumerate() {
-        let usable = l.studio_tool(tool.id).is_some_and(|s| s.ready != Ready::No);
-        let on = l.studio_tool_on(tool.id);
-        let st = Style::new(size::SMALL, weight::SEMIBOLD, if on { t.text } else { t.muted });
-        let fix = fix_label(l, tool.id).filter(|_| !usable);
-        let w = 10.0 + 16.0 + 7.0 + ui.measure(tool.name, st) + if fix.is_some() { 22.0 } else { 0.0 } + 12.0;
-        if x + w > r.right() {
-            break;
-        }
-        let pill = Rect::new(x, r.y, w, r.h);
-        let hot = ui.hover_amount(("launcher-slop-pill", i), pill);
-        ui.panel(pill, r.h / 2.0, t.control.mix(t.control_hover, hot), t.stroke);
-        ui.mark(brand::studio_tool(tool.id), Rect::new(pill.x + 10.0, pill.y, 16.0, pill.h), 14.0, (!usable || !on).then_some(t.faint));
-        ui.label_in(Rect::new(pill.x + 33.0, pill.y, w - 41.0, pill.h), tool.name, st, Align::Left);
-        let (glyph, ink, note) = tool_state(l, tool.id, t);
-        if fix.is_some() {
-            ui.icon(Rect::new(pill.right() - 28.0, pill.y, 16.0, pill.h), glyph, 13.0, ink);
-        }
-        ui.hit(pill, Action::Overlay(page::STUDIO + if usable { SWITCH } else { FIX } + i));
-        if ui.hovered(pill) {
-            let text = match &fix {
-                Some((label, _)) => format!("{note} · click to {}", lower_first(label)),
-                None => format!("{} · {note}", tool.does),
-            };
-            widgets::tooltip(ui, pill, &text);
-        }
-        x += w + 8.0;
-    }
-}
-
 // ------------------------------------------------------------------ where it runs
 
 /// The agents as chips at `at`, `h` high (the chosen one outlined); returns where they end.
@@ -715,13 +699,14 @@ fn agent_chips(l: &Launcher, ui: &mut Ui, at: Point, h: f32, right: f32) -> f32 
     let t = ui.t;
     let cs = Style::new(size::SMALL, weight::SEMIBOLD, t.text);
     let mut x = at.x;
+    let widths = Harness::ALL.map(|h| 34.0 + ui.measure(h.label(), cs));
+    let available = right - x - 4.0 * (widths.len() - 1) as f32;
+    let compact = widths.iter().sum::<f32>() > available;
     for (i, harness) in Harness::ALL.into_iter().enumerate() {
         let on = harness == l.harness;
         let installed = l.installed(harness);
-        let w = 10.0 + 16.0 + 6.0 + ui.measure(harness.label(), cs) + 12.0;
-        if x + w > right {
-            break;
-        }
+        let named = !compact || (on && widths[i] + 32.0 * (widths.len() - 1) as f32 <= available);
+        let w = if named { widths[i] } else { 32.0 };
         let c = Rect::new(x, at.y, w, h);
         let hot = ui.hover_amount(("launcher-slop-agent", i), c);
         if on {
@@ -729,7 +714,7 @@ fn agent_chips(l: &Launcher, ui: &mut Ui, at: Point, h: f32, right: f32) -> f32 
         } else if hot > 0.0 {
             ui.round(c, radius::CONTROL, t.hover.fade(hot));
         }
-        ui.mark(brand::harness(harness), Rect::new(c.x + 10.0, c.y, 16.0, c.h), 14.0, (!installed).then_some(t.faint));
+        ui.mark(brand::harness(harness), Rect::new(c.x + if named { 6.0 } else { 8.0 }, c.y, 16.0, c.h), 14.0, (!installed).then_some(t.faint));
         let ink = if on {
             t.text
         } else if installed {
@@ -737,9 +722,13 @@ fn agent_chips(l: &Launcher, ui: &mut Ui, at: Point, h: f32, right: f32) -> f32 
         } else {
             t.faint
         };
-        ui.label_in(Rect::new(c.x + 32.0, c.y, w - 38.0, c.h), harness.label(), cs.color(ink), Align::Left);
+        if named {
+            ui.label_in(Rect::new(c.x + 26.0, c.y, w - 30.0, c.h), harness.label(), cs.color(ink), Align::Left);
+        } else if ui.hovered(c) {
+            widgets::tooltip(ui, c, harness.label());
+        }
         ui.hit(c, Action::Overlay(page::HARNESS + i));
-        x += w + 6.0;
+        x += w + 4.0;
     }
     x
 }
@@ -766,10 +755,14 @@ fn runs_as(l: &Launcher) -> (String, Option<f64>, bool) {
 
 /// The side panel's last block: the agent, the login, the permissions.
 fn draw_runs_on(l: &Launcher, ui: &mut Ui, r: Rect) {
-    let t = ui.t;
-    widgets::section(ui, Rect::new(r.x, r.y, r.w, 20.0), "Runs on");
+    widgets::section(ui, Rect::new(r.x, r.y, r.w, 20.0), "Agent");
     agent_chips(l, ui, Point::new(r.x, r.y + 28.0), 28.0, r.right());
-    let line = Rect::new(r.x, r.y + 64.0, r.w, 30.0);
+    draw_account(l, ui, Rect::new(r.x, r.y + 64.0, r.w, 30.0));
+    page::permission_row(l, ui, Rect::new(r.x, r.y + 106.0, r.w, 32.0));
+}
+
+fn draw_account(l: &Launcher, ui: &mut Ui, line: Rect) {
+    let t = ui.t;
     let (text, left, problem) = runs_as(l);
     let installed = l.installed(l.harness);
     let (label, action) = if !installed { ("Install", INSTALL) } else if problem { ("Choose", RUNS_ON) } else { ("Change", RUNS_ON) };
@@ -777,7 +770,7 @@ fn draw_runs_on(l: &Launcher, ui: &mut Ui, r: Rect) {
     let button = Rect::new(line.right() - bw, line.y + 1.0, bw, 28.0);
     widgets::button(ui, button, label, if problem { widgets::Kind::Secondary } else { widgets::Kind::Ghost }, Action::Overlay(page::STUDIO + action));
     if ui.hovered(button) && installed {
-        widgets::tooltip(ui, button, "The New session tab picks the login and model · alt+n");
+        widgets::tooltip(ui, button, "Choose a login and model for this studio");
     }
     let mut x = line.x;
     if problem {
@@ -801,24 +794,6 @@ fn draw_runs_on(l: &Launcher, ui: &mut Ui, r: Rect) {
     let ts = Style::new(size::BODY, weight::SEMIBOLD, if problem { t.warn } else { t.text });
     let tb = ui.line(&text, ts, Some(room.max(20.0)));
     ui.draw(&tb, Point::new(x, line.y + (line.h - tb.h) / 2.0));
-    page::permission_row(l, ui, Rect::new(r.x, line.bottom() + 12.0, r.w, 32.0));
-}
-
-/// Narrow pages: the agents and who it runs as, in one line.
-fn draw_runs_line(l: &Launcher, ui: &mut Ui, r: Rect) {
-    let t = ui.t;
-    let lead = Style::new(size::SMALL, weight::SEMIBOLD, t.text.mix(t.muted, 0.35));
-    let lw = ui.measure("Runs on", lead);
-    ui.label_in(Rect::new(r.x, r.y, lw + 2.0, r.h), "Runs on", lead, Align::Left);
-    let x = agent_chips(l, ui, Point::new(r.x + lw + 12.0, r.y), r.h, r.right());
-    let (text, _, problem) = runs_as(l);
-    let room = r.right() - x - 10.0;
-    if room >= 90.0 {
-        let at = Rect::new(x + 10.0, r.y, room, r.h);
-        let tb = ui.line(&text, Style::new(size::SMALL, weight::MEDIUM, if problem { t.warn } else { t.muted }), Some(room));
-        ui.draw(&tb, Point::new(at.x, at.y + (at.h - tb.h) / 2.0));
-        ui.hit(Rect::new(at.x, at.y, tb.w, at.h), Action::Overlay(page::STUDIO + RUNS_ON));
-    }
 }
 
 // ------------------------------------------------------------------ the footer
@@ -827,34 +802,36 @@ fn draw_runs_line(l: &Launcher, ui: &mut Ui, r: Rect) {
 fn draw_footer(l: &Launcher, ui: &mut Ui, r: Rect) {
     let t = ui.t;
     let pink = tone(t);
-    let (label, fill, ink, go, target) = if !l.installed(l.harness) {
-        (format!("Install {}", l.harness.label()), t.bold_fill(t.danger), t.on_bold(), true, INSTALL)
-    } else if !l.studio_ready() {
-        ("Looking at the toolkit".to_string(), t.control, t.muted, false, MAIN)
-    } else if l.spec().is_none() {
-        ("Pick where it runs".to_string(), t.bold_fill(pink), t.on_bold(), true, MAIN)
-    } else {
-        let label = match l.studio_cast_names() {
-            Some(names) => format!("Start cooking with {names}"),
-            None => "Start cooking".to_string(),
-        };
-        (label, t.bold_fill(pink), t.on_bold(), true, MAIN)
-    };
-    let button = page::main_button(ui, r, &label, fill, ink, go, "launcher-slop-main", Action::Overlay(page::STUDIO + target));
-    let tools = l.studio.focus == StudioFocus::Tools;
-    let hints = Rect::new(r.x, r.y, (button.x - r.x - 24.0).max(0.0), r.h);
-    // the key field has the keyboard: only its own keys
     if l.studio.key.is_some() {
-        page::hints(ui, hints, &[("⏎", "save the key"), ("ctrl+v", "paste"), ("esc", "cancel")]);
+        page::hints(ui, r, &[("⏎", "save key"), ("ctrl+v", "paste"), ("esc", "cancel")]);
         return;
     }
+    let tools = l.studio.focus == StudioFocus::Tools;
+    let (label, fill, go, target) = if !l.installed(l.harness) {
+        (format!("Install {}", l.harness.label()), t.bold_fill(t.danger), true, INSTALL)
+    } else if l.sign_in_needed() {
+        ("Sign in with Google".to_string(), pink, true, MAIN)
+    } else if !l.studio_ready() {
+        ("Checking tools…".to_string(), t.control, false, MAIN)
+    } else if l.spec().is_none() {
+        ("Choose login or model".to_string(), pink, true, MAIN)
+    } else {
+        ("Open studio".to_string(), pink, true, MAIN)
+    };
+    let ink = if go { t.ink_on(fill) } else { t.muted };
     let tool = TOOLS[l.studio.tool_sel.min(TOOLS.len() - 1)].id;
     // on a tool that isn't ready, enter gets it going
-    let enter = match l.studio_fix(tool).filter(|_| tools) {
+    let fix = l.studio_fix(tool).filter(|_| tools);
+    let button = page::main_button(ui, r, &label, fill, ink, go, fix.is_none(), "launcher-slop-main", Action::Overlay(page::STUDIO + target));
+    let hints = Rect::new(r.x, r.y, (button.x - r.x - 24.0).max(0.0), r.h);
+    let enter = match fix {
         Some(Fix::Install(_)) => "install",
-        Some(Fix::Start(_)) => "start it",
+        Some(Fix::Start(_)) => "start tool",
         Some(Fix::Key) => "add key",
-        None => "start",
+        None if !l.installed(l.harness) => "install",
+        None if l.sign_in_needed() => "sign in",
+        None if l.spec().is_none() => "choose",
+        None => "open studio",
     };
     let space = match (tools, l.studio_fix(tool)) {
         (true, None) => "on / off",
@@ -866,8 +843,8 @@ fn draw_footer(l: &Launcher, ui: &mut Ui, r: Rect) {
         ("⏎", enter),
         ("space", space),
         ("ctrl+k", add_key),
+        ("tab", if tools { "cast" } else { "tools" }),
         ("type", "find"),
-        ("tab", if tools { "cast" } else { "toolkit" }),
         ("shift+←→", "agent"),
         ("alt+p", "project"),
         ("esc", if !l.studio.filter.is_empty() || tools { "back" } else { "close" }),
@@ -955,11 +932,11 @@ mod tests {
         assert_eq!(l.studio.ask.take(), Some(true));
         click(&mut l, RUNS_ON);
         assert_eq!(l.tab, SessionTab::New);
-        wheel(&mut l, true);
-        wheel(&mut l, true);
+        wheel(&mut l, Some(GRID), true);
+        wheel(&mut l, Some(GRID), true);
         assert_eq!(l.studio.scroll, 2.0 * WHEEL);
         for _ in 0..5 {
-            wheel(&mut l, false);
+            wheel(&mut l, Some(GRID), false);
         }
         assert_eq!(l.studio.scroll, 0.0);
     }
@@ -1031,6 +1008,67 @@ mod tests {
         assert!(l.fills_window());
         l.set_tab(SessionTab::New);
         assert!(!l.fills_window());
+    }
+
+    #[test]
+    fn the_studio_keeps_its_cast_through_login_selection() {
+        let mut l = launcher();
+        click(&mut l, CARD);
+        click(&mut l, SWITCH + 4);
+        click(&mut l, RUNS_ON);
+        assert!(l.studio.choosing_agent && l.tab == SessionTab::New);
+        assert!(matches!(l.launch(), Outcome::None));
+        assert_eq!(l.tab, SessionTab::Slop);
+        let Outcome::Launch(spec, _) = click(&mut l, MAIN) else { panic!("studio launches") };
+        let kit = spec.studio.unwrap();
+        assert_eq!(kit.cast[0].name, "Claudia");
+        assert!(!kit.has_tool(tools::FFMPEG));
+        click(&mut l, RUNS_ON);
+        l.set_tab(SessionTab::New);
+        let Outcome::Launch(spec, _) = l.launch() else { panic!("ordinary launch") };
+        assert!(spec.studio.is_none());
+    }
+
+    #[test]
+    fn controls_stay_visible_as_the_window_and_cast_change() {
+        use crate::file_view::gui::tests::with_ui;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let svc = Services::offline(fallback_settings(), tx);
+        let cx = Cx { svc: &svc, keymap: &Default::default(), focused: true, alt: false, time: 0.0 };
+        let mut l = launcher();
+        let frame = |l: &mut Launcher, w, h| {
+            let (_, hits) = with_ui("graphite", w, h, |ui| page::draw(l, ui, ui.screen, &cx));
+            move |id| hits.iter().rev().find(|hit| matches!(hit.action, Action::Overlay(n) if n == id)).map(|hit| hit.rect)
+        };
+        let before = frame(&mut l, 1100.0, 730.0);
+        let card = before(page::STUDIO + CARD).unwrap();
+        click(&mut l, CARD);
+        let after = frame(&mut l, 1100.0, 730.0);
+        assert_eq!(after(page::STUDIO + CARD), Some(card));
+        for i in 0..Harness::ALL.len() {
+            assert!(after(page::HARNESS + i).is_some());
+        }
+        wheel(&mut l, Some(TOOL + 4), true);
+        assert_eq!(l.studio.scroll, 0.0);
+        assert_eq!(l.studio.tool_scroll, WHEEL);
+        click(&mut l, TOOLS_TAB);
+        for i in 0..TOOLS.len() {
+            l.studio_select_tool(i);
+            assert!(frame(&mut l, 552.0, 470.0)(page::STUDIO + SWITCH + i).is_some());
+        }
+        click(&mut l, ADD_KEY + 2);
+        let editor = frame(&mut l, 552.0, 470.0);
+        for k in [KEY_FIELD, KEY_SAVE, KEY_CANCEL] {
+            assert!(editor(page::STUDIO + k).is_some());
+        }
+        assert!(editor(page::STUDIO + MAIN).is_none());
+        click(&mut l, CAST_TAB);
+        assert!(l.studio.key.is_none());
+        l.paste("Becky");
+        click(&mut l, CLEAR_SEARCH);
+        assert!(l.studio.filter.is_empty());
+        click(&mut l, CLEAR_CAST);
+        assert!(l.studio.picked.is_empty());
     }
 
     #[test]

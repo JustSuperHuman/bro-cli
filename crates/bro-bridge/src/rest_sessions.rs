@@ -200,6 +200,8 @@ pub(crate) struct ComposeBody {
     pub submit: bool,
     #[serde(default, rename = "expandQuips")]
     pub expand_quips: bool,
+    #[serde(default, rename = "guardPrompt")]
+    pub guard_prompt: bool,
 }
 
 fn default_true() -> bool {
@@ -214,6 +216,9 @@ pub(crate) async fn compose(
     let Some(context) = state.input_context(&id) else {
         return api_error(StatusCode::NOT_FOUND, UNKNOWN_SESSION);
     };
+    if body.guard_prompt && !context["prompt"].is_null() {
+        return api_error(StatusCode::CONFLICT, "Answer the question first. Your draft is saved.");
+    }
     // Slash commands need the agent's command parser, as on the desktop. Paste brackets turn them into messages.
     let command = matches!(context["agent"].as_str(), Some("claude" | "codex"))
         && !body.text.contains(['\r', '\n']) && body.text.trim_start().starts_with(['/', '!']);

@@ -4,6 +4,11 @@ use crate::term::BufWrite as _;
 pub struct Row {
     cells: Vec<crate::Cell>,
     wrapped: bool,
+    // Only populated by live_rows. Moving a row carries its text with it.
+    text: Option<String>,
+    // Exclusive upper bound on cells with text. A short line in a wide
+    // terminal needn't read hundreds of trailing empty cells.
+    used: u16,
 }
 
 impl Row {
@@ -11,6 +16,8 @@ impl Row {
         Self {
             cells: vec![crate::Cell::new(); usize::from(cols)],
             wrapped: false,
+            text: None,
+            used: 0,
         }
     }
 
@@ -23,6 +30,8 @@ impl Row {
     }
 
     pub fn clear(&mut self, attrs: crate::attrs::Attrs) {
+        self.text = None;
+        self.used = 0;
         for cell in &mut self.cells {
             cell.clear(attrs);
         }
@@ -38,10 +47,14 @@ impl Row {
     }
 
     pub fn get_mut(&mut self, col: u16) -> Option<&mut crate::Cell> {
+        self.text = None;
+        self.used = self.used.max(col.saturating_add(1));
         self.cells.get_mut(usize::from(col))
     }
 
     pub fn insert(&mut self, i: u16, cell: crate::Cell) {
+        self.text = None;
+        self.used = self.used.max(i).saturating_add(1);
         self.cells.insert(usize::from(i), cell);
         self.wrapped = false;
     }
@@ -62,15 +75,28 @@ impl Row {
     }
 
     pub fn truncate(&mut self, len: u16) {
+        self.text = None;
+        self.used = self.used.min(len);
         self.cells.truncate(usize::from(len));
         self.wrapped = false;
-        let last_cell = &mut self.cells[usize::from(len) - 1];
-        if last_cell.is_wide() {
+        if let Some(last_cell) = self.cells.last_mut().filter(|c| c.is_wide()) {
             last_cell.clear(*last_cell.attrs());
         }
     }
 
     pub fn resize(&mut self, len: u16, cell: crate::Cell) {
+        // Shrinking can cut off the second cell of a wide character. Don't
+        // leave a leading half that would address a missing cell on erase.
+        if usize::from(len) < self.cells.len() {
+            self.truncate(len);
+            return;
+        }
+        self.text = None;
+        self.used = if cell.has_contents() {
+            len
+        } else {
+            self.used.min(len)
+        };
         self.cells.resize(usize::from(len), cell);
         self.wrapped = false;
     }
@@ -84,6 +110,8 @@ impl Row {
     }
 
     pub fn clear_wide(&mut self, col: u16) {
+        // Also called before erasing or removing a cell.
+        self.text = None;
         let cell = &self.cells[usize::from(col)];
         let other = if cell.is_wide() {
             &mut self.cells[usize::from(col + 1)]
@@ -95,6 +123,19 @@ impl Row {
         other.clear(*other.attrs());
     }
 
+    pub fn text(&mut self) -> &str {
+        if self.text.is_none() {
+            let mut text = String::new();
+            self.write_contents(&mut text, 0, self.cols(), false);
+            self.text = Some(text);
+        }
+        self.text.as_deref().unwrap()
+    }
+
+    pub fn forget_text(&mut self) {
+        self.text = None;
+    }
+
     pub fn write_contents(
         &self,
         contents: &mut String,
@@ -102,6 +143,15 @@ impl Row {
         width: u16,
         wrapping: bool,
     ) {
+        if start == 0 && width == self.cols() {
+            if let Some(text) = &self.text {
+                contents.push_str(text);
+                if text.is_empty() && wrapping {
+                    contents.push('\n');
+                }
+                return;
+            }
+        }
         let mut prev_was_wide = false;
 
         let mut prev_col = start;
@@ -109,7 +159,7 @@ impl Row {
             .cells()
             .enumerate()
             .skip(usize::from(start))
-            .take(usize::from(width))
+            .take(usize::from(width.min(self.used.saturating_sub(start))))
         {
             if prev_was_wide {
                 prev_was_wide = false;

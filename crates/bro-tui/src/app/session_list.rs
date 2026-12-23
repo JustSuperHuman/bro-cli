@@ -64,68 +64,70 @@ impl App {
     pub(crate) fn session_list_entries(&self) -> Vec<Entry> {
         let live = self.live_infos();
         let order = sidebar::live_order(&live, &[], &self.open_infos());
-        let current = self.focused();
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let clean = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut out: Vec<Entry> = order
-            .into_iter()
-            .filter_map(|id| {
-                let l = live.iter().find(|l| l.pane == id)?;
-                let t = self.panes.get(&id)?.as_term_ref()?;
-                let snap = t.insights();
-                let facts = snap.as_ref().and_then(|s| s.facts.as_deref());
-                let asks = sidebar::needs_you(l);
-                let behind = l.background.0 + l.background.1 > 0;
-                let state = if asks {
-                    State::NeedsYou
-                } else if l.activity == Some(Activity::Working) || behind {
-                    State::Working
-                } else if l.done {
-                    State::Done
-                } else {
-                    State::Idle
-                };
-                let view = self.pane_view(id).filter(|_| t.meta.harness.is_some());
-                let reason = view.as_ref().and_then(|v| v.reason.as_deref()).map(clean).filter(|r| !r.is_empty());
-                let recap = view.as_ref().and_then(|v| v.recap.as_ref()).map(|r| clean(&r.text)).filter(|r| !r.is_empty());
-                let prompt = facts.and_then(|f| f.prompt.as_ref()).map(|p| clean(&p.text)).filter(|p| !p.is_empty());
-                let summary = match state {
-                    State::NeedsYou => reason.or(recap).map(|r| ("Waiting for you", r)),
-                    // its own turn is over: what's still going behind it
-                    State::Working if l.activity != Some(Activity::Working) => Some(("Still running", sidebar::background_words(l.background.0, l.background.1))),
-                    State::Working => prompt.clone().map(|p| ("Working on", p)),
-                    State::Done | State::Idle => recap.map(|r| ("Last reply", r)).or_else(|| prompt.clone().map(|p| ("You asked", p))),
-                };
-                let open_secs = t.meta.started.elapsed().as_secs();
-                let updated_secs = facts
-                    .and_then(|f| f.last_activity_ms)
-                    .map(|ms| ((now_ms - ms).max(0) / 1000) as u64)
-                    .or_else(|| self.state_secs(id))
-                    .unwrap_or(open_secs)
-                    .min(open_secs);
-                Some(Entry {
-                    pane: id,
-                    title: sidebar::session_label(l),
-                    harness: l.harness,
-                    orchestrator: l.orchestrator,
-                    project_key: l.project_key.clone(),
-                    project_name: l.project_name.clone(),
-                    who: t.meta.label.clone(),
-                    state,
-                    summary,
-                    prompt,
-                    branch: facts.and_then(|f| f.branch.clone()).filter(|b| !b.trim().is_empty()),
-                    cwd: crate::util::short_path(&t.meta.cwd, 64),
-                    updated_secs,
-                    open_secs,
-                    background: l.background,
-                    teammates: l.team.as_ref().map_or(0, |team| team.teammates().count()),
-                    current: current == Some(id),
-                })
-            })
-            .collect();
+        let mut out: Vec<Entry> = order.into_iter().filter_map(|id| {
+            self.session_entry(live.iter().find(|l| l.pane == id)?, now_ms)
+        }).collect();
         out.sort_by_key(|e| e.state);
         out
+    }
+
+    /// The search results and the full-width workspace use the same session summary.
+    pub(super) fn session_entry(&self, l: &sidebar::LiveInfo, now_ms: i64) -> Option<Entry> {
+        let id = l.pane;
+        let current = self.focused();
+        let clean = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let t = self.panes.get(&id)?.as_term_ref()?;
+        let snap = t.insights();
+        let facts = snap.as_ref().and_then(|s| s.facts.as_deref());
+        let asks = sidebar::needs_you(l);
+        let behind = l.background.0 + l.background.1 > 0;
+        let state = if asks {
+            State::NeedsYou
+        } else if l.activity == Some(Activity::Working) || behind {
+            State::Working
+        } else if l.done {
+            State::Done
+        } else {
+            State::Idle
+        };
+        let view = self.pane_view(id).filter(|_| t.meta.harness.is_some());
+        let reason = view.as_ref().and_then(|v| v.reason.as_deref()).map(clean).filter(|r| !r.is_empty());
+        let recap = view.as_ref().and_then(|v| v.recap.as_ref()).map(|r| clean(&r.text)).filter(|r| !r.is_empty());
+        let prompt = facts.and_then(|f| f.prompt.as_ref()).map(|p| clean(&p.text)).filter(|p| !p.is_empty());
+        let summary = match state {
+            State::NeedsYou => reason.or(recap).map(|r| ("Waiting for you", r)),
+            // its own turn is over: what's still going behind it
+            State::Working if l.activity != Some(Activity::Working) => Some(("Still running", sidebar::background_words(l.background.0, l.background.1))),
+            State::Working => prompt.clone().map(|p| ("Working on", p)),
+            State::Done | State::Idle => recap.map(|r| ("Last reply", r)).or_else(|| prompt.clone().map(|p| ("You asked", p))),
+        };
+        let open_secs = t.meta.started.elapsed().as_secs();
+        let updated_secs = facts
+            .and_then(|f| f.last_activity_ms)
+            .map(|ms| ((now_ms - ms).max(0) / 1000) as u64)
+            .or_else(|| self.state_secs(id))
+            .unwrap_or(open_secs)
+            .min(open_secs);
+        Some(Entry {
+            pane: id,
+            title: sidebar::session_label(l),
+            harness: l.harness,
+            orchestrator: l.orchestrator,
+            project_key: l.project_key.clone(),
+            project_name: l.project_name.clone(),
+            who: t.meta.label.clone(),
+            state,
+            summary,
+            prompt,
+            branch: facts.and_then(|f| f.branch.clone()).filter(|b| !b.trim().is_empty()),
+            cwd: crate::util::short_path(&t.meta.cwd, 64),
+            updated_secs,
+            open_secs,
+            background: l.background,
+            teammates: l.team.as_ref().map_or(0, |team| team.teammates().count()),
+            current: current == Some(id),
+        })
     }
 
     /// What the list asked for (a key, a click).
@@ -133,13 +135,70 @@ impl App {
         match o {
             Outcome::None => {}
             Outcome::Close => self.overlay = Overlay::None,
+            Outcome::CloseSession(id) => {
+                if let Overlay::Sessions(list) = &self.overlay
+                    && list.view().iter().any(|e| e.pane == id)
+                    && self.panes.get(&id).is_some_and(|p| p.is_terminal())
+                {
+                    self.ask_close(id);
+                }
+            }
             Outcome::Open(id) => self.open_from_list(id),
+            #[cfg(feature = "gui")]
+            Outcome::FullWidth => {
+                let selected = self.overlay.visible_session_list().and_then(|v| v.sel);
+                self.overlay = Overlay::None;
+                self.show_all_tiles();
+                if self.tile_all {
+                    self.show_minimized = !self.minimized.is_empty();
+                    self.retile(selected);
+                    self.set_full_width(true);
+                }
+            }
             Outcome::Tiles => {
                 self.overlay = Overlay::None;
                 self.show_all_tiles();
+                #[cfg(feature = "gui")]
+                self.set_full_width(false);
             }
             Outcome::New => self.open_launcher(None, Place::Tab),
         }
+    }
+
+    #[cfg(feature = "gui")]
+    pub(super) fn set_full_width(&mut self, on: bool) {
+        self.full_width = on;
+        self.stack_zoom = false;
+        self.priority = None;
+        self.leave_sidebar();
+    }
+
+    /// Closing a row returns to the same filter and search after either answer.
+    pub(super) fn close_list_session(&mut self, id: PaneId, busy: bool) {
+        use super::overlays::{Confirm, ConfirmAction};
+        let Overlay::Sessions(list) = std::mem::take(&mut self.overlay) else { unreachable!() };
+        let Some(entry) = list.entries.iter().find(|e| e.pane == id) else {
+            self.overlay = Overlay::Sessions(list);
+            return;
+        };
+        if busy || matches!(entry.state, State::NeedsYou | State::Working) {
+            self.overlay = Overlay::Confirm(Confirm {
+                text: format!("Close “{}”?", entry.title),
+                detail: format!("Closing this session will stop its work in {}.", entry.project_name),
+                action: ConfirmAction::CloseFromList(id, list),
+            });
+        } else {
+            self.return_to_list(list, Some(id));
+        }
+    }
+
+    pub(super) fn return_to_list(&mut self, mut list: Box<SessionList>, close: Option<PaneId>) {
+        if let Some(id) = close.filter(|id| self.panes.get(id).is_some_and(|p| p.is_terminal())) {
+            list.removing(id);
+            self.close(id);
+        }
+        self.overlay = Overlay::Sessions(list);
+        self.refresh_session_list();
     }
 
     /// Every session tiled (when it isn't already).

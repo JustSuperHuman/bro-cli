@@ -1,7 +1,7 @@
 //! All sessions: every running session in one list (the sidebar's All sessions, alt+0), filling the body beside
 //! the sidebar the way the new-session screen does. Each row says what the session is, where it runs, what it's
 //! doing (needs you, working, done, idle) and what that's about; the ones that need you come first. Type to
-//! search, Tab switches between all of them, the ones that need you and the ones working. Enter (or a second
+//! search, Tab switches status filters, Delete closes the selected session. Enter (or a second
 //! click) opens a session on its own; the back arrow before its tabs, the mouse's back button or All sessions
 //! again comes back here, on the row you left.
 
@@ -83,7 +83,7 @@ impl Entry {
             return true;
         }
         let summary = self.summary.as_ref().map(|(_, s)| s.as_str()).unwrap_or_default();
-        let hay = format!("{} {} {} {} {} {}", self.title, self.project_name, self.who, self.state.label(), summary, self.prompt.as_deref().unwrap_or_default()).to_lowercase();
+        let hay = format!("{} {} {} {} {} {} {} {}", self.title, self.project_name, self.who, self.state.label(), summary, self.prompt.as_deref().unwrap_or_default(), self.cwd, self.branch.as_deref().unwrap_or_default()).to_lowercase();
         q.split_whitespace().all(|word| hay.contains(word))
     }
 }
@@ -95,16 +95,20 @@ pub(crate) enum Filter {
     All,
     NeedsYou,
     Working,
+    Done,
+    Idle,
 }
 
 impl Filter {
-    pub const EVERY: [Filter; 3] = [Filter::All, Filter::NeedsYou, Filter::Working];
+    pub const EVERY: [Filter; 5] = [Filter::All, Filter::NeedsYou, Filter::Working, Filter::Done, Filter::Idle];
 
     pub fn label(self) -> &'static str {
         match self {
             Filter::All => "All",
             Filter::NeedsYou => "Needs you",
             Filter::Working => "Working",
+            Filter::Done => "Done",
+            Filter::Idle => "Idle",
         }
     }
 
@@ -113,6 +117,8 @@ impl Filter {
             Filter::All => true,
             Filter::NeedsYou => state == State::NeedsYou,
             Filter::Working => state == State::Working,
+            Filter::Done => state == State::Done,
+            Filter::Idle => state == State::Idle,
         }
     }
 }
@@ -124,8 +130,13 @@ pub(crate) enum Outcome {
     Close,
     /// show this session on its own
     Open(PaneId),
+    /// Close the named session, leaving the list open.
+    CloseSession(PaneId),
     /// every session tiled
     Tiles,
+    /// Desktop list with the selected session open inline.
+    #[cfg(feature = "gui")]
+    FullWidth,
     /// the new-session screen
     New,
 }
@@ -134,6 +145,7 @@ pub(crate) enum Outcome {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hit {
     Row(PaneId),
+    CloseSession(PaneId),
     Filter(Filter),
     Close,
     Tiles,
@@ -153,12 +165,20 @@ pub(crate) struct SessionList {
     /// the terminal UI's first row shown
     top: usize,
     hits: Vec<(Rect, Hit)>,
+    /// Bind desktop hit targets to the panes we actually painted. Live status
+    /// updates can reorder the list between a frame and a mouse event.
+    #[cfg(feature = "gui")]
+    painted: Vec<PaneId>,
 }
 
 impl SessionList {
     /// The list with the keys on `sel` (the session you're on).
     pub fn new(sel: Option<PaneId>) -> SessionList {
-        SessionList { entries: vec![], sel, filter: Filter::All, query: String::new(), rows: 1, top: 0, hits: vec![] }
+        SessionList {
+            entries: vec![], sel, filter: Filter::All, query: String::new(), rows: 1, top: 0, hits: vec![],
+            #[cfg(feature = "gui")]
+            painted: vec![],
+        }
     }
 
     /// The sessions as they are now (before each draw); the keys stay on their session as rows move.
@@ -237,6 +257,20 @@ impl SessionList {
         self.selected().map_or(Outcome::None, |e| Outcome::Open(e.pane))
     }
 
+    pub fn close_selected(&self) -> Outcome {
+        self.selected().map_or(Outcome::None, |e| Outcome::CloseSession(e.pane))
+    }
+
+    /// Keep your place when closing several rows, even in a filtered view.
+    pub fn removing(&mut self, pane: PaneId) {
+        if self.sel == Some(pane) {
+            let rows = self.view();
+            if let Some(i) = rows.iter().position(|e| e.pane == pane) {
+                self.sel = rows.get(i + 1).or_else(|| rows[..i].last()).map(|e| e.pane);
+            }
+        }
+    }
+
     /// How many rows a page holds (PgUp / PgDn move by that many).
     pub(crate) fn set_rows(&mut self, rows: usize) {
         self.rows = rows.max(1);
@@ -257,6 +291,7 @@ impl SessionList {
             }
             KeyCode::Esc => return Outcome::Close,
             KeyCode::Enter => return self.open(),
+            KeyCode::Delete => return self.close_selected(),
             KeyCode::Down => self.move_by(1),
             KeyCode::Up => self.move_by(-1),
             KeyCode::Char('n') if ctrl => self.move_by(1),
@@ -292,7 +327,10 @@ impl SessionList {
         match m.kind {
             MouseEventKind::ScrollDown => self.move_by(2),
             MouseEventKind::ScrollUp => self.move_by(-2),
-            MouseEventKind::Down(MouseButton::Left) => match self.hits.iter().find(|(r, _)| r.contains(pos)).map(|(_, h)| *h) {
+            MouseEventKind::Down(button @ (MouseButton::Left | MouseButton::Middle)) => match self.hits.iter().find(|(r, _)| r.contains(pos)).map(|(_, h)| *h) {
+                Some(Hit::CloseSession(pane)) => return Outcome::CloseSession(pane),
+                Some(Hit::Row(pane)) if button == MouseButton::Middle => return Outcome::CloseSession(pane),
+                _ if button == MouseButton::Middle => {}
                 Some(Hit::Row(pane)) => return self.pick(pane),
                 Some(Hit::Filter(f)) => self.set_filter(f),
                 Some(Hit::Close) => return Outcome::Close,
@@ -324,6 +362,8 @@ pub(crate) fn empty_words(v: &SessionList) -> &'static str {
         match v.filter {
             Filter::NeedsYou => "Nothing needs you right now",
             Filter::Working => "Nothing is working right now",
+            Filter::Done => "No finished sessions to review",
+            Filter::Idle => "No idle sessions",
             Filter::All => "No sessions are running",
         }
     }
@@ -357,7 +397,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &mut SessionList, t: &Theme, time: f64
     if inner.height < 5 || inner.width < 20 {
         return;
     }
-    let inner = ui::hint_line(f, inner, &[("⏎", "open"), ("↑↓", "move"), ("tab", "filter"), ("type", "search"), ("^t", "tile all"), ("esc", "close")], t);
+    let inner = ui::hint_line(f, inner, &[("⏎", "open"), ("↑↓", "move"), ("del", "close session"), ("tab", "filter"), ("type", "search"), ("^t", "tile all"), ("esc", "back")], t);
     let row = |y: u16| Rect { y, height: 1, ..inner };
 
     // how many run, and the filters with how many each holds
@@ -427,6 +467,9 @@ pub fn draw(f: &mut Frame, area: Rect, v: &mut SessionList, t: &Theme, time: f64
         if on {
             f.buffer_mut().set_style(r, Style::default().bg(crate::theme::project_tint(t.accent, t)));
         }
+        // The close target takes priority over the row, including on narrow terminals.
+        let end = Rect { x: r.right() - 3, width: 3, height: 1, ..r };
+        v.hits.push((end, Hit::CloseSession(e.pane)));
         v.hits.push((r, Hit::Row(e.pane)));
         // its state and when it last did anything, at the right
         let (mark, color) = state_mark(e.state, time, t);
@@ -439,7 +482,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &mut SessionList, t: &Theme, time: f64
         let right_w: usize = right.iter().map(|s| ui::width(&s.content)).sum();
         let brand = if e.orchestrator { crate::theme::gold(t) } else { ui::harness_color(e.harness, t) };
         let glyph = if e.orchestrator { "★" } else { ui::harness_glyph(e.harness) };
-        let name_w = width.saturating_sub(right_w + 6);
+        let name_w = width.saturating_sub(right_w + 9);
         let mut name = if on { ui::bold() } else { fg(t.fg) };
         if e.current {
             name = name.add_modifier(Modifier::UNDERLINED);
@@ -449,7 +492,8 @@ pub fn draw(f: &mut Frame, area: Rect, v: &mut SessionList, t: &Theme, time: f64
             Span::styled(format!("{glyph} "), fg(brand)),
             Span::styled(ui::fit(&e.title, name_w), name),
         ];
-        ui::line_lr(f, Rect { height: 1, ..r }, left, right);
+        ui::line_lr(f, Rect { width: r.width - 3, height: 1, ..r }, left, right);
+        ui::line(f, end, vec![Span::styled(" × ", if on { fg(t.danger) } else { muted(t) })]);
         if r.height < 2 {
             continue;
         }
@@ -551,10 +595,29 @@ pub(crate) mod tests {
         assert_eq!(v.view().iter().map(|e| e.pane).collect::<Vec<_>>(), [3], "by project");
         assert_eq!(key(&mut v, KeyCode::Esc), Outcome::None, "esc clears the search first");
         assert_eq!(v.view().len(), 5);
+        v.set_filter(Filter::Done);
+        v.paste("main ~/code");
+        assert_eq!(v.open(), Outcome::Open(4), "search includes branch and folder");
+        v.set_filter(Filter::Idle);
+        assert_eq!(v.open(), Outcome::Open(5));
+        key(&mut v, KeyCode::Esc);
         v.paste("no such session");
         assert!(v.view().is_empty());
         assert_eq!(v.open(), Outcome::None);
         assert_eq!(empty_words(&v), "No session matches that search");
+    }
+
+    #[test]
+    fn deleting_a_session_keeps_the_nearest_row_in_the_filtered_list() {
+        let mut v = list();
+        v.set_filter(Filter::Working);
+        assert_eq!(key(&mut v, KeyCode::Delete), Outcome::CloseSession(3));
+        v.removing(3);
+        assert_eq!(v.sel, Some(2), "last row goes back one");
+        v.removing(2);
+        assert_eq!(v.sel, Some(3), "otherwise select the next row");
+        v.paste("no match");
+        assert_eq!(key(&mut v, KeyCode::Delete), Outcome::None);
     }
 
     #[test]
@@ -597,6 +660,9 @@ pub(crate) mod tests {
         let click = |r: Rect| MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: r.x + 1, row: r.y, modifiers: KeyModifiers::NONE };
         assert_eq!(v.mouse(click(row)), Outcome::None);
         assert_eq!(v.mouse(click(row)), Outcome::Open(1));
+        let end = v.hits.iter().find_map(|(r, h)| (*h == Hit::CloseSession(4)).then_some(*r)).unwrap();
+        assert_eq!(v.mouse(click(end)), Outcome::CloseSession(4));
+        assert_eq!(v.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Middle), ..click(row) }), Outcome::CloseSession(1));
         let working = v.hits.iter().find_map(|(r, h)| (*h == Hit::Filter(Filter::Working)).then_some(*r)).unwrap();
         v.mouse(click(working));
         assert_eq!(v.filter, Filter::Working);

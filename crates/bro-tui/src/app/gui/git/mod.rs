@@ -95,10 +95,26 @@ pub(super) struct Badge {
     pub open: bool,
 }
 
+#[derive(Debug)]
+enum Notice {
+    Success(String),
+    Skipped { summary: String, paths: Vec<String> },
+    Error(String),
+}
+
+impl Notice {
+    fn full_text(&self) -> String {
+        match self {
+            Self::Skipped { summary, paths } => format!("{summary}\n\n{}", paths.join("\n")),
+            Self::Success(text) | Self::Error(text) => text.clone(),
+        }
+    }
+}
+
 enum Answer {
     Scan(Box<Repo>, bool),
     Review(Source, bool, Review),
-    Wrote(Op, String),
+    Wrote(Op, Notice),
     Draft(Op),
     Pulls(Vec<PullRequest>),
 }
@@ -161,7 +177,7 @@ struct View {
     selected: Option<Source>,
     review: Option<Review>,
     review_error: Option<String>,
-    message: Option<(bool, String)>,
+    message: Option<Notice>,
     pulls: Option<Vec<PullRequest>>,
     targets: Vec<Target>,
 }
@@ -323,7 +339,7 @@ impl Panel {
             wake();
         });
         if let Err(e) = result {
-            self.view.message = Some((true, e.to_string()));
+            self.view.message = Some(Notice::Error(e.to_string()));
             return;
         }
         self.job = Some(Job {
@@ -440,6 +456,7 @@ impl Panel {
             if Some(&job.cwd) != self.cwd.as_ref() || (job.task.is_write() && !self.open) {
                 if job.task.is_write() {
                     let (kind, message) = match result {
+                        Ok(Answer::Wrote(_, Notice::Skipped { summary, .. })) => (Kind::Info, summary),
                         Ok(_) => (Kind::Info, format!("{} complete", job.task.label())),
                         Err(e) => (Kind::Error, format!("{e:#}")),
                     };
@@ -475,7 +492,7 @@ impl Panel {
                             self.go(Page::Changes);
                         }
                         self.view.pulls = None;
-                        self.view.message = Some((false, message));
+                        self.view.message = Some(message);
                         self.refresh();
                     }
                     Err(error) => {
@@ -496,7 +513,7 @@ impl Panel {
                             } else if job.task.is_write() {
                                 self.refresh();
                             }
-                            self.view.message = Some((true, text));
+                            self.view.message = Some(Notice::Error(text));
                         }
                     }
                 }
@@ -620,7 +637,7 @@ impl Panel {
         let Some(repo) = self.repo.clone().filter(|r| self.view.can_submit(r)) else {
             if self.view.page == Page::Branches {
                 self.view.field = Some(0);
-                self.view.message = Some((true, "Enter a name for the new branch.".into()));
+                self.view.message = Some(Notice::Error("Enter a name for the new branch.".into()));
             }
             return;
         };
@@ -797,8 +814,8 @@ impl Panel {
             Target::PullUrl(_) => {}
             Target::Dismiss => self.view.message = None,
             Target::CopyMessage => {
-                if let Some((_, message)) = &self.view.message {
-                    window::set_clipboard(message);
+                if let Some(message) = &self.view.message {
+                    window::set_clipboard(&message.full_text());
                 }
             }
         }

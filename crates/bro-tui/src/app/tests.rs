@@ -1425,6 +1425,45 @@ fn the_session_counter_adds_up_every_session_over_proxy_and_phone() {
 }
 
 #[test]
+fn all_sessions_closes_the_chosen_row_and_returns_after_confirmation() {
+    use crate::session_list::{Filter, Outcome, State};
+    let mut a = app(true);
+    a.open_session_list();
+    let Overlay::Sessions(v) = &a.overlay else { panic!() };
+    let idle = v.entries.iter().find(|e| e.state == State::Idle).unwrap().pane;
+    let asking = v.entries[0].pane;
+    let count = v.entries.len();
+    let mut repeated = KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE);
+    repeated.kind = crossterm::event::KeyEventKind::Repeat;
+    a.key(repeated);
+    assert!(a.session_list_open() && a.session_list_entries().len() == count);
+    a.session_list_outcome(Outcome::CloseSession(idle));
+    assert!(!a.panes.contains_key(&idle));
+    assert!(a.session_list_open());
+    key(&mut a, KeyCode::Tab, KeyModifiers::NONE);
+    key(&mut a, KeyCode::Char('n'), KeyModifiers::NONE);
+    key(&mut a, KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert!(matches!(&a.overlay, Overlay::Confirm(c) if matches!(c.action, super::overlays::ConfirmAction::CloseFromList(id, _) if id == asking)));
+    assert!(draw(&mut a).contains("All sessions"), "the list stays under the dialog");
+    key(&mut a, KeyCode::Esc, KeyModifiers::NONE);
+    let Overlay::Sessions(v) = &a.overlay else { panic!("cancel returns to the list") };
+    assert_eq!((v.sel, v.filter, v.query.as_str()), (Some(asking), Filter::NeedsYou, "n"));
+    assert_eq!(v.entries.len(), count - 1);
+    key(&mut a, KeyCode::Delete, KeyModifiers::NONE);
+    a.handle(Event::Navigate(true));
+    assert!(a.session_list_open() && a.panes.contains_key(&asking), "Back cancels the dialog");
+    key(&mut a, KeyCode::Delete, KeyModifiers::NONE);
+    assert!(matches!(a.overlay, Overlay::Confirm(_)));
+    key(&mut a, KeyCode::Enter, KeyModifiers::NONE);
+    let Overlay::Sessions(v) = &a.overlay else { panic!("confirm returns to the list") };
+    assert_eq!((v.sel, v.filter, v.query.as_str()), (None, Filter::NeedsYou, "n"));
+    assert_eq!(v.entries.len(), count - 2);
+    assert!(!a.panes.contains_key(&asking));
+    key(&mut a, KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert!(a.session_list_open(), "an empty selection closes nothing");
+}
+
+#[test]
 fn all_sessions_lists_every_session_opens_one_and_comes_back() {
     use crate::session_list::{Filter, State};
     let mut a = app(true);

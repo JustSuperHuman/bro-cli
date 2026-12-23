@@ -108,7 +108,7 @@ pub(crate) fn draw(p: &mut ContinuePicker, ui: &mut Ui, r: Rect, base: usize, cx
         n => (format!("Resume all {n}, one at a time"), true),
     };
     let (fill, ink) = if go { (t.accent, t.on_accent) } else { (t.control, t.muted) };
-    let br = page::main_button(ui, footer, &label, fill, ink, go, "continue-resume", Action::Overlay(base + RESUME));
+    let br = page::main_button(ui, footer, &label, fill, ink, go, true, "continue-resume", Action::Overlay(base + RESUME));
     let archived = if p.show_archived { "hide archived" } else { "show archived" };
     let resume;
     let keys: Vec<(&str, &str)> = if n == 0 {

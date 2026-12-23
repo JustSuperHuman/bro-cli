@@ -9,14 +9,25 @@ use bro_bridge::devices::{Device, Form};
 use bro_bridge::rmm::{Phase, Status, Viewer};
 use ratatui::style::Modifier;
 use ratatui::text::Span;
-use std::sync::atomic::{AtomicBool, Ordering};
+use bro_core::justconnect as jc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
-static JUSTCONNECT_BUSY: AtomicBool = AtomicBool::new(false);
+const IDLE: u8 = 0;
+const WORKING: u8 = 1;
+const WAITING: u8 = 2;
+const CANCELLED: u8 = 3;
+static JUSTCONNECT: AtomicU8 = AtomicU8::new(IDLE);
 static SESSIONS_BUSY: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn toggle_justconnect(cx: &mut Cx) {
-    if cx.svc.is_demo() || JUSTCONNECT_BUSY.load(Ordering::Acquire) { return; }
-    if bro_core::justconnect::load().managed() {
+    if cx.svc.is_demo() { return; }
+    if JUSTCONNECT.compare_exchange(WAITING, CANCELLED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        cx.toast(crate::alerts::Kind::Info, "Cancelled setup. System desktop is off.");
+        return;
+    }
+    if JUSTCONNECT.load(Ordering::Acquire) != IDLE || SESSIONS_BUSY.load(Ordering::Acquire) { return; }
+    if jc::load().managed() {
         set_justconnect(cx.tx.clone(), None);
     } else if let Some(sign_in) = bro_core::jsh::stored() {
         cx.act(crate::pane::Action::ConfirmSystemDesktop(sign_in.saved_at));
@@ -25,18 +36,61 @@ pub(super) fn toggle_justconnect(cx: &mut Cx) {
     }
 }
 
+/// Only this window's confirmation can start the wait. No enrollment lock is held while
+/// the technician delivers the file. Cancellation and consumption compete for one transition.
+fn enable_desktop(tx: &std::sync::mpsc::Sender<crate::pane::Event>, at: i64) -> anyhow::Result<Option<&'static str>> {
+    let Some(stored) = bro_core::jsh::stored().filter(|s| s.saved_at == at) else {
+        anyhow::bail!("Your sign-in changed. Review System desktop again.");
+    };
+    let before = jc::load();
+    let message = "System desktop and commands are on.";
+    match jc::enable_confirmed(&stored, &before, None) {
+        Ok(_) => return Ok(Some(message)),
+        Err(e) if e.is::<jc::ApprovalRequired>() => {}
+        Err(e) => return Err(e),
+    }
+    JUSTCONNECT.store(WAITING, Ordering::Release);
+    let info = "Waiting for RMM approval. See System desktop in Settings.";
+    if tx.send(crate::pane::Event::Toast(crate::alerts::Kind::Info, info.into())).is_err() {
+        return Ok(None);
+    }
+    let deadline = Instant::now() + Duration::from_secs(20 * 60);
+    let path = jc::claim_path();
+    while JUSTCONNECT.load(Ordering::Acquire) == WAITING {
+        if bro_core::jsh::stored().as_ref() != Some(&stored) {
+            return Ok(Some("Sign-in changed. System desktop setup stopped."));
+        }
+        let current = jc::load();
+        if current != before {
+            return Ok(Some(if current.managed() { message } else { "Access settings changed. System desktop setup stopped." }));
+        }
+        if Instant::now() >= deadline {
+            return Ok(Some("Approval timed out. Turn on System desktop to try again."));
+        }
+        if path.try_exists()? {
+            if JUSTCONNECT.compare_exchange(WAITING, WORKING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                break;
+            }
+            jc::enable_confirmed(&stored, &before, Some(&path))?;
+            return Ok(Some(message));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Ok(None)
+}
+
 /// None always means turn off, even if the state changed while the worker was queued.
 pub(crate) fn set_justconnect(tx: std::sync::mpsc::Sender<crate::pane::Event>, sign_in: Option<i64>) {
-    if JUSTCONNECT_BUSY.swap(true, Ordering::AcqRel) { return; }
+    if JUSTCONNECT.compare_exchange(IDLE, WORKING, Ordering::AcqRel, Ordering::Acquire).is_err() { return; }
     std::thread::spawn(move || {
         let result = match sign_in {
-            None => bro_core::justconnect::disable(),
-            Some(at) if bro_core::jsh::stored().is_some_and(|s| s.saved_at == at) => bro_core::justconnect::enable(None),
-            Some(_) => Err(anyhow::anyhow!("Your sign-in changed. Review System desktop again.")),
+            None => jc::disable().map(|_| Some("JustConnect access is off. The service is still installed.")),
+            Some(at) => enable_desktop(&tx, at),
         };
-        JUSTCONNECT_BUSY.store(false, Ordering::Release);
+        JUSTCONNECT.store(IDLE, Ordering::Release);
         let (kind, message) = match result {
-            Ok(_) => (crate::alerts::Kind::Info, if sign_in.is_none() { "JustConnect access is off. The service is still installed." } else { "Open System desktop on your phone once the service checks in." }.to_string()),
+            Ok(Some(message)) => (crate::alerts::Kind::Info, message.to_string()),
+            Ok(None) => return,
             Err(e) => (crate::alerts::Kind::Error, e.to_string()),
         };
         let _ = tx.send(crate::pane::Event::Toast(kind, message));
@@ -46,14 +100,18 @@ pub(crate) fn set_justconnect(tx: std::sync::mpsc::Sender<crate::pane::Event>, s
 /// Your own phone, signed in to the same account, opening the sessions here. Signing in turns it on; off stays off.
 pub(super) fn toggle_sessions(cx: &Cx) {
     if cx.svc.is_demo() || SESSIONS_BUSY.swap(true, Ordering::AcqRel) { return; }
+    if JUSTCONNECT.compare_exchange(WAITING, CANCELLED, Ordering::AcqRel, Ordering::Acquire) == Err(WORKING) {
+        SESSIONS_BUSY.store(false, Ordering::Release);
+        return;
+    }
     let tx = cx.tx.clone();
     std::thread::spawn(move || {
         let on = !bro_core::justconnect::load().reachable();
         let result = bro_core::justconnect::set_sessions(on);
         SESSIONS_BUSY.store(false, Ordering::Release);
         let (kind, message) = match result {
-            Ok(_) if on => (crate::alerts::Kind::Info, "Your sessions here now show on your phone. Open the bro app there and pick this computer.".to_string()),
-            Ok(_) => (crate::alerts::Kind::Info, "Your phone can't open the sessions here anymore. Signing in again won't turn it back on.".to_string()),
+            Ok(_) if on => (crate::alerts::Kind::Info, "You can now open these sessions with your account on your phone or in a browser.".to_string()),
+            Ok(_) => (crate::alerts::Kind::Info, "Account access is off for phone and web. Pairing tokens still work.".to_string()),
             Err(e) => (crate::alerts::Kind::Error, e.to_string()),
         };
         let _ = tx.send(crate::pane::Event::Toast(kind, message));
@@ -134,7 +192,7 @@ pub(super) fn follow(cx: &Cx) {
 
 /// A Bro RMM download or check is under way (the terminal UI keeps its line moving).
 pub(super) fn busy(cx: &Cx) -> bool {
-    JUSTCONNECT_BUSY.load(Ordering::Acquire) || cx.svc.settings().mobile_companion.enabled
+    JUSTCONNECT.load(Ordering::Acquire) == WORKING || cx.svc.settings().mobile_companion.enabled
         && cx.svc.rmm_status().is_some_and(|s| s.checking || matches!(s.phase, Phase::Installing | Phase::Starting))
 }
 
@@ -263,8 +321,8 @@ pub(super) fn blocks(cx: &Cx) -> Vec<Block> {
         blocks.push(Block::Item(firewall_item(cx)));
     }
     if on {
-        blocks.push(Block::Item(item(MobileOpt::Pair, "Pair a phone", shown("Show QR code ›", fg(t.inline)),
-            "Scan it with the bro app, or open its link in a browser on the same network.")));
+        blocks.push(Block::Item(item(MobileOpt::Pair, "Pair a phone or browser", shown("Show QR code and links ›", fg(t.inline)),
+            "Copy a web link to sign in with Just Superhuman, or scan the QR code with the Bro app.")));
     }
 
     // ---- who's here
@@ -325,22 +383,33 @@ pub(super) fn blocks(cx: &Cx) -> Vec<Block> {
     blocks.push(Block::Sub("JustConnect".into()));
     let jc = bro_core::justconnect::load();
     let signed_in = bro_core::jsh::signed_in();
-    let busy = JUSTCONNECT_BUSY.load(Ordering::Acquire);
+    let state = JUSTCONNECT.load(Ordering::Acquire);
+    let busy = state == WORKING;
+    let waiting = state == WAITING;
     let managed = jc.managed();
     if signed_in && !managed {
         let reachable = jc.reachable();
         let value = if SESSIONS_BUSY.load(Ordering::Acquire) { shown(if reachable { "Turning off…" } else { "Adding…" }, fg(t.shine)) } else { switch(reachable, true, t) };
-        let help = if reachable { "The bro app on your phone, signed in to this account, lists this computer and opens its sessions from anywhere. Nobody else on the account sees it, and nothing is installed." }
-            else if jc.sessions_off { "Off, and it stays off when you sign in again. Turn it on to see and open the sessions here from the bro app on your phone." }
-            else { "Puts this computer on your account for your phone only. Nothing is installed." };
-        blocks.push(Block::Item(item(MobileOpt::Sessions, "Your sessions on your phone", value, help)));
+        let help = if reachable { "Only you can open these sessions through your account. Pick this computer in the phone app or open its Bro address in a browser." }
+            else if jc.sessions_off { "Account access stays off when you sign in again. Turn it on to use Just Superhuman on your phone or in a browser." }
+            else { "Add this computer to your account for phone and web access to your sessions. Nothing is installed." };
+        blocks.push(Block::Item(item(MobileOpt::Sessions, "Phone and web access", value, help)));
     }
-    let value = if busy { shown(if managed { "Turning off…" } else { "Setting up…" }, fg(t.shine)) } else { switch(managed, signed_in || managed, t) };
-    let help = if busy && !managed { "Review the administrator prompt on this computer to install the service." }
+    let value = if waiting { shown("Awaiting approval", fg(t.shine)) }
+        else if busy { shown(if managed { "Turning off…" } else { "Setting up…" }, fg(t.shine)) }
+        else { switch(managed, signed_in || managed, t) };
+    let help = if waiting { "This computer already has an RMM agent. Bro will link it automatically when the approval file arrives. Select again to cancel." }
+        else if busy && !managed { "Checking for an existing service. If your computer asks to install one, review the administrator prompt." }
         else if !signed_in && !managed { "Sign in to Just Superhuman to set up the optional system service. Ordinary phone pairing works without it." }
         else if managed { "You, admins and support staff can open the desktop and run commands even when Bro is closed. Switch off to disable JustConnect access. The service stays installed." }
-        else { "Optional. Installs a monitoring service with administrator approval. You, admins and support staff can control this computer and run commands even when Bro is closed." };
+        else { "Uses an existing monitoring service or installs one with administrator approval. You, admins and support staff can control this computer and run commands even when Bro is closed." };
     blocks.push(Block::Item(item(MobileOpt::JustConnect, "System desktop and commands", value, help)));
+    if waiting {
+        blocks.push(Block::Text(vec![Span::styled(
+            format!("Ask your RMM administrator for this computer’s JustConnect approval. Keep Bro open and save the file within 20 minutes as {}", jc::claim_path().display()),
+            muted(t),
+        )]));
+    }
     if managed {
         blocks.push(Block::Text(vec![Span::styled("On your phone, sign in and choose System desktop in remote desktop options or on this computer’s account page.", muted(t))]));
     }

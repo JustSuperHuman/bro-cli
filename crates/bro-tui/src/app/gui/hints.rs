@@ -85,8 +85,9 @@ fn draw_tips(app: &App, ui: &mut Ui, layout: &Layout) {
     let order = &model.order;
     let jump = |id| order.iter().position(|p| *p == id).filter(|i| *i < 9).and_then(|i| alt_key(app, Act::Jump(i as u8 + 1)));
     // cards: what alt does to each, centred near the bottom
+    ui.clip(layout.body, 0.0);
     for b in &layout.panes {
-        if b.card.w < 160.0 || b.card.h < 90.0 || !app.panes.get(&b.id).is_some_and(|p| p.as_term_ref().is_some()) {
+        if b.folded || !b.card.intersects(&layout.body) || b.card.w < 160.0 || b.card.h < 90.0 || !app.panes.get(&b.id).is_some_and(|p| p.as_term_ref().is_some()) {
             continue;
         }
         let mut list: Vec<(String, &str)> = vec![("dbl-click".into(), "flip")];
@@ -110,6 +111,7 @@ fn draw_tips(app: &App, ui: &mut Ui, layout: &Layout) {
         }
         tips(ui, Point::new(b.card.x + b.card.w / 2.0, b.card.bottom() - 30.0), &list, b.card.w - 24.0);
     }
+    ui.unclip();
     // sidebar and tabs: keys on the things you can click
     let projects: Vec<String> = app.project_tabs().into_iter().map(|t| t.key).collect();
     let rows = &model.rows;

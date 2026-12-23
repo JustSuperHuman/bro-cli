@@ -1,15 +1,14 @@
 # Create Slop
 
-Create Slop is a way to start a session for making video and media. You pick who is in it and bro starts the agent
-with those characters and your media tools already connected. The session opens as a studio: the agent on one side
-and the film's storyboard on the other.
+Use Create Slop to make a video with your agent. Pick a cast, choose which media tools the agent can use, then
+select **Open studio**. Your agent opens alongside a storyboard where you can edit the script and choose shots.
 
 Open it with `alt+shift+s`, or from the new-session page (`alt+n`) with its third tab, **Create Slop** (`alt+s`
 there). The command palette has it as "create slop". In the desktop app the page takes the window's whole width.
 
 ## The cast
 
-The left side is a grid of characters:
+Browse the cast on the left. In a narrow window, press `tab` to switch between **Cast** and **Media tools**.
 
 - **Claudia**, the open character from [claudia.gallery](https://claudia.gallery). Her server gives the agent her
   canon, 3,723 images with their prompts, and the guides the films were made from.
@@ -17,21 +16,19 @@ The left side is a grid of characters:
   written canon and locked reference pictures, published as a version.
 
 Type to find someone by name, by who made them or by a tag. Space or a click casts the character under the cursor,
-and the same again takes them out. Hover a card to read its tagline. The people you cast show as chips above the
-grid, and the button says who you are starting with.
+and the same again takes them out. Hover a card to read its tagline. Your picks stay above the grid as you search.
+Click a name to remove that character, or use **Clear cast** to start over.
 
 bro fetches the roster the first time you open the tab and keeps it for six hours (`ctrl+r` fetches it again).
 Portraits are downloaded as you scroll to them, shrunk and kept in `~/.bro/studio/portraits/`, so the grid is
 instant the next time.
 
-A project remembers its cast. Open the tab in the same folder later and the people you last cooked with are
-already chosen.
+Open the tab in the same folder later and bro restores the cast from your last session.
 
-## The toolkit
+## Media tools
 
-The right side lists the media tools, each under its own logo, with what this computer has for it: a check when
-it is ready, a sign-in mark when it will ask you to sign in, and otherwise what it is waiting for. A tool that can
-be used has a switch, so you can leave it out of a session. Select a tool to see how work with it goes.
+Select a tool to see what it does and whether it needs a key, a sign-in or an install. Switch off any tools you
+want to leave out of this session. The count shows how many are on. You can scroll this list and the cast separately.
 
 A tool that can't be used yet has a button that gets it going, and Enter on its row does the same:
 
@@ -40,7 +37,7 @@ A tool that can't be used yet has a button that gets it going, and Enter on its 
   manager on Linux. Open Create Slop again when it finishes and the tool is ready. A session started before you
   restart bro still finds a freshly installed ffmpeg, because bro adds its folder to that session's `PATH`.
 - **Start** restarts JustImagine when it is installed and its service has stopped.
-- **Add key** opens a field in the tool's row. Paste the key and press Enter. bro keeps it with your other keys
+- **Add key** opens a field for the selected tool. Paste the key and press Enter. bro keeps it with your other keys
   (`keys.<tool>` in `~/.bro/config.json`) and gives it to sessions in their environment. A line copied as
   `NAME=value` or in quotes is tidied up, and the field shows only the key's last four characters.
 
@@ -76,9 +73,9 @@ The agent writes it as you talk. You change it where it stands:
   keyframe and turns green once it has a take. A check marks an approved scene and a warning mark one you asked
   to change.
 
-Your changes wait on the board. **Send changes to the agent** types one message into the session telling it to
-read the board again, and the agent picks up from what it says now. The agent is told to film only the scenes you
-approved, from the keyframe you chose.
+When you're ready, click **Send changes** or press `g`. While you're editing, **Save and send** includes the
+text you've just typed. Bro waits for the board to save, then asks the agent to read it again and film only
+the scenes you approved, using the keyframes you chose.
 
 For a film made with SLOPCANNON, the storyboard checks its limits as you go: scenes of 5 to 15 seconds that run on
 from each other with no gaps, and a direction of at most 2,800 characters. The direction is the scene's complete
@@ -134,9 +131,8 @@ To use Higgsfield or SLOPCANNON from Codex, add the server to Codex once (`codex
 https://api.slop.cc/mcp`, then `codex mcp login slopcannon`). bro leaves a server Codex already has alone and tells
 the agent it is connected.
 
-The session is named `slop · claude · <login>`. Where it runs is whatever the New session tab has selected;
-`shift+←/→` changes the agent from the Create Slop tab, and **Change** goes to the New session tab for the login
-and model.
+Use `shift+←/→` to switch agents. To pick a login or model, choose **Change**, make your selection and click
+**Back to Create Slop**. Your cast and tools will still be there.
 
 ## Continuing later
 
@@ -160,7 +156,7 @@ Start a new one from the tab to get it back.
 | `shift+←` `shift+→` | the agent it runs on |
 | `ctrl+e` | permissions |
 | `ctrl+r` | fetch the roster again |
-| enter | start |
+| enter | open the studio |
 | esc | clear the search, leave the toolkit, close |
 
 ## Files

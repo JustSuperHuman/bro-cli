@@ -164,14 +164,19 @@ fn head(v: &mut StoryboardView, ui: &mut Ui, page: Rect, cx: &mut Cx) -> f32 {
     let board = v.board.clone().unwrap_or_default();
     // on the right: send changes, approve all
     let mut right = page.right();
-    let unsent = v.unsent();
+    let editing = v.edited_text();
+    let unsent = (v.unsent() || editing) && !v.send_after_save;
     // what you changed, and the button that tells the session: at the end of the title's line, or on a line of
     // its own under the film in a narrow pane
     let stacked = page.w < 520.0;
-    let send = (v.session.is_some() && !board.edits.is_empty()).then(|| {
+    let send = (v.session.is_some() && (!board.edits.is_empty() || editing)).then(|| {
         let n = board.edits.len();
         let changes = format!("{n} change{}", if n == 1 { "" } else { "s" });
-        if !unsent {
+        if v.send_after_save {
+            "Saving changes…".to_string()
+        } else if editing {
+            "Save and send".to_string()
+        } else if !unsent {
             "Sent to the agent".to_string()
         } else if page.w >= 700.0 || stacked {
             format!("Send {changes} to the agent")
@@ -180,14 +185,19 @@ fn head(v: &mut StoryboardView, ui: &mut Ui, page: Rect, cx: &mut Cx) -> f32 {
         }
     });
     let send_button = |ui: &mut Ui, r: Rect, label: &str| {
-        let kind = if unsent { widgets::Kind::Primary } else { widgets::Kind::Ghost };
-        if icon_text_button(ui, r, if unsent { I_SEND } else { I_CHECK }, label, kind, Action::View(cx.id, SEND)) {
+        if !unsent {
+            ui.label_in(r, label, Style::new(size::SMALL, weight::MEDIUM, t.muted), Align::Center);
+            return;
+        }
+        if icon_text_button(ui, r, I_SEND, label, widgets::Kind::Primary, Action::View(cx.id, SEND)) {
             let said = board.edits_said();
             let mut tip = said.iter().take(5).cloned().collect::<Vec<_>>().join("\n");
             if said.len() > 5 {
                 tip.push_str(&format!("\n+{} more", said.len() - 5));
             }
-            widgets::tooltip_under(ui, r, &tip, 380.0);
+            if !tip.is_empty() {
+                widgets::tooltip_under(ui, r, &tip, 380.0);
+            }
         }
     };
     if let Some(label) = send.as_ref().filter(|_| !stacked) {
@@ -263,11 +273,11 @@ fn empty(v: &StoryboardView, ui: &mut Ui, r: Rect) {
     let x = r.x + (r.w - w) / 2.0;
     let mid = r.y + (r.h * 0.3).min(160.0);
     ui.icon(Rect::new(x, mid, w, 44.0), I_FILM, 38.0, t.faint);
-    ui.label_in(Rect::new(x, mid + 56.0, w, 26.0), "The film goes here", Style::new(size::HEADING + 2.0, weight::SEMIBOLD, t.text), Align::Center);
+    ui.label_in(Rect::new(x, mid + 56.0, w, 26.0), "Start with a scene", Style::new(size::HEADING + 2.0, weight::SEMIBOLD, t.text), Align::Center);
     let what = if v.session.is_some() {
-        "Tell the agent what you want to make. It writes the film here a scene at a time: what is heard, what is seen and how long it runs. You approve the scenes before anything is drawn, and choose the keyframes before anything is filmed."
+        "Tell your agent what to film and how long it should run. You’ll see the script and direction here. Edit a scene or approve it to move on to keyframes."
     } else {
-        "This project has no storyboard yet. Start a Create Slop session in it and the agent writes the film here a scene at a time, for you to approve before anything is drawn or filmed."
+        "Open Create Slop in this project with Alt+Shift+S. Tell your agent what to film, then review each scene here."
     };
     let b = ui.rich(&[(what.to_string(), Style::new(size::BODY, weight::REGULAR, t.muted))], size::BODY, Some(w), true, Some(5));
     ui.draw(&b, Point::new(x + (w - b.w) / 2.0, mid + 92.0));
@@ -389,7 +399,10 @@ fn frame(ui: &mut Ui, media: &mut Media, project: &Path, shot: Option<&Shot>, r:
     let px = ui.px(r);
     ui.scene.quad(Quad::new(px, Fill::Vertical(top, bottom)).radius(rad * ui.scale));
     let mark = (r.h * 0.34).clamp(12.0, 34.0);
-    match shot.map(|s| media.thumb(&storyboard::full_path(project, &s.path))) {
+    match shot.map(|s| {
+        let path = storyboard::full_path(project, &s.path);
+        if r.w.max(r.h) > 128.0 { media.storyboard_frame(&path) } else { media.thumb(&path) }
+    }) {
         Some(Thumbnail::Ready(tex, w, h)) => {
             let (ra, ia) = (r.w / r.h.max(1.0), w.max(1) as f32 / h.max(1) as f32);
             let uv = if ia > ra {
@@ -481,7 +494,7 @@ fn standing(ui: &Ui, s: &Scene) -> (Option<&'static str>, Color, String) {
         Stage::Written => "Written".to_string(),
     };
     if !s.note.is_empty() {
-        (Some(I_ALERT), t.warn, "Change asked for".to_string())
+        (Some(I_ALERT), t.warn, "Change requested".to_string())
     } else if s.approved {
         (Some(I_CHECK), t.good, format!("Approved · {}", made.to_lowercase()))
     } else {
@@ -550,7 +563,7 @@ fn scene_side(v: &mut StoryboardView, ui: &mut Ui, view: Rect, cx: &mut Cx, medi
 
     // the picture it is filmed from, in the film's shape: big enough to judge, small enough that the script under
     // it is on screen with it
-    let (max_w, max_h) = if ratio < 1.0 { (w * 0.42, 340.0) } else { ((w * 0.58).clamp(220.0, 460.0), 270.0) };
+    let (max_w, max_h) = if ratio < 1.0 { (w * 0.42, 340.0) } else { ((w * 0.62).clamp(220.0, 480.0).min(w), 270.0) };
     let stage_h = (max_w / ratio).min(max_h);
     let stage_w = stage_h * ratio;
     let stage = Rect::new(x, y, stage_w, stage_h);
@@ -565,8 +578,8 @@ fn scene_side(v: &mut StoryboardView, ui: &mut Ui, view: Rect, cx: &mut Cx, medi
             }
         }
         None => {
-            let said = if s.approved { "Approved. Its keyframes are next." } else { "No keyframe yet. Approve the scene and the agent draws it." };
-            ui.label_in(Rect::new(stage.x + 16.0, stage.y + stage.h / 2.0 - 10.0, stage.w - 32.0, 20.0), said, Style::new(size::BODY, weight::MEDIUM, Color::WHITE.with_alpha(0.78)), Align::Center);
+            let said = if !s.note.is_empty() { "Change requested" } else if s.approved { "Waiting for keyframes" } else { "Review the script below" };
+            ui.label_in(stage.inset(8.0), said, Style::new(size::SMALL, weight::MEDIUM, Color::WHITE), Align::Center);
         }
     }
     // beside the picture when there is room, else under it: the keyframes and takes to choose between
@@ -626,7 +639,7 @@ fn strip(ui: &mut Ui, media: &mut Media, project: &Path, cx: &Cx, s: &Scene, tak
     }
     widgets::section(ui, Rect::new(at.x, at.y, at.w, 18.0), name);
     if shots.len() > 1 {
-        let said = if takes { "click to put one in the cut" } else { "click to film from one" };
+        let said = if takes { "Choose a take for the cut" } else { "Choose the opening frame" };
         let sb = ui.line(said, Style::new(size::CAPTION, weight::MEDIUM, t.faint), None);
         if sb.w + 90.0 < at.w {
             ui.draw(&sb, Point::new(at.right() - sb.w, at.y + (18.0 - sb.h) / 2.0));
@@ -637,23 +650,24 @@ fn strip(ui: &mut Ui, media: &mut Media, project: &Path, cx: &Cx, s: &Scene, tak
         ui.label_in(Rect::new(at.x, y, at.w, 18.0), "None drawn yet", Style::new(size::SMALL, weight::REGULAR, t.faint), Align::Left);
         return y + 26.0;
     }
-    let tw = (THUMB_H * ratio).clamp(30.0, 110.0);
+    let height = if at.w >= 224.0 && shots.len() <= 4 { 60.0 } else { THUMB_H };
+    let tw = (height * ratio).clamp(30.0, 110.0);
     let (mut x, gap) = (at.x, 8.0);
     let chosen = chosen.min(shots.len() - 1);
     let mut tip = None;
     for (n, shot) in shots.iter().enumerate() {
         if x + tw > at.right() + 0.5 {
             x = at.x;
-            y += THUMB_H + gap;
+            y += height + gap;
         }
-        let r = Rect::new(x, y, tw, THUMB_H);
+        let r = Rect::new(x, y, tw, height);
         frame(ui, media, project, Some(shot), r, 4.0, &format!("{}{n}", s.id), takes);
         let hot = ui.hover_amount(("storyboard-shot", cx.id, takes, n), r);
         if n == chosen {
             ui.outline_over(r.outset(2.0), 6.0, 2.0, pink);
             let c = Point::new(r.right() - 9.0, r.y + 9.0);
             ui.circle_over(c, 7.0, pink);
-            ui.icon(Rect::new(c.x - 7.0, c.y - 7.0, 14.0, 14.0), I_CHECK, 9.0, ui.t.on_bold());
+            ui.icon(Rect::new(c.x - 7.0, c.y - 7.0, 14.0, 14.0), I_CHECK, 9.0, ui.t.ink_on(pink));
         } else if hot > 0.0 {
             ui.outline_over(r, 4.0, 1.0, Color::WHITE.with_alpha(0.6 * hot));
         }
@@ -673,7 +687,7 @@ fn strip(ui: &mut Ui, media: &mut Media, project: &Path, cx: &Cx, s: &Scene, tak
     if let Some((r, said)) = tip {
         widgets::tooltip(ui, r, &said);
     }
-    y + THUMB_H + 16.0
+    y + height + 16.0
 }
 
 // ------------------------------------------------------------------ the texts
@@ -762,6 +776,10 @@ fn caret_y(v: &StoryboardView, pane: PaneId) -> Option<f32> {
 
 /// Target `n` was clicked at `p`.
 pub(crate) fn click(v: &mut StoryboardView, n: usize, p: Point, _mods: KeyModifiers, count: u32, cx: &mut Cx) {
+    // A button or picture finishes the active edit just like a click in the margin.
+    if n == APPROVE || n == APPROVE_ALL || n == STAGE || n >= KEYFRAME {
+        v.commit(cx);
+    }
     match n {
         SEND => v.send_changes(cx),
         APPROVE => v.toggle_approved(cx),

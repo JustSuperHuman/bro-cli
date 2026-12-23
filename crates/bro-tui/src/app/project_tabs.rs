@@ -204,7 +204,7 @@ impl App {
     /// Something is open and the tabs list a project's sessions or the orchestrators: the strip shows. Every
     /// session (their grid, their list) has none: the sidebar's All sessions is all the heading it needs.
     pub(super) fn strip_on(&self) -> bool {
-        !self.tabs.is_empty() && self.scope != StripTab::All && !self.session_list_open()
+        !self.tabs.is_empty() && self.scope != StripTab::All && self.overlay.visible_session_list().is_none()
     }
 
     /// Projects with running sessions, in sidebar order, with the order and names the phone / web gave them.

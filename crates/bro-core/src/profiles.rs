@@ -276,18 +276,12 @@ pub fn valid_name(name: &str) -> bool {
         && name.len() <= 40
         && !name.eq_ignore_ascii_case("local")
         && !name.ends_with('.')
-        && !windows_reserved_name(name)
+        && !crate::util::windows_reserved_name(name)
 }
 
 fn safe_component(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".."
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-}
-
-fn windows_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or_default().to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ["COM", "LPT"].iter().any(|p| stem.strip_prefix(p).is_some_and(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9')))
 }
 
 /// Command that performs an interactive login for this profile inside a PTY

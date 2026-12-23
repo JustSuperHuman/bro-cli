@@ -122,8 +122,13 @@ impl Panel {
                 t.accent,
             );
         }
-        if let Some((error, message)) = v.message.as_ref() {
-            let color = if *error { t.danger } else { t.good };
+        if let Some(notice) = v.message.as_ref() {
+            let (color, message) = match notice {
+                Notice::Success(text) => (t.good, text.as_str()),
+                Notice::Skipped { summary, .. } => (t.warn, summary.as_str()),
+                Notice::Error(text) => (t.danger, repo::error_preview(text)),
+            };
+            // Only lay out the explanation. The copy button retains all diagnostics.
             let text = ui.para(
                 message,
                 Style::new(size::SMALL, weight::MEDIUM, color),
@@ -788,7 +793,7 @@ impl View {
                     },
                     &format!("{title}   {}", files.len()),
                 );
-                if !repo.conflicts() {
+                if !repo.conflicts() && files.iter().any(|f| !f.reserved()) {
                     let op = if is_staged { Op::Unstage(None) } else { Op::Stage(None) };
                     self.link(ui, bulk, op.label(), Target::Run(op));
                 }
@@ -809,22 +814,27 @@ impl View {
                     self.act(Target::Select(source)),
                 );
                 let (check, name) = b.split_left(34.);
-                widgets::checkbox(ui, check.centered(16., 16.), is_staged, hot);
-                let op = if is_staged {
-                    Op::Unstage(Some(f.clone()))
+                if f.reserved() {
+                    ui.icon(check.centered(16., 16.), "\u{F0026}", 16., t.warn);
+                    hint(ui, check, &f.reserved_message());
                 } else {
-                    Op::Stage(Some(f.clone()))
-                };
-                hint(
-                    ui,
-                    check,
-                    if f.kind == 'U' {
-                        "Stage the resolution"
+                    widgets::checkbox(ui, check.centered(16., 16.), is_staged, hot);
+                    let op = if is_staged {
+                        Op::Unstage(Some(f.clone()))
                     } else {
-                        op.label()
-                    },
-                );
-                ui.hit(check, self.act(Target::Run(op)));
+                        Op::Stage(Some(f.clone()))
+                    };
+                    hint(
+                        ui,
+                        check,
+                        if f.kind == 'U' {
+                            "Stage the resolution"
+                        } else {
+                            op.label()
+                        },
+                    );
+                    ui.hit(check, self.act(Target::Run(op)));
+                }
                 let (mark, name) = name.split_left(20.);
                 let ink = match f.kind {
                     'A' | '?' => t.good,

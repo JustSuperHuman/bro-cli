@@ -59,7 +59,7 @@ impl Parser {
         if let Some(live) = &self.live {
             return live.clone();
         }
-        let rows = self.at_bottom(|s| s.rows(0, s.size().1).collect());
+        let rows = self.vt.screen_mut().live_rows().map(str::to_owned).collect();
         let live = Arc::new(LiveScreen { rows, ..Default::default() });
         self.live = Some(live.clone());
         live
@@ -114,16 +114,82 @@ impl Scan {
         let tail: Vec<_> = live.rows.iter().rev().filter(|r| !r.trim().is_empty()).take(14).collect();
         let text = tail.iter().rev().map(|r| r.as_str()).collect::<Vec<_>>().join("\n").to_lowercase();
         let choice = live.choice().cloned();
+        let queued = live.queued();
+        let blocked = choice.is_some() || queued.is_some() || terminal_prompt::native_waiting(&live.rows);
         let question = choice.as_ref().map(|c| c.question.clone()).or_else(|| prompt_question(&tail));
         Self {
             question,
             choice,
-            queued: live.queued(),
-            blocked: terminal_prompt::waiting(&live.rows),
+            queued,
+            blocked,
             limit: UsageLimit::from_screen(contents),
             working: ["esc to interrupt", "esc to cancel", "ctrl+c to interrupt", "ctrl-c to interrupt"].iter().any(|m| text.contains(m)),
             codex_working: text.lines().any(|line| line.trim_start().starts_with("• working (")),
             codex_welcome: text.contains("ask codex to do anything"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Read the cells directly so a stale row or a short bound can't mask itself.
+    fn cells(s: &vt100::Screen, start: u16, width: u16) -> Vec<String> {
+        (0..s.size().0).map(|row| {
+            let mut text = String::new();
+            let mut next = start;
+            for col in start..start + width {
+                if col < next { continue; }
+                let cell = s.cell(row, col).unwrap();
+                if cell.has_contents() {
+                    text.push_str(&" ".repeat(usize::from(col - next)));
+                    text.push_str(cell.contents());
+                    next = col + if cell.is_wide() { 2 } else { 1 };
+                }
+            }
+            text
+        }).collect()
+    }
+
+    #[test]
+    fn shrinking_through_a_wide_character_leaves_an_editable_margin() {
+        let mut p = Parser::new(0);
+        p.set_size(4, 12);
+        p.process("1234567890末".as_bytes());
+        assert_eq!(p.live().rows[0], "1234567890末");
+        p.set_size(4, 11);
+        assert_eq!(p.live().rows[0], "1234567890");
+        p.process(b"\x1b[1;11H\x1b[K!");
+        assert_eq!(p.live().rows[0], "1234567890!");
+    }
+
+    #[test]
+    fn live_rows_match_cells_after_edits_scrolling_and_resize() {
+        let mut p = Parser::new(20);
+        p.set_size(4, 15);
+        for bytes in [
+            "first\r\nsecond\r\nthird\r\nfourth\r\nfifth",
+            "\x1b[H漢字", "\x1b[1;2HX", "\x1b[2;6He", "\u{301}",
+            "\x1b[3;2H\x1b[2@", "\x1b[2P", "\x1b[2X", "\x1b[1K",
+            "\x1b[2;15HZ", "\x1b[2;7H\x1b[K", "\x1b[2K",
+            "\x1b[2;1H\x1b[L", "\x1b[M", "\x1b[4;1H0123456789abcde!", "\r\n",
+            "\x1b[?1049hAlternate", "\x1b[?1049l", "\x1b[2J", "\x1b[1;14H末",
+        ] {
+            p.process(bytes.as_bytes());
+            p.set_scrollback(1);
+            let back = p.screen().scrollback();
+            let rows = p.live();
+            assert_eq!(p.screen().scrollback(), back);
+            p.at_bottom(|s| {
+                assert_eq!(rows.rows, cells(s, 0, 15), "{bytes:?}");
+                assert_eq!(s.rows(2, 11).collect::<Vec<_>>(), cells(s, 2, 11), "{bytes:?}");
+            });
+        }
+        p.set_scrollback(0);
+        for width in [8, 25] {
+            p.set_size(4, width);
+            assert_eq!(p.live().rows, cells(p.screen(), 0, width));
         }
     }
 }
