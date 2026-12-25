@@ -411,6 +411,8 @@ impl App {
             }
             KeyCode::Enter => self.activate_row(sel),
             KeyCode::Delete => match rows.get(sel) {
+                // (the window's sidebar lists a session only for what it asks)
+                Some(Row::Live { info, .. }) if self.side.compact => self.dismiss(info.pane),
                 Some(Row::Live { info, .. }) => self.ask_close(info.pane),
                 Some(Row::Project { root, live, .. }) => self.close_project(root.clone(), *live),
                 _ => {}

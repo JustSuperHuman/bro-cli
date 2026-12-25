@@ -93,6 +93,7 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .route("/api/sessions/{id}/text", get(rest_sessions::text))
         .route("/api/sessions/{id}/seen", post(rest_sessions::seen))
+        .route("/api/sessions/{id}/dismiss", post(rest_sessions::dismiss))
         .route(
             "/api/sessions/{id}/input-context",
             get(rest_sessions::input_context),

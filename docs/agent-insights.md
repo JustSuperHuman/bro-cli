@@ -153,7 +153,8 @@ base64, so its last 4 MB soon holds none of them. None of it blocks the TUI thre
 empty and published through the existing `session` and `sessions` events:
 
 ```json
-"attention": { "state": "blocked" | "done" | "working" | "idle", "reason": "Bash: npm publish", "since": "…Z" },
+"attention": { "state": "blocked" | "done" | "working" | "idle", "reason": "Bash: npm publish", "since": "…Z",
+               "timer": { "total": 30, "closesAt": 1798177119267 } },
 "recap": { "text": "…", "at": "…Z", "source": "claude" | "generated" | "last-message" },
 "agentFiles": { "sent": 2, "touched": 14, "updatedAt": "…Z" }
 ```
@@ -164,6 +165,12 @@ It describes an attention event independently of live `attention.state`: a check
 it is answered. `POST /api/sessions/{id}/seen` with `{ "eventId": "…" }` checks exactly that event and returns
 the session summary. Receipts publish to connected viewers and reach the owning app without moving its focus.
 Old receipts and late host snapshots cannot check a new event or restore an already checked event.
+`attention.timer` is the clock on Claude's question (the mod's question timer): the seconds it had, and either
+`closesAt` (epoch ms) while it runs or `pausedAt` (seconds left) while you answer. It names a moment, so it
+doesn't change every second and each client counts down by itself.
+`POST /api/sessions/{id}/dismiss` puts away what the session asks without answering it. Its `attention.state` then
+reads `idle`, with no reason, limit or timer, until it asks something else. The owning app keeps dismissals in
+`~/.bro/v2-dismissed.json`.
 When a provider limit stops a turn, `attention.state` is `blocked` and its optional
 `limit` object carries `title`, `message`, and `retry` (when the provider supplies one).
 Focus view shows that warning in place of thinking, including the provider's reset or

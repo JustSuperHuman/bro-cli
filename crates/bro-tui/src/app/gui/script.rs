@@ -124,7 +124,7 @@ fn parse(raw: &str) -> Option<Step> {
         "tabs" => Step::Tabs(bro_core::config::TabOverflow::ALL.into_iter().find(|x| x.id() == arg.trim())?),
         "slop" if matches!(arg, "off" | "leftovers" | "clear" | "fresh" | "old") => Step::SlopFixture(arg.into()),
         "live" if matches!(arg, "off" | "ready" | "nokey" | "phone" | "two") => Step::LiveFixture(arg.into()),
-        "questions" if matches!(arg, "queued" | "form" | "trust" | "done") => Step::QuestionsFixture(arg.into()),
+        "questions" if matches!(arg, "queued" | "form" | "trust" | "done" | "timer" | "ending" | "paused") => Step::QuestionsFixture(arg.into()),
         "icon" => {
             let (name, picture) = arg.split_once('=')?;
             Step::Icon(name.trim().to_string(), std::path::PathBuf::from(picture.trim()))
@@ -209,6 +209,24 @@ pub fn step(g: &mut Gui) {
             }
             Step::SlopFixture(state) => g.app.svc.slop_demo_fixture(&state),
             Step::LiveFixture(state) => g.app.svc.live_voice_demo_fixture(&state),
+            // Claude asks with the question timer on: counting down, about to close, stopped while you answer
+            Step::QuestionsFixture(state) if g.app.svc.is_demo() && matches!(state.as_str(), "timer" | "ending" | "paused") => {
+                if let Some(term) = g.app.focused().and_then(|id| g.app.panes.get_mut(&id)).and_then(|p| p.as_term()) {
+                    let says = match state.as_str() {
+                        "ending" => "━━━━──────────── 6s then Claude goes with its best judgement",
+                        "paused" => "━━━━━━━━━━────── 1:14 paused while you answer · runs again after a minute idle",
+                        _ => "━━━━━━━━━━━━──── 1:28 then Claude goes with its best judgement",
+                    };
+                    let screen = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../bro-core/tests/fixtures/claude-question-timer.txt"));
+                    let screen: String = screen.lines().map(|l| if l.contains("then Claude goes") { says } else { l }).collect::<Vec<_>>().join("\r\n");
+                    let mut meta = term.meta.clone();
+                    meta.harness = Some(bro_core::Harness::Claude);
+                    let mut asking = crate::panes::term::Term::scene(meta, move |_, _| screen.clone(), g.app.svc.clone());
+                    asking.demo_activity = Some(crate::pane::Activity::Blocked);
+                    if let Some(transcript) = crate::services::demo::conversation(0) { asking.set_demo_transcript(&transcript); }
+                    *term = asking;
+                }
+            }
             Step::QuestionsFixture(state) if g.app.svc.is_demo() => {
                 if let Some(id) = g.app.focused()
                     && let Some(mut meta) = g.app.panes.get(&id).and_then(|p| p.as_term_ref()).map(|t| t.meta.clone())

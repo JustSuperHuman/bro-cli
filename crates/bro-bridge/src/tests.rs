@@ -20,6 +20,8 @@ type Socket =
 /// (answered by the harness: it registers the session, then replies).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Seen {
+    Clock(String, Option<crate::QuestionTimer>),
+    Dismiss(String),
     Input(String, String),
     Resize(String, u16, u16),
     Kill(String),
@@ -57,6 +59,7 @@ impl Harness {
                     let _ = reply.send(Ok(json!({ "sessionId": id, "change": change, "refresh": refresh, "model": null, "effort": null, "models": [], "levels": [{"id":"high"}], "pending": false })));
                 }
                 BridgeCommand::Seen { .. } => {},
+                BridgeCommand::Dismiss { id } => seen.lock().push(Seen::Dismiss(id)),
                 BridgeCommand::OpenOrchestrator { cwd, source, reply } => {
                     seen.lock().push(Seen::OpenOrchestrator(cwd.clone(), source));
                     let id = "project-coordinator".to_string();
@@ -76,7 +79,8 @@ impl Harness {
                     let _ = reply.send(Ok(()));
                 }
                 // s1 was typed into a second and a half ago, s2 not yet; bro has no other session
-                BridgeCommand::TypedAgo { id, reply } => {
+                BridgeCommand::TypedAgo { id, timer, reply } => {
+                    seen.lock().push(Seen::Clock(id.clone(), timer));
                     let _ = reply.send(match id.as_str() {
                         "s1" => Ok(Some(Duration::from_millis(1_500))),
                         "s2" => Ok(None),
@@ -297,16 +301,16 @@ async fn hello_subscribe_snapshot_output_ordering() {
             .ends_with(&harness.port.to_string())
     );
 
+    // (by type: the bridge's own broadcasts, like `coordination`, come whenever they come)
     send(&mut socket, json!({ "type": "ping" })).await;
-    assert_eq!(recv(&mut socket).await["type"], "pong");
+    recv_type(&mut socket, "pong").await;
 
     send(
         &mut socket,
         json!({ "type": "subscribe", "sessionId": "s1" }),
     )
     .await;
-    let snapshot = recv(&mut socket).await;
-    assert_eq!(snapshot["type"], "snapshot");
+    let snapshot = recv_type(&mut socket, "snapshot").await;
     assert_eq!(snapshot["sessionId"], "s1");
     assert!(snapshot["screen"].as_str().unwrap().contains("ready"));
     assert_eq!(snapshot["chunks"], json!([]));
@@ -1723,6 +1727,7 @@ fn blocked(reason: &str) -> crate::SessionInsights {
             since: Some("2026-10-02T00:00:00.000Z".into()),
             limit: None,
             notice: None,
+            timer: None,
         }),
         recap: Some(crate::Recap {
             text: "Shipped the build".into(),
@@ -2305,7 +2310,8 @@ async fn mod_jobs_fail_when_no_mod_takes_or_answers_them() {
     assert!(asked.elapsed() >= Duration::from_millis(200));
 
     // Taken but never answered: it times out, and a late answer finds nothing.
-    jobs.set_timing(mod_timing(5_000, 300, 3_000, 40_000));
+    // (its timer looks again when the pickup time is up: well before `mod_reply` stops waiting)
+    jobs.set_timing(mod_timing(1_000, 300, 3_000, 40_000));
     let reply = ask_mod(&harness, "s1", json!({ "kind": "read" }));
     let taken = mod_jobs_of(poll().await.unwrap()).await;
     assert_eq!(taken.len(), 1);
@@ -2346,6 +2352,43 @@ async fn the_mod_hears_how_long_since_the_person_typed() {
     let s2 = typed("s2").await.unwrap().json::<Value>().await.unwrap();
     assert_eq!(s2, json!({ "idleMs": null }), "not typed into yet");
     assert_eq!(typed("gone").await.unwrap().status(), 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dismissing_an_ask_reaches_bro_for_the_session_it_has() {
+    let harness = Harness::start();
+    harness.register("s1", None, None);
+    let client = reqwest::Client::new();
+    let token = harness.bridge.status().token;
+    let dismiss = |id: &'static str| client.post(harness.url(&format!("/api/sessions/{id}/dismiss"))).header("x-terminal-web-token", &token).send();
+    let gone = dismiss("gone").await.unwrap();
+    assert_eq!(gone.status(), 404);
+    assert!(harness.seen.lock().is_empty());
+    let done = dismiss("s1").await.unwrap();
+    assert_eq!(done.status(), 200);
+    assert_eq!(done.json::<Value>().await.unwrap()["id"], "s1");
+    assert_eq!(harness.seen.lock().as_slice(), [Seen::Dismiss("s1".into())]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_mod_says_what_its_question_clock_reads_as_it_asks() {
+    let harness = Harness::start();
+    let client = reqwest::Client::new();
+    let said = [
+        ("total=30&closesAt=1766650000000", Some(crate::QuestionTimer { total: 30, closes_at: Some(1_766_650_000_000), paused_at: None })),
+        ("total=30&pausedAt=19", Some(crate::QuestionTimer { total: 30, closes_at: None, paused_at: Some(19) })),
+        // one from before it could say, and nonsense: no clock, the answer as ever
+        ("", None),
+        ("total=0&pausedAt=1", None),
+        ("total=30", None),
+        ("total=x&closesAt=5", None),
+    ];
+    for (query, clock) in said {
+        harness.seen.lock().clear();
+        let reply = client.get(harness.url(&format!("/api/mod/s1/typed?{query}"))).send().await.unwrap();
+        assert_eq!(reply.json::<Value>().await.unwrap(), json!({ "idleMs": 1500 }), "{query}");
+        assert_eq!(harness.seen.lock().as_slice(), [Seen::Clock("s1".into(), clock)], "{query}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -29,10 +29,11 @@ import {
   type Item,
   type Prompt,
   type Session,
+  type Timer,
 } from "./model";
 import type { Memory } from "./Pane";
 import type { Target } from "./Files";
-import { Agent, ErrorLine, IconButton, Source } from "./ui";
+import { Agent, ErrorLine, IconButton, Source, useClock } from "./ui";
 
 type Files = (target: Target) => void;
 type Props = {
@@ -227,15 +228,18 @@ function Turn({
 
 function Choice({
   prompt,
+  timer,
   answer,
   openTerminal,
 }: {
   prompt: Prompt;
+  timer?: Timer;
   answer: (action: string, optionId?: string, text?: string) => Promise<void>;
   openTerminal: () => void;
 }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
+  const left = useClock(timer);
   async function act(action: string, option?: string) {
     if (busy) return;
     setBusy(true);
@@ -247,6 +251,16 @@ function Choice({
   }
   return (
     <div className="choice scroll">
+      {left && (
+        <div className={"countdown " + (left.paused ? "paused" : "")}>
+          {left.paused ? "Paused at " : "Claude decides in "}
+          <time>{left.text}</time>
+          {left.paused && " while you answer"}
+          <span className="bar">
+            <span style={{ width: left.share * 100 + "%" }} />
+          </span>
+        </div>
+      )}
       <h3>{prompt.question || prompt.title}</h3>
       {prompt.details?.map((t, i) => (
         <p key={i}>{t}</p>
@@ -617,7 +631,13 @@ export function Focus({ s, memory: m, search, online, files, openTerminal, branc
         {context?.limit && <p className="blocked">{context.limit.title}</p>}
         {running &&
           (prompt ? (
-            <Choice key={prompt.id} prompt={prompt} answer={answer} openTerminal={openTerminal} />
+            <Choice
+              key={prompt.id}
+              prompt={prompt}
+              timer={s.attention?.timer}
+              answer={answer}
+              openTerminal={openTerminal}
+            />
           ) : (
             <div className="composer">
               {(command || mention) && (

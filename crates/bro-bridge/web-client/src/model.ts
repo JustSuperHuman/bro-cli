@@ -6,6 +6,12 @@ export const labels = {
   idle: "Idle",
   exited: "Exited",
 };
+/** How long a question waits before Claude goes on by itself: when it closes, or where it stopped. */
+export interface Timer {
+  total: number;
+  closesAt?: number;
+  pausedAt?: number;
+}
 export interface Session {
   id: string;
   title: string;
@@ -27,6 +33,7 @@ export interface Session {
     reason?: string;
     since?: string;
     limit?: { title: string };
+    timer?: Timer;
     notice?: { eventId: string; unread: boolean };
   };
   agentFiles?: { sent: number; touched: number; updatedAt: string };
@@ -142,6 +149,16 @@ export function mood(s: Session): Mood {
     s.attention?.state ??
     (s.agentActivity === "awaiting" ? "blocked" : s.agentActivity === "working" ? "working" : "idle")
   );
+}
+/** What a question's clock reads at `now`: "23s", "1:05" from a minute up, and how much of it is left (0..1). */
+export function countdown(timer: Timer, now: number) {
+  const left =
+    timer.pausedAt ?? Math.min(timer.total, Math.max(0, Math.ceil(((timer.closesAt ?? now) - now) / 1000)));
+  return {
+    text: left < 60 ? left + "s" : Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0"),
+    share: left / Math.max(1, timer.total),
+    paused: timer.pausedAt !== undefined,
+  };
 }
 export const leaf = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) || path;
 export const focusable = (s: Session) => s.agent === "claude" || s.agent === "codex";

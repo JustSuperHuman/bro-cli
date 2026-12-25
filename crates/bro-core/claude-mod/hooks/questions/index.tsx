@@ -76,13 +76,15 @@ export function registerQuestions(on: On, options: PluginOptions): void {
         }),
       ]
     }
+    // What bro shows of it, beside the session's name, in the sidebar and over the conversation.
+    const clockSays = () => `?total=${total}&${closesAt === null ? `pausedAt=${left}` : `closesAt=${Math.round(closesAt)}`}`
     const show = () => update($, question, q => (q?.id === id ? { ...q, left, isPaused: closesAt === null } : q))
 
     // Each second: you touched the question, so the countdown stops; you left it a
     // minute, so it runs again, from where it stopped with at least the ticks to go.
     const step = async () => {
       const now = await $.clock.now()
-      const answering = typing.isAnswering(now, await typing.heard())
+      const answering = typing.isAnswering(now, await typing.heard(clockSays()))
       if (answering && closesAt !== null) {
         // Rounded, not floored: a timer that fires a little late still shows the
         // second it was meant for.
@@ -98,7 +100,7 @@ export function registerQuestions(on: On, options: PluginOptions): void {
     }
     // At zero, one last look: a key in the last second still stops it.
     const closing = async () => {
-      if (typing.isAnswering(await $.clock.now(), await typing.heard())) {
+      if (typing.isAnswering(await $.clock.now(), await typing.heard(clockSays()))) {
         await step()
       } else {
         close()
@@ -200,7 +202,8 @@ export function registerQuestions(on: On, options: PluginOptions): void {
 /**
  * Your keys on this question, as bro hears them: bro sees everything you type
  * into the session (keys, a paste, the phone) and says how long ago the last
- * was. A bro without that word, or without a bridge, never stops the countdown.
+ * was. Asking tells bro what the clock reads (`said`, a query), so it counts
+ * along. A bro without that word, or without a bridge, never stops the countdown.
  */
 function keys($: EngineInterface, env: BroEnv, opened: number) {
   const path = `/api/mod/${encodeURIComponent(env.sessionId)}/typed`
@@ -208,19 +211,19 @@ function keys($: EngineInterface, env: BroEnv, opened: number) {
   let last: number | null = null
   return {
     /** Asks bro; answers when you last typed since the question opened (mod clock), or null. */
-    async heard(): Promise<number | null> {
+    async heard(said: string): Promise<number | null> {
       if (!canHear) {
         return last
       }
       const asked = await $.clock.now()
-      const reply = await call($, env, 'GET', path)
+      const reply = await call($, env, 'GET', path + said)
       const body = reply.ok ? parse(reply.text) : undefined
-      const said = typeof body === 'object' && body !== null && 'idleMs' in body ? (body as { idleMs: unknown }) : undefined
-      if (reply.status === 404 || (reply.ok && said === undefined)) {
+      const answer = typeof body === 'object' && body !== null && 'idleMs' in body ? (body as { idleMs: unknown }) : undefined
+      if (reply.status === 404 || (reply.ok && answer === undefined)) {
         // an older bro, or one that doesn't have this session: it can't say
         canHear = false
       }
-      const idle = said?.idleMs
+      const idle = answer?.idleMs
       if (typeof idle === 'number' && Number.isFinite(idle)) {
         const at = asked - idle
         if (at >= opened && (last === null || at > last)) {

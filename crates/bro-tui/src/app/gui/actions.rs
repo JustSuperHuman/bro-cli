@@ -82,4 +82,6 @@ pub enum PaneAct {
     Body,
     Close,
     Minimize,
+    /// the × on what the session asks: put that away
+    Dismiss,
 }

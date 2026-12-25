@@ -612,7 +612,7 @@ fn draw_row(app: &mut App, ui: &mut Ui, r: Rect, i: usize, row: &Row, focused: b
                 right -= w + 6.0;
             }
             // its turn is over but subagents or background tasks work on: it's still working, not done
-            let asks = notice.as_ref().is_some_and(|n| n.unread && n.kind == bro_bridge::insights::NoticeKind::Input);
+            let asks = crate::sidebar::needs_you(info);
             let finished = notice.as_ref().is_some_and(|n| n.unread && n.kind == bro_bridge::insights::NoticeKind::Finished);
             let finished_for = ui.since_on(("side-finished", info.pane), finished);
             // a question or permission arriving: its alert pops in
@@ -676,9 +676,9 @@ fn draw_row(app: &mut App, ui: &mut Ui, r: Rect, i: usize, row: &Row, focused: b
             ui.draw(&tb, Point::new(text_x, mid - tb.h / 2.0));
             // why it waits / what it did
             if let Some(note) = info.note.as_deref().filter(|_| r.h > 36.0) {
-                let waiting = note.starts_with('⏸');
+                let waiting = note.starts_with('⏸') && !info.put_away;
                 let text = note.trim_start_matches(['⏸', '↳']).trim();
-                let c = if waiting { t.danger.mix(t.muted, 0.35) } else { t.muted };
+                let c = if waiting { t.warn.mix(t.muted, 0.35) } else { t.muted };
                 let nr = Rect::new(text_x, r.y + 28.0, r.right() - 10.0 - text_x, 16.0);
                 ui.icon(Rect::new(nr.x - 1.0, nr.y, 12.0, 16.0), if waiting { "\u{F03E4}" } else { "\u{F0045}" }, size::CAPTION, c);
                 ui.label_in(Rect { x: nr.x + 14.0, w: nr.w - 14.0, ..nr }, text, Style::new(size::SMALL, weight::REGULAR, c), Align::Left);

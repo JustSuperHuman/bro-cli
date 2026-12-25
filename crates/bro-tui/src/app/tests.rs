@@ -2421,10 +2421,18 @@ fn the_claude_mod_hears_how_long_ago_you_typed_into_a_session() {
     term.set_test_writer(Box::new(std::io::sink()));
     let typed_ago = |a: &mut App, id: &str| {
         let (reply, mut answer) = tokio::sync::oneshot::channel();
-        a.bridge_command(bro_bridge::BridgeCommand::TypedAgo { id: id.into(), reply });
+        a.bridge_command(bro_bridge::BridgeCommand::TypedAgo { id: id.into(), timer: None, reply });
         answer.try_recv().unwrap()
     };
     let before = typed_ago(&mut a, &sid).unwrap();
+
+    // it says what its question's clock reads as it asks: bro counts along, even with that line off the screen
+    let timer = bro_bridge::QuestionTimer { total: 30, closes_at: None, paused_at: Some(19) };
+    let (reply, _answer) = tokio::sync::oneshot::channel();
+    a.bridge_command(bro_bridge::BridgeCommand::TypedAgo { id: sid.clone(), timer: Some(timer), reply });
+    assert_eq!(a.panes[&pane].as_term_ref().unwrap().question_timer(), Some(timer));
+    let _ = typed_ago(&mut a, &sid);
+    assert_eq!(a.panes[&pane].as_term_ref().unwrap().question_timer(), None, "a mod that says nothing of a clock has none");
 
     // a key (here the phone's): the question timer hears it at once
     a.bridge_command(bro_bridge::BridgeCommand::Input { id: sid.clone(), data: b"2".to_vec() });

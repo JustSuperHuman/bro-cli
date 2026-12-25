@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import { blob, Bridge, message, send, sessionPath } from "./bridge";
 import { Agent, Dialog, ErrorLine, IconButton, Status } from "./ui";
-import { focusable, leaf, title, type Session } from "./model";
+import { focusable, leaf, mood, title, type Session } from "./model";
 import { Files, type Target } from "./Files";
 import { Focus } from "./Focus";
 const Terminal = lazy(() => import("./Terminal"));
@@ -119,6 +119,14 @@ export function Pane({ s, bridge, memory, grid, online, expand, focus, active }:
             {title(s)}
           </b>
           <Status session={s} full />
+          {mood(s) === "blocked" && (
+            <IconButton
+              title="Dismiss until it asks again"
+              onClick={() => void send(path + "/dismiss").catch((e) => setError(message(e)))}
+            >
+              <X />
+            </IconButton>
+          )}
         </div>
         <div className="crumb clip" title={s.cwd}>
           <Folder />

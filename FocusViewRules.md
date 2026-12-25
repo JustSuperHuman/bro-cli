@@ -68,7 +68,8 @@ Limits: 400 items kept (`ITEMS_MAX`), step label 90 chars, step detail 600 chars
 
 | Rule | Behaviour |
 |---|---|
-| Mood | Working, Blocked ("Needs you", or "N questions waiting" for Codex queued questions), Done (shown 8s after a turn ends), Idle (nothing shown). A usage limit forces Blocked and shows the limit's title. |
+| Mood | Working, Blocked ("Needs you", or "N questions waiting" for Codex queued questions), Done (shown 8s after a turn ends), Idle (nothing shown). A usage limit forces Blocked and shows the limit's title. An ask you dismissed reads "Waiting", muted, and nothing else marks the session until it asks something else. |
+| Question clock | Claude's question timer (`attention.timer`): `23s`, `1:05` from a minute up. It counts down beside "Needs you" and over the choice: "Claude decides in 1:28", or "Paused at 1:14 while you answer". Desktop and web show it; the phone app doesn't yet. |
 | Thinking | The agent's own heading while it is the newest thing; else "Thinking" (under 12s), "Still thinking" (12–44s), "Deep in thought" (45s+). Time appended from 12s. |
 | Doing | The running step's label, with time from 5s; else the thinking line. |
 | Background work | Turn over but subagents or tasks still running reads as Working: "2 subagents working", a lone task's "title · time", "2 background tasks running", "1 subagent and 2 tasks working". |
@@ -131,6 +132,7 @@ Desktop: `mood_of`, `thinking`, `doing`, `header_status` in `gui/focus/mod.rs`, 
 - Read from the live terminal screen, not the transcript: `bro_core::terminal_prompt::choice` (numbered single-select, and Claude's unnumbered lists that end in exactly "enter to confirm · esc to cancel"). Other interactive forms stay in the terminal.
 - Desktop reuses prompt checks until output arrives or the terminal resizes. New output refreshes only the rows it touches. Scrolling through history leaves the live prompt alone. Bro checks the live screen again before sending a choice or opening queued questions.
 - Desktop draws the options as buttons; keys go to the session's own menu. Phone gets the same choice from `crates/bro-bridge/src/prompt.rs` (plus `prompt/codex.rs`).
+- A choice, and everything that says a session needs you, is amber. Red is for errors and for the last 5 seconds of a question's clock.
 - A visible choice takes priority over the reply box; the draft is kept and never sent into a choice.
 - When a phone or web client starts Codex or Claude in a folder it selected, Bro accepts the folder access prompt during startup. The agent saves the trust decision. Claude opens on "No, exit", so Bro moves to the option that says it trusts the folder and presses Enter only once the screen shows that option selected. A session started or typed into at the desktop is left alone.
 - `compose` holds a message while an agent a phone or web client started is still coming up (`waitMs`, 12 s unless the client says). It never types into a startup or folder question: it answers 409 with `unsent: true`, and the phone keeps the message with **Send again**. `input-context.starting` says the agent isn't ready yet.

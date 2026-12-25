@@ -10,7 +10,8 @@
 //!   answers one; 404 when the session has no such job (never asked, already answered, or timed out). The body
 //!   may be up to [`MAX_ANSWER_BYTES`]: a widget's HTML runs to several MB.
 //!
-//! * `GET /api/mod/{session}/typed` answers `{ "idleMs": 1234 }`, how long ago the person last typed into the
+//! * `GET /api/mod/{session}/typed` (`?total=30&closesAt=<epoch ms>` or `&pausedAt=<seconds left>`: the clock on the
+//!   question that asks, for bro to show) answers `{ "idleMs": 1234 }`, how long ago the person last typed into the
 //!   session (keys, a paste, the phone; not bro typing for them), or `{ "idleMs": null }` before they have; 404
 //!   for a session bro doesn't have. The mod's question timer stops while they answer (`questions/`).
 //!
@@ -25,7 +26,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::ExtensionRejection;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -376,10 +377,11 @@ async fn poll(State(state): State<AppState>, Path(session): Path<String>) -> Jso
     }
 }
 
-/// `GET /api/mod/{session}/typed`: how long since the person last typed into the session, asked of bro.
-async fn typed(State(state): State<AppState>, Path(session): Path<String>) -> Response {
+/// `GET /api/mod/{session}/typed`: how long since the person last typed into the session, asked of bro. The mod asks
+/// for a question on the clock and says what the clock reads.
+async fn typed(State(state): State<AppState>, Path(session): Path<String>, Query(clock): Query<HashMap<String, String>>) -> Response {
     let (reply, answer) = tokio::sync::oneshot::channel();
-    state.send_command(crate::BridgeCommand::TypedAgo { id: session, reply });
+    state.send_command(crate::BridgeCommand::TypedAgo { id: session, timer: question_timer(&clock), reply });
     match tokio::time::timeout(Duration::from_secs(3), answer).await {
         Ok(Ok(Ok(ago))) => {
             let idle = ago.map(|ago| u64::try_from(ago.as_millis()).unwrap_or(u64::MAX));
@@ -388,6 +390,14 @@ async fn typed(State(state): State<AppState>, Path(session): Path<String>) -> Re
         Ok(Ok(Err(message))) => api_error(StatusCode::NOT_FOUND, message),
         _ => api_error(StatusCode::GATEWAY_TIMEOUT, "bro didn't say in time."),
     }
+}
+
+/// The clock as the mod's query says it; none from a mod that doesn't.
+fn question_timer(said: &HashMap<String, String>) -> Option<crate::QuestionTimer> {
+    let total = said.get("total")?.parse().ok().filter(|total| *total > 0)?;
+    let closes_at = said.get("closesAt").and_then(|at| at.parse().ok());
+    let paused_at = said.get("pausedAt").and_then(|left| left.parse().ok());
+    (closes_at.is_some() != paused_at.is_some()).then_some(crate::QuestionTimer { total, closes_at, paused_at })
 }
 
 /// `POST /api/mod/{session}/jobs/{id}`: the mod's answer to one job.

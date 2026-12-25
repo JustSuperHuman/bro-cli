@@ -28,6 +28,14 @@ pub(crate) async fn seen(Path(id): Path<String>, State(state): State<AppState>, 
     state.acknowledge_attention(&id, event);
     Json(state.summary(&id)).into_response()
 }
+
+/// Put away what the session asks, without answering it. bro publishes the change.
+pub(crate) async fn dismiss(Path(id): Path<String>, State(state): State<AppState>) -> Response {
+    let Some(summary) = state.summary(&id) else { return api_error(StatusCode::NOT_FOUND, UNKNOWN_SESSION) };
+    state.send_command(BridgeCommand::Dismiss { id });
+    Json(summary).into_response()
+}
+
 /// Keep the existing limit for images and buffered endpoints. Videos stream directly to disk.
 pub(crate) const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_VIDEO_BYTES: usize = 512 * 1024 * 1024;

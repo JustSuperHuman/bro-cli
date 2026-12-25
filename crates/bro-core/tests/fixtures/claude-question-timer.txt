@@ -1,0 +1,22 @@
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Haiku 5.5 · Claude Ultra
+
+❯ Ask me which colour the button should be.
+
+  Which colour should the button be?
+
+━━━━━━━━━━━━──── 1:28 then Claude goes with its best judgement
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Colour
+
+  Which colour should the button be?
+  ❯ 1. Red
+       Stands out
+    2. Green
+       Calm
+    3. Blue
+       Matches the logo
+    4. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel

@@ -261,6 +261,7 @@ impl Session {
             since: self.summary.attention.as_ref().filter(|a| a.limit.is_some()).and_then(|a| a.since.clone()).or_else(|| Some(iso_now())),
             limit: Some(limit.clone()),
             notice: self.reported_attention.as_ref().and_then(|a| a.notice.clone()),
+            timer: None,
         }).or_else(|| self.reported_attention.clone());
         if let Some(notice) = next.as_mut().and_then(|a| a.notice.as_mut())
             && self.acknowledged_event.as_deref() == Some(notice.event_id.as_str()) {
@@ -500,7 +501,7 @@ mod tests {
     fn a_limit_banner_overrides_busy_and_stale_host_updates_then_clears() {
         let mut session = session(140, 24);
         session.output_filter.osc_agent = Some("claude".into());
-        let busy = crate::insights::Attention { state: crate::insights::AttentionState::Working, reason: None, since: None, limit: None, notice: None };
+        let busy = crate::insights::Attention { state: crate::insights::AttentionState::Working, reason: None, since: None, limit: None, notice: None, timer: None };
         session.set_attention(Some(busy.clone()));
         let text = "\x1b[31m✻ Weekly limit reached · Retrying in 5h (Nov 1, 7pm) · attempt 1/30\x1b[0m\r\nYou've used 99% of your weekly limit\r\n❯\r\n⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt";
         // PTY boundaries may divide an escape sequence or a banner.

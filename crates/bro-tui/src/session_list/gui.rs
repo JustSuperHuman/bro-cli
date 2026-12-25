@@ -4,6 +4,7 @@
 use super::{Entry, Filter, Outcome, SessionList, State, ago, empty_words};
 use crate::app::gui::{Look, project_icon};
 use crate::app::gui::actions::Action;
+use crate::app::gui::asks;
 use crate::app::gui::kit::brand::{self, Mark};
 use crate::app::gui::kit::{Cursor, Style, Ui, radius, size, weight, widgets};
 use crate::launcher::gui as page;
@@ -31,7 +32,7 @@ const PAD: f32 = 24.0;
 const HEAD_H: f32 = 36.0;
 const ROW_H: f32 = 66.0;
 const COLUMNS_H: f32 = 36.0;
-const STATE_W: f32 = 108.0;
+const STATE_W: f32 = 122.0;
 const UPDATED_W: f32 = 72.0;
 const PREVIEW_MIN: f32 = 968.0;
 
@@ -346,10 +347,16 @@ pub(crate) fn row_contents(ui: &mut Ui, rr: Rect, e: &Entry, (agent, project): (
     let status = Rect::new(state_x, mid - 12.0, state_w, 24.0);
     state_mark(ui, Point::new(state_x + 8.0, mid), e.state);
     if state_w == STATE_W {
-        ui.label_in(Rect::new(state_x + 21.0, rr.y, state_w - 22.0, rr.h), e.state.label(),
-            small.weight(weight::SEMIBOLD).color(state_color(ui, e.state)), Align::Left);
+        let st = small.weight(weight::SEMIBOLD).color(state_color(ui, e.state));
+        let label = ui.label_in(Rect::new(state_x + 21.0, rr.y, state_w - 22.0, rr.h), e.state.label(), st, Align::Left);
+        if let Some(timer) = &e.timer {
+            let clock = asks::clock(ui, timer);
+            let w = ui.measure(&clock.text, st);
+            clock.digits(ui, ("list-clock", e.pane), state_x + 21.0 + label.w + 6.0 + w, mid, st.color(clock.ink));
+        }
     } else if ui.hovered(status) {
-        widgets::tooltip(ui, status, e.state.label());
+        let left = e.timer.map(|timer| format!(" · {}", asks::clock(ui, &timer).text)).unwrap_or_default();
+        widgets::tooltip(ui, status, &format!("{}{left}", e.state.label()));
     }
     if age_w > 0.0 {
         ui.label_in(Rect::new(right - age_w, rr.y, age_w, rr.h), &ago(e.updated_secs), small, Align::Right);

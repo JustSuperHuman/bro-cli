@@ -229,6 +229,14 @@ impl Far {
         });
     }
 
+    /// Put away what it asks on that computer too (a Bro from before that is left as it is).
+    pub fn dismiss(&self) {
+        let (on, path) = (self.on.clone(), self.path("dismiss"));
+        std::thread::spawn(move || {
+            let _ = on.link.call("POST", &path, None);
+        });
+    }
+
     /// `tail` of this session's part of the bridge there.
     pub fn path(&self, tail: &str) -> String {
         path(&self.said.id, tail)

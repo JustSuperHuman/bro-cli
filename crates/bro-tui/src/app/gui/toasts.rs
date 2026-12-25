@@ -54,7 +54,7 @@ fn paint(app: &App, ui: &mut Ui, window: Rect) {
     for (i, toast) in app.toasts.items.iter().rev().enumerate() {
         let (icon, c) = match toast.kind {
             Kind::Error => ("\u{F0159}", t.danger),
-            Kind::NeedsYou => ("\u{F009A}", t.danger),
+            Kind::NeedsYou => ("\u{F009A}", t.warn),
             Kind::AgentDone => ("\u{F05E0}", t.good),
             Kind::Usage => ("\u{F029A}", t.inline),
             Kind::Bridge => ("\u{F05A9}", t.shine),

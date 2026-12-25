@@ -19,7 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { blob } from "./bridge";
-import { labels, mood, type Project, type Session } from "./model";
+import { countdown, labels, mood, type Project, type Session, type Timer } from "./model";
 import bro from "../../../bro-tui/assets/bro.png";
 
 const Syntax = lazy(() => import("./Syntax"));
@@ -121,8 +121,25 @@ export function Status({ session: s, full = false }: { session: Session; full?: 
     >
       <Icon />
       {full && labels[state]}
+      {state === "blocked" && s.attention?.timer && <Countdown timer={s.attention.timer} />}
     </span>
   );
+}
+/** A question's clock, turning with the seconds while it runs. */
+export function useClock(timer?: Timer) {
+  const [now, setNow] = useState(Date.now);
+  const closes = timer?.closesAt;
+  useEffect(() => {
+    if (!closes) return;
+    setNow(Date.now());
+    const every = setInterval(() => setNow(Date.now()), 250);
+    return () => clearInterval(every);
+  }, [closes]);
+  return timer && countdown(timer, now);
+}
+function Countdown({ timer }: { timer: Timer }) {
+  const left = useClock(timer)!;
+  return <time className={left.paused ? "paused" : ""}>{left.text}</time>;
 }
 export function IconButton({
   title,

@@ -321,6 +321,11 @@ pub struct Term {
     /// Last complete prompt, kept only when a concurrent output read holds the screen.
     prompt_choice: Option<bro_core::terminal_prompt::Choice>,
     queued_questions: Option<bro_core::terminal_prompt::QueuedQuestions>,
+    /// The clock on the question on screen, with Claude's question timer on.
+    timer: Option<bro_bridge::QuestionTimer>,
+    /// The same clock as the session's mod last told it (each second, while a question is on it): the only word of it
+    /// when the question is taller than the pane.
+    told_timer: Option<(bro_bridge::QuestionTimer, Instant)>,
     /// Keep the native editor visible while its opening keystroke is being rendered.
     opening_questions: Option<(bro_core::terminal_prompt::QueuedQuestions, Instant)>,
     /// The browser page this session's agent handed you (the bridge's pending list, kept by the app).
@@ -443,6 +448,8 @@ impl Term {
             prompt_title: None,
             prompt_choice: None,
             queued_questions: None,
+            timer: None,
+            told_timer: None,
             opening_questions: None,
             browser_handoff: None,
             answered_choice: None,
@@ -1049,7 +1056,8 @@ impl Term {
     /// Observable changes a periodic process poll can discover without new output.
     pub(crate) fn poll_display(&self) -> impl PartialEq + use<> {
         (self.status, self.alive(), self.size, self.title_sent.clone(), self.prompt_title.clone(),
-         self.prompt_choice.clone(), self.queued_questions, self.limit.clone(), self.input.pending())
+         self.prompt_choice.clone(), self.queued_questions, self.limit.clone(), self.input.pending(),
+         self.question_timer().map(|t| t.clock(crate::util::now_ms())))
     }
 
     /// User input received, independently of terminal output and screen redraws.
@@ -1139,6 +1147,18 @@ impl Term {
     /// The question on screen while the agent waits on a prompt.
     pub fn prompt_title(&self) -> Option<&str> {
         self.prompt_title.as_deref()
+    }
+
+    /// How long the question it waits on has left before Claude goes on by itself.
+    pub fn question_timer(&self) -> Option<bro_bridge::QuestionTimer> {
+        // (another computer's Bro says it even while its screen isn't followed here)
+        self.far.as_ref().and_then(|f| f.attention()?.timer).or(self.timer)
+            .or_else(|| self.told_timer.filter(|(_, at)| at.elapsed() < Duration::from_secs(4)).map(|(timer, _)| timer))
+    }
+
+    /// What the session's mod says the clock on its question reads.
+    pub(crate) fn hear_timer(&mut self, timer: Option<bro_bridge::QuestionTimer>) {
+        self.told_timer = timer.map(|timer| (timer, Instant::now()));
     }
 
     /// A browser page this session's agent waits on you for, while it waits (not once you have it).
@@ -1828,7 +1848,9 @@ impl Term {
     /// permission prompt or question when it's waiting on you.
     fn scan(&mut self) {
         let Some(scan) = self.parser.try_lock().map(|mut p| p.scan()) else { return };
-        let screen::Scan { choice, queued, question, blocked, limit, working, codex_working, codex_welcome } = scan;
+        let screen::Scan { choice, queued, question, countdown, blocked, limit, working, codex_working, codex_welcome } = scan;
+        self.timer = countdown.map(|c| bro_bridge::QuestionTimer::read(c, self.timer, crate::util::now_ms()));
+        if !blocked { self.told_timer = None; }
         if self.answered_choice.as_ref().is_some_and(|answered| choice.as_ref().is_none_or(|current| !answered.same_request(current))) {
             self.answered_choice = None;
         }

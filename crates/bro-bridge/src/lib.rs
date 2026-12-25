@@ -106,7 +106,7 @@ mod tests;
 
 pub use auth::is_authorized;
 pub use hosts::LocalHost;
-pub use insights::{AgentFiles, Attention, AttentionState, Recap, RecapSource, SentFile, SessionInsights, TouchKind, TouchedFile};
+pub use insights::{AgentFiles, Attention, AttentionState, QuestionTimer, Recap, RecapSource, SentFile, SessionInsights, TouchKind, TouchedFile};
 pub use model::TerminalProfile;
 pub use orchestrator::{MessageContext, OrchestratorLaunch, OrchestratorUpdate};
 pub use watchdog::{Milestone, MilestoneStatus, ReviewerKind, ReviewerLaunch, RunRecord, Running, WatchdogPlan, WatchdogSnapshot, WatchdogUpdate, WatchdogWake, WatchedSession};
@@ -241,6 +241,8 @@ pub enum BridgeCommand {
         reply: tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
     },
     Seen { id: String, event_id: String },
+    /// Put away what this session asks: it stops saying it needs you until it asks something new.
+    Dismiss { id: String },
     Input {
         id: String,
         data: Vec<u8>,
@@ -249,6 +251,8 @@ pub enum BridgeCommand {
     /// timer (`GET /api/mod/{session}/typed`). An error when bro has no such session.
     TypedAgo {
         id: String,
+        /// what the timer reads, for bro to count along
+        timer: Option<QuestionTimer>,
         reply: tokio::sync::oneshot::Sender<Result<Option<std::time::Duration>, String>>,
     },
     /// Composed input waits until bro has handed the bytes to the session before pacing the next write.
@@ -336,6 +340,7 @@ impl std::fmt::Debug for BridgeCommand {
             Self::CoordinationWake { task_id, revision, seq, project, action } => f.debug_struct("CoordinationWake").field("task_id", task_id).field("revision", revision).field("seq", seq).field("project", project).field("action", action).finish(),
             Self::FocusControls { id, change, .. } => f.debug_struct("FocusControls").field("id", id).field("change", change).finish(),
             Self::Seen { id, event_id } => f.debug_struct("Seen").field("id", id).field("event_id", event_id).finish(),
+            Self::Dismiss { id } => f.debug_struct("Dismiss").field("id", id).finish(),
             Self::Input { id, data } => f
                 .debug_struct("Input")
                 .field("id", id)

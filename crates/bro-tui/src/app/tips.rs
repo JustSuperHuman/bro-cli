@@ -138,6 +138,7 @@ pub(crate) fn list(km: &Keymap, desktop: bool) -> Vec<Tip> {
     add(key(Act::FlipAll), "See what every session is up to", "Every card turns over to show its task, plan, latest update and the files it touched. Press again to flip back.".into());
     add("hold alt".into(), "Show the keys for everything on screen","Each card shows its jump key, and the sidebar labels everything you can reach, right where it sits.".into());
     add(key(Act::Attention), "Jump to whoever needs you", "Goes straight to the next session that's waiting on you. Press it again for the one after that.".into());
+    add(key(Act::Dismiss), "Put away what can wait", "Takes a session off your Needs you list without answering it. It comes back when it asks something new.".into());
     let zoom = say(Act::Zoom);
     add(
         "double-click".into(),

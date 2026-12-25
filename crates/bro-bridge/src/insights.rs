@@ -53,6 +53,62 @@ pub struct Attention {
     /// The latest attention event, independently of whether the agent is still blocked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<AttentionNotice>,
+    /// The clock on the question it waits on, with Claude's question timer on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timer: Option<QuestionTimer>,
+}
+
+/// How long a question waits for you before Claude goes with its best judgement. It names the moment rather than the
+/// seconds left, so it stays the same while it runs and every screen counts it down by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionTimer {
+    /// Seconds the question had.
+    pub total: u32,
+    /// When it closes (epoch ms), while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closes_at: Option<i64>,
+    /// Seconds it stopped at, while you answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at: Option<u32>,
+}
+
+impl QuestionTimer {
+    /// What the screen says now, `prev` what it said last: the seconds on screen are whole and read a moment late,
+    /// so a running clock keeps its closing time unless it's off by more than that.
+    pub fn read(c: bro_core::terminal_prompt::Countdown, prev: Option<Self>, now_ms: i64) -> Self {
+        let total = prev.map(|p| p.total).filter(|t| *t >= c.left).unwrap_or_else(|| c.total());
+        if c.paused {
+            return Self { total, closes_at: None, paused_at: Some(c.left) };
+        }
+        let at = now_ms + i64::from(c.left) * 1000;
+        let kept = prev.and_then(|p| p.closes_at).filter(|was| (at - was).abs() <= 1500);
+        Self { total, closes_at: Some(kept.unwrap_or(at)), paused_at: None }
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused_at.is_some()
+    }
+
+    /// Milliseconds to go.
+    pub fn left_ms(&self, now_ms: i64) -> i64 {
+        match (self.paused_at, self.closes_at) {
+            (Some(left), _) => i64::from(left) * 1000,
+            (None, Some(at)) => (at - now_ms).clamp(0, i64::from(self.total) * 1000),
+            (None, None) => 0,
+        }
+    }
+
+    /// How much of its time is left, 0..1.
+    pub fn fraction(&self, now_ms: i64) -> f32 {
+        (self.left_ms(now_ms) as f32 / (self.total.max(1) as f32 * 1000.0)).clamp(0.0, 1.0)
+    }
+
+    /// What's left as its clock reads: "23s", "1:05" from a minute up.
+    pub fn clock(&self, now_ms: i64) -> String {
+        let left = (self.left_ms(now_ms) + 999) / 1000;
+        if left < 60 { format!("{left}s") } else { format!("{}:{:02}", left / 60, left % 60) }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -363,9 +419,32 @@ mod unit {
     }
 
     #[test]
+    fn a_question_timer_holds_still_while_it_runs_and_stops_where_it_paused() {
+        use bro_core::terminal_prompt::Countdown;
+        let read = |left, paused, filled, prev, now| QuestionTimer::read(Countdown { left, paused, filled }, prev, now);
+        let first = read(88, false, 12, None, 1_000);
+        assert_eq!(first, QuestionTimer { total: 120, closes_at: Some(89_000), paused_at: None });
+        // each second on screen is read a little late, or early: the same clock
+        let next = read(87, false, 12, Some(first), 2_350);
+        assert_eq!(next, first);
+        assert_eq!(read(86, false, 11, Some(next), 2_600), first);
+        assert_eq!((first.clock(1_000), first.clock(29_000), first.clock(29_001), first.clock(200_000)), ("1:28".into(), "1:00".into(), "1:00".into(), "0s".into()));
+        assert!((first.fraction(29_000) - 0.5).abs() < 0.001);
+        // you start answering, then leave it: it goes on from where it stopped
+        let paused = read(74, true, 10, Some(first), 15_000);
+        assert_eq!((paused.paused_at, paused.closes_at, paused.total), (Some(74), None, 120));
+        assert_eq!((paused.clock(15_000), paused.clock(60_000)), ("1:14".into(), "1:14".into()));
+        assert_eq!(read(74, false, 10, Some(paused), 75_000).closes_at, Some(149_000));
+        // the next question has a clock of its own
+        assert_eq!(read(30, false, 16, None, 0).total, 30);
+        assert_eq!(serde_json::to_value(first).unwrap(), json!({ "total": 120, "closesAt": 89_000 }));
+        assert_eq!(serde_json::to_value(paused).unwrap(), json!({ "total": 120, "pausedAt": 74 }));
+    }
+
+    #[test]
     fn wire_shapes_are_camel_case_and_omit_empty_fields() {
         let insights = SessionInsights {
-            attention: Some(Attention { state: AttentionState::Blocked, reason: Some("Bash: npm publish".into()), since: None, limit: None, notice: None }),
+            attention: Some(Attention { state: AttentionState::Blocked, reason: Some("Bash: npm publish".into()), since: None, limit: None, notice: None, timer: None }),
             recap: Some(Recap { text: "Shipped it".into(), at: None, source: RecapSource::LastMessage }),
         };
         let value = serde_json::to_value(&insights).unwrap();

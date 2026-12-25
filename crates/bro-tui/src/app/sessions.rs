@@ -404,14 +404,20 @@ impl App {
             BridgeCommand::Seen { id, event_id } => {
                 if let Some(pane) = self.term_id(&id) { self.acknowledge_session(pane, &event_id); }
             }
+            BridgeCommand::Dismiss { id } => {
+                if let Some(pane) = self.term_id(&id) { self.dismiss(pane); }
+            }
             BridgeCommand::Input { id, data } => {
                 if let Some(t) = self.term_id(&id).and_then(|pid| self.panes.get_mut(&pid)).and_then(|p| p.as_term()) {
                     t.send_remote(&data);
                 }
             }
-            BridgeCommand::TypedAgo { id, reply } => {
-                let ago = self.term_id(&id).and_then(|pid| self.panes.get(&pid)).and_then(|p| p.as_term_ref())
-                    .map(|t| t.typed_ago()).ok_or_else(|| "bro has no such session.".to_string());
+            BridgeCommand::TypedAgo { id, timer, reply } => {
+                let ago = self.term_id(&id).and_then(|pid| self.panes.get_mut(&pid)).and_then(|p| p.as_term())
+                    .map(|t| {
+                        t.hear_timer(timer);
+                        t.typed_ago()
+                    }).ok_or_else(|| "bro has no such session.".to_string());
                 let _ = reply.send(ago);
             }
             BridgeCommand::Write { id, data, reply } => {
@@ -627,6 +633,8 @@ impl App {
                     background: t.background_work(),
                     note: self.notes.get(id).cloned(),
                     waiting_since: self.waiting_since(*id),
+                    timer: t.question_timer(),
+                    put_away: self.put_away(*id),
                     age_secs: t.meta.started.elapsed().as_secs(),
                     seq: self.seqs.get(id).copied().unwrap_or(*id),
                     orchestrator: t.meta.orchestrator,
@@ -1278,8 +1286,10 @@ impl App {
             order.rotate_left(i + 1);
         }
         let pick = |want: &dyn Fn(PaneId) -> bool| order.iter().copied().filter(|id| Some(*id) != cur).find(|id| want(*id));
-        pick(&|id| self.panes.get(&id).and_then(|p| p.activity()) == Some(Activity::Blocked) && self.session_notice(id).is_none_or(|n| n.unread))
+        pick(&|id| self.panes.get(&id).and_then(|p| p.activity()) == Some(Activity::Blocked) && self.needs_you(id) && self.session_notice(id).is_none_or(|n| n.unread))
             .or_else(|| pick(&|id| self.done.contains(&id)))
+            // looked at, and still waiting
+            .or_else(|| pick(&|id| self.needs_you(id)))
     }
 
     /// The JustGains showcase, for screenshots: one tab with a Claude session, the new-session page, profile usage

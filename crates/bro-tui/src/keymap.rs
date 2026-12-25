@@ -52,6 +52,8 @@ pub enum Act {
     /// Back to the sessions you were looking at before these.
     LastTab,
     Attention,
+    /// Put away what the session asks, without answering it.
+    Dismiss,
     ToggleSidebar,
     FocusSidebar,
     Palette,
@@ -150,7 +152,7 @@ impl Act {
     /// Every action, in help order.
     pub fn all() -> Vec<Act> {
         use Act::*;
-        let mut v = vec![NewSession, QuickAgent, NewShell, Reload, ForkConversation, Rename, Close, Attention, CloseProject, Continue, Orchestrator, CreateSlop, SwitchLogin, OpenClipboardFolder, OpenedFile, AgentFiles, Team, Watchdog, NextSession, PrevSession, NextProject, PrevProject];
+        let mut v = vec![NewSession, QuickAgent, NewShell, Reload, ForkConversation, Rename, Close, Attention, Dismiss, CloseProject, Continue, Orchestrator, CreateSlop, SwitchLogin, OpenClipboardFolder, OpenedFile, AgentFiles, Team, Watchdog, NextSession, PrevSession, NextProject, PrevProject];
         v.extend((1..=9).map(Jump));
         v.extend((0..=9).map(ShowTab));
         v.extend([LastTab, NextTab, PrevTab, FocusSidebar, ToggleSidebar]);
@@ -197,6 +199,7 @@ impl Act {
             NextTab => "next_tab".into(),
             PrevTab => "prev_tab".into(),
             Attention => "attention".into(),
+            Dismiss => "dismiss".into(),
             ToggleSidebar => "toggle_sidebar".into(),
             FocusSidebar => "focus_sidebar".into(),
             Palette => "palette".into(),
@@ -292,6 +295,7 @@ impl Act {
             NextTab => "next layout (a session opened in its own tab, with its splits)".into(),
             PrevTab => "previous layout".into(),
             Attention => "jump to the next session that needs you (again: the one after)".into(),
+            Dismiss => "dismiss what this session needs from you, until it asks something new".into(),
             ToggleSidebar => "show / hide the sidebar".into(),
             FocusSidebar => "focus the sidebar (type to filter, arrows to move, enter to open)".into(),
             Palette => "command palette".into(),
@@ -342,7 +346,7 @@ impl Act {
     pub fn group(self) -> Group {
         use Act::*;
         match self {
-            NewSession | QuickAgent | NewShell | Rename | Close | Attention | Continue | Reload | ForkConversation | Orchestrator | CreateSlop | SwitchLogin | CloseProject | OpenClipboardFolder | OpenedFile | AgentFiles | Team | Watchdog => Group::Sessions,
+            NewSession | QuickAgent | NewShell | Rename | Close | Attention | Dismiss | Continue | Reload | ForkConversation | Orchestrator | CreateSlop | SwitchLogin | CloseProject | OpenClipboardFolder | OpenedFile | AgentFiles | Team | Watchdog => Group::Sessions,
             NextSession | PrevSession | NextProject | PrevProject | Jump(_) | ShowTab(_) | LastTab | NextTab | PrevTab | FocusSidebar | ToggleSidebar => Group::Navigate,
             Split | SplitRight | SplitDown | TileAll | Zoom | Grow | Shrink | Flip | FlipAll | Focus | FocusLeft | FocusRight | FocusUp | FocusDown | ResizeLeft | ResizeRight | ResizeUp | ResizeDown => Group::Panes,
             Tasks | Usage | UsageDetails | Stats | Profiles | Proxy | ToggleProxyMode | ToggleTrim | Bridge | SwitchComputer | Computers | Settings | WatchdogPrompt | QuickInstall | Sounds | Quips | Skills | Setup | RefreshUsage | Media | Git => Group::Views,
@@ -381,6 +385,7 @@ impl Act {
             NextProject => vec!["alt+J"],
             PrevProject => vec!["alt+K"],
             Attention => vec!["alt+a"],
+            Dismiss => vec!["alt+A"],
             ShowTab(0) => vec!["alt+0"],
             LastTab => vec!["alt+l"],
             ToggleSidebar => vec!["alt+s"],
@@ -440,6 +445,7 @@ impl Act {
             ShowTab(0) => vec!["0"],
             LastTab => vec!["tab"],
             Attention => vec!["a"],
+            Dismiss => vec!["N"],
             ToggleSidebar => vec!["s"],
             FocusSidebar => vec!["b"],
             Palette => vec![":", "space"],

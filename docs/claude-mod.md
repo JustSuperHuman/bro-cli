@@ -43,6 +43,10 @@ Three parts:
   hooks nothing about your keys, but bro sees every one you send the session (window, focus view, phone):
   once a second the mod asks the bridge `GET /api/mod/<BRO_SESSION_ID>/typed` and gets `{ "idleMs": n }`,
   how long ago you last typed (`null` before you have; bro typing for you, like auto-resume, doesn't count).
+  With the question it says what its clock reads: `?total=30&closesAt=<epoch ms>` while it runs, or
+  `&pausedAt=<seconds left>`. Bro shows the same countdown on the session's tab and header, in Needs you, in the
+  session list, in Focus View and on the web. It also reads the line above the question off the screen, which
+  covers sessions started by an older version.
   Only keys after the question opened count. A bro without the route (404) is asked once, and its
   countdown runs as before. A question closed after you'd started tells Claude so.
 - **apps/**: MCP Apps for bro's focus mode. When a tool answers with a widget (a `ui://` resource), bro

@@ -147,6 +147,7 @@ pub fn draw_panes(app: &mut App, ui: &mut Ui, layout: &Layout, panes: &mut HashM
     app.flips.retain(|id, flip| app.panes.contains_key(id) && (flip.back || flip.turning(now)));
     // the card with the keyboard last, so its edge stays whole where tiles share a line
     let mut ring = None;
+    let mut asking = vec![];
     for b in layout.panes.iter().filter(|b| !b.focused).chain(layout.panes.iter().filter(|b| b.focused)) {
         if !b.card.intersects(&layout.body) { continue; }
         if layout.full_width && b.folded {
@@ -158,8 +159,17 @@ pub fn draw_panes(app: &mut App, ui: &mut Ui, layout: &Layout, panes: &mut HashM
             ring = Some((at, b));
         }
         draw_card(app, ui, layout, b, at, panes, canvas, &pal, focused_window, &mut out, media, apps);
+        // among several, the one that needs you says so round its edge (alone, its header does)
+        let asks = app.asks_aloud(b.id);
+        let since = ui.since_on(("ask-edge", b.id), asks);
+        if asks && layout.panes.len() > 1 {
+            asking.push((at, b.joined.corners(radius::OVERLAY), since, b.focused));
+        }
     }
     draw_focus_ring(app, ui, ring);
+    for (at, corners, since, focused) in asking {
+        super::asks::outline(ui, at, corners, since, focused);
+    }
     // where tiles share a line there's no gutter: the line itself is grabbed to move the edge (the mouse finds the
     // tile edge under it, as in a gutter)
     for b in &layout.panes {
@@ -214,10 +224,13 @@ fn draw_card(app: &mut App, ui: &mut Ui, layout: &Layout, b: &PaneBox, at: Rect,
     let t = ui.t;
     let term = p.as_term_ref();
     let notice = app.session_notice(id);
-    let notice_ink = notice.filter(|n| n.unread).map(|n| match n.kind {
-        bro_bridge::insights::NoticeKind::Input => t.warn,
-        bro_bridge::insights::NoticeKind::Finished => t.good,
-    });
+    // it needs you until you answer or put it away, looked at or not; that it finished shows until you look
+    let asks = app.asks_aloud(id);
+    let notice_ink = if asks {
+        Some((t.warn, if t.light { 0.16 } else { 0.14 }))
+    } else {
+        notice.filter(|n| n.unread && n.kind == bro_bridge::insights::NoticeKind::Finished).map(|_| (t.good, if t.light { 0.045 } else { 0.055 }))
+    };
     let orchestrator = term.is_some_and(|t| t.meta.orchestrator);
     // the project's colour, as the terminal UI's session frame; the orchestrator stands out in gold
     let accent = match term {
@@ -269,8 +282,8 @@ fn draw_card(app: &mut App, ui: &mut Ui, layout: &Layout, b: &PaneBox, at: Rect,
     let header_corners = bro_gfx::Corners { tl: corners.tl, tr: corners.tr, br: 0.0, bl: 0.0 };
     if t.palette.is_some() { ui.glass(header, header_corners, t.role("toolbar", t.surface)); }
     // unread status colours only the title bar; the session's content keeps its own colours
-    if let Some(ink) = notice_ink {
-        let fill = t.surface.mix(ink, if t.light { 0.045 } else { 0.055 });
+    if let Some((ink, share)) = notice_ink {
+        let fill = t.surface.mix(ink, share);
         ui.glass(header, header_corners, fill);
     }
     // the focused card's title bar lifts and settles as focus comes and goes
@@ -497,21 +510,21 @@ fn draw_header_inner(app: &mut App, ui: &mut Ui, b: &PaneBox, r: Rect, accent: C
         }
         // status: the indicator alone (spinner, alert); the header never says "done" (the sidebar and the tabs do).
         // In focus mode it says what the agent is doing in words, since the terminal that shows it is out of sight.
-        if let Some(notice) = app.session_notice(id).filter(|n| n.unread) {
-            let (label, glyph, ink) = match notice.kind {
-                bro_bridge::insights::NoticeKind::Input => (if term.limit_warning().is_some() { "Paused" } else { "Needs input" }, "\u{F0026}", t.warn),
-                bro_bridge::insights::NoticeKind::Finished => ("Finished", "\u{F012C}", t.good),
-            };
-            let text = ui.line(label, Style::new(size::SMALL, weight::MEDIUM, ink), Some((r.w * 0.32).max(60.0)));
+        if app.needs_you(id) {
+            let what = super::focus::ask_label(term);
+            let short = if term.limit_warning().is_some() { "Paused" } else { "Needs you" };
+            right -= super::asks::badge(app, ui, id, &[&what, short], right, mid, (r.w * 0.46).max(72.0)) + 10.0;
+        } else if app.session_notice(id).is_some_and(|n| n.unread && n.kind == bro_bridge::insights::NoticeKind::Finished) {
+            let text = ui.line("Finished", Style::new(size::SMALL, weight::MEDIUM, t.good), Some((r.w * 0.32).max(60.0)));
             ui.draw(&text, Point::new(right - text.w, mid - text.h / 2.0));
-            ui.icon(Rect::new(right - text.w - 22.0, mid - 8.0, 16.0, 16.0), glyph, 14.0, ink);
+            ui.icon(Rect::new(right - text.w - 22.0, mid - 8.0, 16.0, 16.0), "\u{F012C}", 14.0, t.good);
             right -= text.w + 34.0;
         } else if app.focus_view(id) {
             let room = (r.w * 0.36).clamp(120.0, 340.0);
             if let Some(w) = super::focus::header_status(app, ui, id, view, Point::new(right - 4.0, mid), room) {
                 right -= w + 14.0;
             }
-        } else if let Some(w) = status_pill(ui, Point::new(right, mid), p.activity(), false, false) {
+        } else if let Some(w) = status_pill(ui, Point::new(right, mid), p.activity().filter(|_| !app.put_away(id)), false, false) {
             right -= w + 6.0;
         }
         // (Git here is about this computer's folders)
@@ -681,7 +694,7 @@ fn subtitle(app: &App, id: PaneId, zoomed: bool) -> Option<String> {
 pub fn status_pill(ui: &mut Ui, right_mid: Point, activity: Option<Activity>, done: bool, label: bool) -> Option<f32> {
     let t = ui.t;
     let (word, c) = match activity? {
-        Activity::Blocked => ("needs you", t.danger),
+        Activity::Blocked => ("needs you", t.warn),
         Activity::Working => ("working", t.accent),
         Activity::Idle if done => ("done", t.good),
         Activity::Idle => return None,
@@ -711,7 +724,7 @@ pub fn status_dot(ui: &mut Ui, at: Point, activity: Option<Activity>, done: bool
         Some(Activity::Blocked) => {
             ui.ticking = true;
             let k = 0.7 + 0.3 * ((ui.time * 4.0).sin() as f32 * 0.5 + 0.5);
-            ui.icon(r, "\u{F0028}", 13.0, t.danger.fade(k));
+            ui.icon(r, "\u{F0028}", 13.0, t.warn.fade(k));
         }
         Some(Activity::Idle) if done => ui.icon(r, "\u{F012C}", 13.0, t.good),
         _ => {}

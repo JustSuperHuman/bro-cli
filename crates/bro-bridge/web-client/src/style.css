@@ -28,6 +28,7 @@
   --blue: #94bafa;
   --green: #88d7ac;
   --red: #ff9689;
+  --amber: #ffb963;
   --code: #101217;
   --shadow: 0 16px 64px #0005, 0 3px 10px #0002;
   --mono: "JetBrains Mono Variable", Consolas, monospace;
@@ -55,6 +56,7 @@
   --blue: #2b60ad;
   --green: #146743;
   --red: #b6332c;
+  --amber: #925400;
   --code: #f2f4f7;
   --shadow: 0 12px 50px #1c273622, 0 3px 10px #1c27360d;
 }
@@ -166,10 +168,12 @@ button.secondary,
 }
 button.danger,
 .danger,
-.blocked,
 .failed,
 .error {
   color: var(--red);
+}
+.blocked {
+  color: var(--amber);
 }
 button.solid.danger {
   background: #c73c36;

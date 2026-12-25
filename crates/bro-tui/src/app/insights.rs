@@ -266,7 +266,7 @@ impl View {
             recap::Source::LastMessage => RecapSource::LastMessage,
         };
         SessionInsights {
-            attention: Some(Attention { state: self.state, reason: self.reason.clone(), since: iso_wall(since), limit: self.limit.clone(), notice: None }),
+            attention: Some(Attention { state: self.state, reason: self.reason.clone(), since: iso_wall(since), limit: self.limit.clone(), notice: None, timer: None }),
             recap: self.recap.as_ref().map(|r| bro_bridge::Recap { text: r.text.clone(), at: iso(r.at_ms), source: source(r.source) }),
         }
     }
@@ -303,6 +303,11 @@ impl App {
         track.since_wall.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
     }
 
+    /// The latest thing session `id` had to say to you, by the name its receipt goes by.
+    pub(super) fn notice_event(&self, id: PaneId) -> Option<String> {
+        self.tracks.get(&id)?.notice.as_ref().map(|n| n.event_id.clone())
+    }
+
     pub(crate) fn acknowledge_session(&mut self, id: PaneId, event: &str) {
         if let Some(track) = self.tracks.get_mut(&id)
             && let Some(notice) = track.notice.as_mut().filter(|n| n.event_id == event) {
@@ -335,11 +340,14 @@ impl App {
         let announced = self.svc.bridge_announcements();
         let ids: Vec<PaneId> = self.panes.keys().copied().collect();
         let mut start: Option<(RecapJob, Insights)> = None;
+        let mut dismissals = false;
         for id in ids {
             let Some(p) = self.panes.get(&id) else { continue };
             let Some(t) = p.as_term_ref() else { continue };
-            let Some(state) = attention_state(p.activity(), self.done.contains(&id)).filter(|_| t.meta.harness.is_some()) else {
+            let activity = p.activity();
+            let Some(state) = attention_state(activity, self.done.contains(&id)).filter(|_| t.meta.harness.is_some()) else {
                 self.notes.remove(&id);
+                dismissals |= Self::follow_screen(&mut self.dismissed, id, t, activity);
                 continue;
             };
             let snap = t.insights();
@@ -351,6 +359,12 @@ impl App {
             let seen = focused == Some(id);
             let track = self.tracks.entry(id).or_insert_with(|| Track { notice: None, wait_key: None, finished_key: None, state, since: now, since_wall: SystemTime::now(), last_seen: None, sent: None, files_sent: None, announced, recap_tried: None });
             let facts = snap.as_ref().and_then(|s| s.facts.as_deref());
+            let ask = super::asks::Ask::of(t, &view, facts);
+            let asks = ask.is_some();
+            dismissals |= self.dismissed.follow(id, &t.meta.sid, ask, state == AttentionState::Working);
+            // put away, it asks nothing of you on your other screens either
+            let away = asks && self.dismissed.holds(id);
+            let timer = t.question_timer().filter(|_| state == AttentionState::Blocked && !away);
             let finish = ProgressKey { facts: facts.and_then(finished_key), input: t.input_revision() };
             if let Some(old) = track.finished_key.as_mut()
                 && old.input == finish.input && old.facts.is_none() {
@@ -406,12 +420,19 @@ impl App {
             // the bridge: attention + recap, then the file lists when the facts moved
             let mut hash = DefaultHasher::new();
             view.fingerprint(track.since_wall).hash(&mut hash);
+            (away, timer).hash(&mut hash);
             track.notice.hash(&mut hash);
             let print = hash.finish();
             if track.sent != Some(print) {
                 track.sent = Some(print);
                 let mut insights = view.insights(track.since_wall);
-                if let Some(attention) = &mut insights.attention { attention.notice = track.notice.clone().filter(|_| state != AttentionState::Working); }
+                if let Some(attention) = &mut insights.attention {
+                    attention.notice = track.notice.clone().filter(|_| state != AttentionState::Working);
+                    attention.timer = timer;
+                    if away {
+                        (attention.state, attention.reason, attention.limit) = (AttentionState::Idle, None, None);
+                    }
+                }
                 self.svc.bridge_set_insights(&t.meta.sid, insights);
             }
             if let Some(s) = &snap {
@@ -437,6 +458,10 @@ impl App {
                 track.recap_tried = Some(track.since);
                 start = Some((job, handle.clone()));
             }
+        }
+        self.forget_dismissed();
+        if dismissals {
+            self.keep_dismissed();
         }
         self.tracks.retain(|id, _| self.panes.contains_key(id));
         self.notes.retain(|id, _| self.panes.contains_key(id));

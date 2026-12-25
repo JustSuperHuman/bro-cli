@@ -64,6 +64,10 @@ pub struct LiveInfo {
     pub note: Option<String>,
     /// when it started waiting on you (unix seconds), while it does
     pub waiting_since: Option<u64>,
+    /// how long its question waits before Claude goes on by itself, with the question timer on
+    pub timer: Option<bro_bridge::QuestionTimer>,
+    /// you put away what it asks: it waits on, but it no longer says it needs you
+    pub put_away: bool,
     /// seconds since launch
     pub age_secs: u64,
     /// launch order (smaller = earlier)
@@ -123,9 +127,9 @@ fn split(gs: Vec<Group<'_>>) -> (Vec<Group<'_>>, Vec<Group<'_>>) {
     (running, idle)
 }
 
-/// The session waits on you: a permission to give, a question its turn ended on.
+/// The session waits on you: a permission to give, a question its turn ended on, unless you put that away.
 pub fn needs_you(l: &LiveInfo) -> bool {
-    l.activity == Some(Activity::Blocked) || l.note.as_deref().is_some_and(|n| n.starts_with('⏸'))
+    !l.put_away && (l.activity == Some(Activity::Blocked) || l.note.as_deref().is_some_and(|n| n.starts_with('⏸')))
 }
 
 /// What a session's tab calls it: the orchestrator; your name for it or its agent's title; else its login ·
@@ -250,7 +254,7 @@ pub fn project_tabs(live: &[LiveInfo], open: &[OpenInfo], hidden: &[PaneId]) -> 
                 live: count(&|l| !hidden.contains(&l.pane)),
                 hidden: count(&|l| hidden.contains(&l.pane)),
                 working: count(&|l| l.activity == Some(Activity::Working)),
-                blocked: count(&|l| l.activity == Some(Activity::Blocked)),
+                blocked: count(&|l| l.activity == Some(Activity::Blocked) && !l.put_away),
                 done: count(&|l| l.done && l.activity != Some(Activity::Blocked)),
                 key: g.key,
                 name: g.name,
@@ -300,7 +304,7 @@ pub fn build(live: &[LiveInfo], past: &[PastInfo], open: &[OpenInfo], st: &SideS
         if !q.is_empty() && live_rows.is_empty() && !project_hit {
             continue;
         }
-        let attention = g.live.iter().any(|l| l.activity == Some(Activity::Blocked) || l.done);
+        let attention = g.live.iter().any(|l| l.activity == Some(Activity::Blocked) && !l.put_away || l.done);
         rows.push(Row::Project { key: g.key.clone(), name: g.name.clone(), root: g.root.clone(), live: g.live.len(), attention, last_age: g.last_age });
         for l in live_rows {
             rows.push(Row::Live { info: l.clone(), n: numbering.get(&l.pane).copied().filter(|n| *n <= 9) });
@@ -322,7 +326,7 @@ fn compact(live: &[LiveInfo], past: &[PastInfo], open: &[OpenInfo], q: &str, num
         idle.clear();
     }
     for g in running.into_iter().chain(idle) {
-        let attention = g.live.iter().any(|l| l.activity == Some(Activity::Blocked) || l.done);
+        let attention = g.live.iter().any(|l| l.activity == Some(Activity::Blocked) && !l.put_away || l.done);
         rows.push(Row::Project { key: g.key, name: g.name, root: g.root, live: g.live.len(), attention, last_age: g.last_age });
     }
     rows
@@ -347,6 +351,8 @@ mod tests {
             background: (0, 0),
             note: None,
             waiting_since: None,
+            timer: None,
+            put_away: false,
             age_secs: 60,
             seq,
             orchestrator: false,

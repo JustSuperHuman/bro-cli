@@ -372,8 +372,8 @@ pub(super) fn draw_tally(ui: &mut Ui, x: f32, mid: f32, id: &str, tally: Tally) 
         if pop != 1.0 {
             ui.anim.moving = true;
         }
-        ui.icon(Rect::new(mx, mid - 7.0, 14.0, 14.0), "\u{F0028}", size::SMALL * pop.max(0.01), t.danger);
-        roll(ui, "asks", mx + 15.0, tally.asks, cs.color(t.danger));
+        ui.icon(Rect::new(mx, mid - 7.0, 14.0, 14.0), "\u{F0028}", size::SMALL * pop.max(0.01), t.warn);
+        roll(ui, "asks", mx + 15.0, tally.asks, cs.color(t.warn));
         mx += 26.0;
     }
     if tally.done > 0 {
@@ -493,6 +493,11 @@ pub fn draw(app: &mut App, ui: &mut Ui, r: Rect, window_h: f32, icons: &mut supe
         let kb = picked == Some(e.tab);
         let chip = Rect::new(tr.x, tr.y + 4.0, tr.w, tr.h - 8.0);
         let tab_id = format!("{:?}", e.tab);
+        // the session that needs you: its tab warms up, so its name is the one you find
+        let aloud = e.asks && e.pane.is_none_or(|id| app.asks_aloud(id));
+        if aloud {
+            ui.round(chip, radius::OVERLAY - 2.0, t.warn.with_alpha(if t.light { 0.16 } else { 0.13 }));
+        }
         // the keys' pick: keyboard focus, a full outline
         if kb {
             ui.outline(Rect::new(chip.x + 1.0, chip.y + 1.0, chip.w - 2.0, chip.h - 2.0), radius::CONTROL + 2.0, 1.0, t.accent);
@@ -506,7 +511,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, r: Rect, window_h: f32, icons: &mut supe
         let mut cx = tr.x + 12.0;
         // a tab's ink warms up as it becomes the one showing, and cools as it stops; a session on screen (a tile in
         // the grid) reads brighter than one that isn't, a minimized one fainter
-        let want = if on || kb { 1.0 } else { 0.0 };
+        let want = if on || kb || aloud { 1.0 } else { 0.0 };
         let lit = ui.spring(("strip-lit", &tab_id), want, Spring::GLIDE, want).clamp(0.0, 1.0);
         let seen = e.pane.is_some_and(|id| on_screen.contains(&id));
         let quiet = t.text.mix(t.muted, if seen { 0.12 } else { 0.32 }).mix(t.text, lit);
@@ -544,11 +549,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, r: Rect, window_h: f32, icons: &mut supe
             // an ask arriving pops in
             let alerted = ui.since_on(("strip-alert", &tab_id), e.asks);
             if e.asks {
-                let pop = alerted.map_or(1.0, |s| if s > 1.0 { 1.0 } else { Spring::POP.step(s) });
-                if pop != 1.0 {
-                    ui.anim.moving = true;
-                }
-                ui.icon(Rect::new(sc.x - 8.0, mid - 8.0, 16.0, 16.0), "\u{F0028}", 13.0 * pop.max(0.01), t.danger);
+                super::asks::mark(ui, sc, 13.0, e.pane.and_then(|id| app.question_timer(id)).as_ref(), alerted);
             } else if e.working {
                 ui.spinner(sc, 4.2, 1.5, t.accent);
             } else if e.done {
@@ -634,7 +635,7 @@ fn arrow(ui: &mut Ui, fr: Rect, forward: bool, n: usize, wants: bool, hit: Optio
         fx += 14.0;
     }
     if wants {
-        ui.icon(Rect::new(fx, fr.y, 14.0, fr.h), "\u{F0028}", size::CAPTION, t.danger);
+        ui.icon(Rect::new(fx, fr.y, 14.0, fr.h), "\u{F0028}", size::CAPTION, t.warn);
     }
     if let Some(h) = hit {
         ui.hit(fr, Action::Side(SideHit::Strip(h)));

@@ -11,6 +11,7 @@ use crate::app::gui::layout::{flow_begin, key_of};
 use crate::app::App;
 use crate::app::SideHit;
 use crate::app::gui::actions::Action;
+use crate::app::gui::asks;
 use crate::app::gui::chrome::session_mark;
 use crate::app::gui::icons::{Icons, Look, Tone};
 use crate::app::gui::kit::{Cursor, Style, Ui, radius, size, weight, widgets};
@@ -34,6 +35,8 @@ const ASK_PAD: f32 = 10.0;
 const KIND: f32 = 28.0;
 /// The ask's text starts here, from the card's left.
 const ASK_TEXT: f32 = ASK_PAD + KIND + 10.0;
+/// The line its session's name stands on.
+const ASK_NAME: f32 = 20.0;
 /// Between what needs you and the projects.
 const SECTION_GAP: f32 = 16.0;
 /// Recent's heading, and how many of its projects' icons it shows while folded.
@@ -97,25 +100,17 @@ fn since(at: u64) -> String {
     format!("{:02}:{:02}", s / 3600, (s % 3600) / 60)
 }
 
-/// The session's own name, when it has one worth reading (an agent's title or yours, not its login and model).
-fn session_name(info: &LiveInfo) -> Option<String> {
-    if info.orchestrator {
-        return Some("Orchestrator".into());
-    }
-    info.name.clone().filter(|n| !n.trim().is_empty())
+/// What it asks, laid out in `w`: two lines at most.
+fn ask_words(ui: &mut Ui, text: &str, w: f32) -> crate::app::gui::kit::TextBox {
+    let ink = ui.t.text.mix(ui.t.muted, 0.45);
+    ui.rich(&[(text.to_string(), Style::new(size::SMALL, weight::REGULAR, ink))], size::SMALL, Some(w.max(10.0)), true, Some(2))
 }
 
-/// The ask's title, laid out in `w`: two lines at most.
-fn ask_title(ui: &mut Ui, text: &str, w: f32) -> crate::app::gui::kit::TextBox {
-    let t = ui.t;
-    ui.rich(&[(text.to_string(), Style::new(size::BODY, weight::MEDIUM, t.text))], size::BODY, Some(w.max(10.0)), true, Some(2))
-}
-
-/// An ask's height in a card `w` wide.
+/// An ask's height in a card `w` wide: the session's name, what it asks, its project.
 fn ask_height(ui: &mut Ui, info: &LiveInfo, w: f32) -> f32 {
     let (_, text) = ask_parts(info);
-    let title = ask_title(ui, &text, w - ASK_TEXT - ASK_PAD);
-    ASK_PAD + (title.h + 2.0 + 17.0).max(KIND) + ASK_PAD
+    let words = ask_words(ui, &text, w - ASK_TEXT - ASK_PAD);
+    ASK_PAD + ASK_NAME + words.h + 4.0 + 17.0 + ASK_PAD
 }
 
 /// The first letter or digit of a project's name, for its tile.
@@ -370,7 +365,7 @@ pub(super) fn draw_list(app: &mut App, ui: &mut Ui, list: Rect, s: &mut SideStat
             ui.clip(opened, 0.0);
         }
         match item {
-            Item::Head { label, count, plus } => head(ui, r, label, *count, *plus),
+            Item::Head { label, count, plus } => head(ui, r, label, *count, *plus, !*plus && *count > 1),
             Item::Note(text) => {
                 let p = ui.para(text, Style::new(size::SMALL, weight::REGULAR, t.faint), r.w - 16.0, Some(3));
                 ui.draw(&p, Point::new(r.x + 8.0, r.y + 4.0));
@@ -409,8 +404,9 @@ pub(super) fn draw_list(app: &mut App, ui: &mut Ui, list: Rect, s: &mut SideStat
     }
 }
 
-/// A section's heading: its name, how many, and for the projects a + that opens one.
-fn head(ui: &mut Ui, r: Rect, label: &str, count: usize, plus: bool) {
+/// A section's heading: its name, how many, for the projects a + that opens one and (`clears`) for several asks a way
+/// to put them all away.
+fn head(ui: &mut Ui, r: Rect, label: &str, count: usize, plus: bool, clears: bool) {
     let t = ui.t;
     let st = Style::new(size::SMALL, weight::SEMIBOLD, t.text.mix(t.muted, 0.35));
     let b = ui.line(label, st, None);
@@ -418,6 +414,15 @@ fn head(ui: &mut Ui, r: Rect, label: &str, count: usize, plus: bool) {
     ui.draw(&b, Point::new(r.x + 6.0, base));
     if count > 0 {
         ui.label(Point::new(r.x + 6.0 + b.w + 6.0, base), &count.to_string(), Style::new(size::SMALL, weight::MEDIUM, t.faint));
+    }
+    if clears {
+        let st = Style::new(size::CAPTION, weight::MEDIUM, t.muted);
+        let w = ui.measure("Dismiss all", st) + 12.0;
+        let br = Rect::new(r.right() - w, r.y + 4.0, w, 22.0);
+        let hot = ui.hover_amount("side-dismiss-all", br);
+        ui.round(br, radius::CONTROL, t.text.with_alpha(0.07 * hot));
+        ui.label_in(br, "Dismiss all", st.color(t.muted.mix(t.text, hot)), Align::Center);
+        ui.hit(br, Action::Side(SideHit::DismissAll));
     }
     if plus {
         let pr = Rect::new(r.right() - 26.0, r.y + 3.0, 24.0, 24.0);
@@ -467,8 +472,9 @@ fn draw_recent(app: &App, ui: &mut Ui, r: Rect, idle: &[OpenInfo], open: bool, i
     }
 }
 
-/// One thing that needs you, in the card: the kind's tile, what it asks (two lines at most), then its project (its
-/// icon, `look`; the orchestrator's mark for the one over every project), the session and since when.
+/// One session that needs you, in the card: the name its tab goes by, first, then what it asks (two lines at most),
+/// its project (its icon, `look`; the orchestrator's mark for the one over every project) and since when. A question
+/// on the clock counts down at its right, the time left round its tile. The × puts it away.
 #[allow(clippy::too_many_arguments)]
 fn draw_ask(app: &App, ui: &mut Ui, r: Rect, i: usize, info: &LiveInfo, selected: bool, (first, last): (bool, bool), look: Option<Look>) {
     let t = ui.t;
@@ -486,17 +492,37 @@ fn draw_ask(app: &App, ui: &mut Ui, r: Rect, i: usize, info: &LiveInfo, selected
     }
     ui.hit(r, Action::Side(SideHit::Row(i)));
     let (glyph, text) = ask_parts(info);
-    // its kind, on a warm tile
+    let mid = r.y + ASK_PAD + ASK_NAME / 2.0 - 1.0;
+    let close = Rect::new(r.right() - ASK_PAD - 18.0, mid - 11.0, 22.0, 22.0);
+    let clock = info.timer.map(|timer| asks::clock(ui, &timer));
+    // its kind, on a warm tile; on the clock, a dial
     let tile = Rect::new(r.x + ASK_PAD, r.y + ASK_PAD, KIND, KIND);
-    ui.round(tile, 7.0, t.warn.with_alpha(if t.light { 0.12 } else { 0.16 }));
-    ui.icon(tile, glyph, 15.0, t.warn);
-    // what it asks
+    let warm = t.warn.with_alpha(if t.light { 0.12 } else { 0.16 });
+    match &clock {
+        Some(clock) => {
+            ui.circle(tile.center(), KIND / 2.0 - 4.0, warm);
+            asks::ring(ui, tile.center(), KIND / 2.0 - 1.0, 24, 1.05, clock);
+            ui.icon(tile, glyph, 13.0, if clock.paused { t.muted } else { clock.ink });
+        }
+        None => {
+            ui.round(tile, 7.0, warm);
+            ui.icon(tile, glyph, 15.0, t.warn);
+        }
+    }
+    // whose it is: the name on its tab
     let tx = r.x + ASK_TEXT;
-    let title = ask_title(ui, &text, r.right() - ASK_PAD - tx);
-    let ty = r.y + ASK_PAD - 1.0;
-    ui.draw(&title, Point::new(tx, ty));
+    let mut right = close.x - 4.0;
+    if let Some(clock) = &clock {
+        let st = Style::new(size::SMALL, weight::SEMIBOLD, clock.ink);
+        right -= clock.digits(ui, ("side-ask-clock", info.pane), right, mid, st) + 8.0;
+    }
+    ui.label_in(Rect::new(tx, mid - ASK_NAME / 2.0, (right - tx).max(10.0), ASK_NAME), &crate::sidebar::session_label(info), Style::new(size::BODY, weight::SEMIBOLD, t.text), Align::Left);
+    // what it asks
+    let words = ask_words(ui, &text, r.right() - ASK_PAD - tx);
+    let wy = r.y + ASK_PAD + ASK_NAME;
+    ui.draw(&words, Point::new(tx, wy));
     // its project's icon, then where and since when
-    let sy = ty + title.h + 2.0;
+    let sy = wy + words.h + 4.0;
     match look {
         Some(look) => project_icon(ui, Rect::new(tx, sy + 2.0, 13.0, 13.0), &info.project_name, t.project(&info.project_key, &app.theme), look),
         None => ui.mark(session_mark(app, info.pane, t), Rect::new(tx - 1.0, sy, 15.0, 17.0), 12.0, None),
@@ -505,12 +531,11 @@ fn draw_ask(app: &App, ui: &mut Ui, r: Rect, i: usize, info: &LiveInfo, selected
     if look.is_some() {
         parts.push(info.project_name.clone());
     }
-    parts.extend(session_name(info));
     if let Some(at) = info.waiting_since {
         parts.push(since(at));
     }
-    let sub = parts.join(" · ");
-    ui.label_in(Rect::new(tx + 17.0, sy, r.right() - ASK_PAD - tx - 17.0, 17.0), &sub, Style::new(size::SMALL, weight::REGULAR, t.muted), Align::Left);
+    ui.label_in(Rect::new(tx + 17.0, sy, r.right() - ASK_PAD - tx - 17.0, 17.0), &parts.join(" · "), Style::new(size::CAPTION, weight::MEDIUM, t.muted), Align::Left);
+    asks::dismiss_button(app, ui, ("side-ask-close", info.pane), close, t.muted.mix(t.text, hot * 0.5), Action::Side(SideHit::Dismiss(info.pane)));
 }
 
 /// A project's row as drawn.
@@ -652,6 +677,8 @@ mod tests {
             background: (0, 0),
             note: note.map(str::to_string),
             waiting_since: None,
+            timer: None,
+            put_away: false,
             age_secs: 0,
             seq: 1,
             orchestrator: false,

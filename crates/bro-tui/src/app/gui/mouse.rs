@@ -380,7 +380,8 @@ fn side_click(g: &mut Gui, hit: SideHit, cb: CButton, m: KeyModifiers) {
             SideHit::Strip(h) => app.strip_click(h, true),
             SideHit::Row(i) => {
                 if let Some(crate::sidebar::Row::Live { info, .. }) = app.rows().get(i) {
-                    app.ask_close(info.pane);
+                    // (the compact list has a session only for what it asks)
+                    if app.side.compact { app.dismiss(info.pane) } else { app.ask_close(info.pane) }
                 }
             }
             _ => {}
@@ -406,6 +407,8 @@ fn side_click(g: &mut Gui, hit: SideHit, cb: CButton, m: KeyModifiers) {
         }
         SideHit::Row(i) => app.activate_row(i),
         SideHit::Close(id) => app.ask_close(id),
+        SideHit::Dismiss(id) => app.dismiss(id),
+        SideHit::DismissAll => app.dismiss_all(),
         SideHit::Team(id) => app.show_team(Some(id)),
         SideHit::CloseProject(root, live) => app.close_project(root, live),
         SideHit::Fable => app.show_fable = !app.show_fable,
@@ -460,6 +463,7 @@ fn pane_press(g: &mut Gui, id: PaneId, act: PaneAct, p: Point, cb: CButton, m: K
     match act {
         PaneAct::Close if cb == CButton::Left => g.app.ask_close(id),
         PaneAct::Minimize if cb == CButton::Left => g.app.minimize_pane(id),
+        PaneAct::Dismiss if cb == CButton::Left => g.app.dismiss(id),
         PaneAct::Header => {
             if cb == CButton::Middle {
                 g.app.ask_close(id);

@@ -3,7 +3,7 @@
 
 use super::{Cb, prompt_question};
 use bro_core::sessions::limits::UsageLimit;
-use bro_core::terminal_prompt::{self, Choice, QueuedQuestions};
+use bro_core::terminal_prompt::{self, Choice, Countdown, QueuedQuestions};
 use std::sync::{Arc, OnceLock};
 
 /// All writes and resizes go through here, including resizes from the session
@@ -103,6 +103,8 @@ pub(super) struct Scan {
     pub queued: Option<QueuedQuestions>,
     pub blocked: bool,
     pub question: Option<String>,
+    /// the clock on the question, with Claude's question timer on
+    pub countdown: Option<Countdown>,
     pub limit: Option<UsageLimit>,
     pub working: bool,
     pub codex_working: bool,
@@ -119,6 +121,7 @@ impl Scan {
         let question = choice.as_ref().map(|c| c.question.clone()).or_else(|| prompt_question(&tail));
         Self {
             question,
+            countdown: blocked.then(|| terminal_prompt::countdown(&live.rows)).flatten(),
             choice,
             queued,
             blocked,

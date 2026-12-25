@@ -263,6 +263,8 @@ impl App {
                             self.activate_row(i);
                         }
                         SideHit::Close(id) => self.ask_close(id),
+                        SideHit::Dismiss(id) => self.dismiss(id),
+                        SideHit::DismissAll => self.dismiss_all(),
                         SideHit::Team(id) => self.show_team(Some(id)),
                         SideHit::CloseProject(root, live) => self.close_project(root, live),
                         SideHit::Fable => self.show_fable = !self.show_fable,
@@ -297,7 +299,8 @@ impl App {
                 MouseEventKind::Down(MouseButton::Middle) => {
                     if let SideHit::Row(i) = hit
                         && let Some(crate::sidebar::Row::Live { info, .. }) = self.rows().get(i) {
-                            self.ask_close(info.pane);
+                            // (the compact list has a session only for what it asks)
+                            if self.side.compact { self.dismiss(info.pane) } else { self.ask_close(info.pane) }
                         }
                 }
                 _ => {}
@@ -555,7 +558,7 @@ impl App {
                 false
             }
             SideHit::Scope(_) | SideHit::Strip(super::project_tabs::StripHit::Grid | super::project_tabs::StripHit::Session(_)) => false,
-            SideHit::Fable | SideHit::UsageToggle | SideHit::Minimized | SideHit::Recent | SideHit::Strip(super::project_tabs::StripHit::Minimized | super::project_tabs::StripHit::Scroll(_)) => false,
+            SideHit::Fable | SideHit::UsageToggle | SideHit::Minimized | SideHit::Recent | SideHit::Dismiss(_) | SideHit::DismissAll | SideHit::Strip(super::project_tabs::StripHit::Minimized | super::project_tabs::StripHit::Scroll(_)) => false,
             _ => {
                 self.overlay = Overlay::None;
                 false

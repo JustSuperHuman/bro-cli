@@ -118,6 +118,7 @@ impl App {
             project_name: l.project_name.clone(),
             who: t.meta.label.clone(),
             state,
+            timer: l.timer.filter(|_| asks),
             summary,
             prompt,
             branch: facts.and_then(|f| f.branch.clone()).filter(|b| !b.trim().is_empty()),
@@ -242,6 +243,8 @@ impl App {
                 | SideHit::UsageToggle
                 | SideHit::Recent
                 | SideHit::Minimized
+                | SideHit::Dismiss(_)
+                | SideHit::DismissAll
                 | SideHit::Strip(super::project_tabs::StripHit::Minimized | super::project_tabs::StripHit::Scroll(_))
         );
         if !stays {

@@ -62,15 +62,17 @@ function dialog(on: On, clock: ReturnType<typeof mock.clock>, ms = 600_000) {
 /**
  * bro's bridge, saying how long ago the person last typed into the session
  * (`typedAt`, the clock's time, or null before they have). `canSay` false is a
- * bro from before it could.
+ * bro from before it could. `told` is what the last question said of its clock.
  */
 function bridge(on: On, clock: ReturnType<typeof mock.clock>) {
-  const bro = { typedAt: null as number | null, asked: 0, canSay: true }
+  const bro = { typedAt: null as number | null, asked: 0, canSay: true, told: '' }
   on('http.fetch', (_, e) => {
-    if (e.url !== TYPED) {
+    const [path, query = ''] = e.url.split('?')
+    if (path !== TYPED) {
       return { deny: 'connection refused' }
     }
     bro.asked += 1
+    bro.told = query
     const idleMs = bro.typedAt === null ? null : clock.now() - bro.typedAt
     const [status, body] = bro.canSay ? [200, { idleMs }] : [404, { message: 'not here' }]
     return { value: { status, ok: status < 300, headers: {}, text: JSON.stringify(body) } }
@@ -177,6 +179,8 @@ test('starting to answer stops the countdown; left a minute, it runs on from whe
   await clock.settle()
   await clock.advance(10_000)
   expect(await line(ids[0])).toMatch(/20s then Claude goes with its best judgement/)
+  // bro counts along: it's told when the question closes
+  expect(bro.told).toBe('total=30&closesAt=30000')
 
   // a key at 10s: the next look hears it, and the countdown stops at 19s
   bro.typedAt = 10_000
@@ -189,9 +193,12 @@ test('starting to answer stops the countdown; left a minute, it runs on from whe
   // a minute after the key it runs again, 19 seconds to go, the ticks timed to the new close
   await clock.advance(39_000)
   expect(await line(ids[0])).toMatch(/19s paused/)
+  expect(bro.told).toBe('total=30&pausedAt=19')
   await clock.advance(1_000)
   expect(await line(ids[0])).toMatch(/19s then Claude/)
-  await clock.advance(2_000)
+  await clock.advance(1_000)
+  expect(bro.told).toBe('total=30&closesAt=89000')
+  await clock.advance(1_000)
   expect(players[0]?.argv).toEqual([BIN, 'hook', 'sound', 'ticks', '89000', '15'])
 
   await clock.advance(17_000)

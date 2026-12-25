@@ -19,7 +19,7 @@ On the host itself, local access still opens automatically. To pair another devi
 
 ## Work with your sessions
 
-- **All sessions** puts waiting conversations first. **Needs you** narrows the list to sessions that need a decision. Use the filter to find a project or chat.
+- **All sessions** puts waiting conversations first. **Needs you** narrows the list to sessions that need a decision. When Claude's question has a timer, the time left counts down beside it. The **×** in a session's title dismisses what it asks until it asks something new. Use the filter to find a project or chat.
 - Pick a project, then a session tab. **All** tiles the project’s sessions. On a narrow screen, open the menu at the top left to switch sessions.
 - Choose **New session** to pick a folder and a profile from the host. A new shell opens in the terminal. Claude Code and Codex also have **Focus**, where you can read the conversation, answer questions, attach files and choose a model.
 - **Alt N** starts a session. **Alt B** jumps to the sidebar filter. **Alt 0** lists all sessions. **Alt T** tiles a project. **Ctrl F** or **Command F** searches the active pane.

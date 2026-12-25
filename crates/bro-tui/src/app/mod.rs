@@ -10,6 +10,7 @@ mod alt_hints;
 mod browser_handoff;
 mod commands;
 mod draw;
+mod asks;
 pub(crate) mod far;
 mod files;
 pub(crate) mod focus;
@@ -104,6 +105,10 @@ pub(crate) enum SideHit {
     Stats,
     /// the × on a running session's row
     Close(PaneId),
+    /// the × on what a session asks: put that away
+    Dismiss(PaneId),
+    /// "Dismiss all" over what needs you
+    DismissAll,
     /// the agent team under a session's row: its team board
     Team(PaneId),
     /// the × on a project row: (root, running sessions)
@@ -218,6 +223,8 @@ pub struct App {
     tracks: HashMap<PaneId, insights::Track>,
     /// the sidebar's second line per agent pane (`⏸ why it waits` / `↳ recap`)
     pub(crate) notes: HashMap<PaneId, String>,
+    /// what sessions asked that you put away
+    dismissed: asks::Dismissed,
     /// generated `/recap`s: one at a time
     pub(crate) recaps: insights::Recaps,
     pub(crate) recents: Vec<Recent>,
@@ -404,6 +411,7 @@ impl App {
             done: HashSet::new(),
             tracks: HashMap::new(),
             notes: HashMap::new(),
+            dismissed: if opts.load_recents { asks::Dismissed::load() } else { Default::default() },
             recaps: insights::Recaps::default(),
             recents: if opts.load_recents { crate::recents::load() } else { vec![] },
             sidebar_cache: Default::default(),

@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   byAttention,
+  countdown,
   focusable,
   groupProjects,
   matches,
@@ -88,6 +89,17 @@ test("step groups use live labels and count changes", () => {
     thinking({ items: [{ at: 2000 }], thought: { at: 500, text: "Old heading" } }, undefined, 47000),
     "Deep in thought · 45s",
   );
+});
+
+test("a question's clock counts down to when it closes and holds where it stopped", () => {
+  const closes = { total: 120, closesAt: 200_000 };
+  assert.deepEqual(countdown(closes, 112_000), { text: "1:28", share: 88 / 120, paused: false });
+  assert.equal(countdown(closes, 135_001).text, "1:05");
+  assert.equal(countdown(closes, 177_000).text, "23s");
+  assert.equal(countdown(closes, 260_000).text, "0s");
+  // a browser whose clock is behind never shows more than the question had
+  assert.equal(countdown(closes, 0).text, "2:00");
+  assert.deepEqual(countdown({ total: 120, pausedAt: 60 }, 0), { text: "1:00", share: 0.5, paused: true });
 });
 
 test("a visit keeps its key whatever the other computer says about the connection", () => {

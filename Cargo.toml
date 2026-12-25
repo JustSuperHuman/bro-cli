@@ -10,7 +10,7 @@ vte = { path = "vendor/vte" }
 portable-pty = { path = "vendor/portable-pty" }
 
 [workspace.package]
-version = "2.1.74"
+version = "2.1.75"
 edition = "2024"
 license = "MIT"
 publish = false

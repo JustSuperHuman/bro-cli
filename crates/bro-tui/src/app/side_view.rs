@@ -421,8 +421,13 @@ impl App {
                 if let Some(note) = info.note.as_deref().filter(|_| r.height > 1) {
                     // under the name, past the badge when there is one
                     let indent = if badged { 9 } else { 7 };
-                    let style = if note.starts_with('⏸') { fg(crate::theme::mix(t.danger, t.muted, 0.45)) } else { muted(t) };
-                    let text = ui::fit(note, w.saturating_sub(indent + 1));
+                    let style = if note.starts_with('⏸') && !info.put_away { fg(crate::theme::mix(t.danger, t.muted, 0.45)) } else { muted(t) };
+                    // on the clock, the time it has left leads
+                    let note = match info.timer.filter(|_| crate::sidebar::needs_you(info)) {
+                        Some(timer) => format!("⏸ {} · {}", timer.clock(crate::util::now_ms()), note.trim_start_matches('⏸').trim()),
+                        None => note.to_string(),
+                    };
+                    let text = ui::fit(&note, w.saturating_sub(indent + 1));
                     ui::line(f, Rect { y: r.y + 1, height: 1, ..r }, vec![Span::styled(bar, bar_style), Span::raw(" ".repeat(indent - 1)), Span::styled(text, style)]);
                 }
                 // the team it leads, under that
@@ -498,7 +503,7 @@ impl App {
             n.total += 1;
             match p.activity() {
                 Some(Activity::Working) => n.working += 1,
-                Some(Activity::Blocked) => n.blocked += 1,
+                Some(Activity::Blocked) if !self.put_away(*id) => n.blocked += 1,
                 Some(Activity::Idle) if self.done.contains(id) => n.done += 1,
                 _ => {}
             }

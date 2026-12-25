@@ -69,9 +69,15 @@ until it is ready. This also handles launches made while the proxy is starting.
   Press Enter, double-click a row or choose **Open session** to open it. The back arrow by the tabs and
   the mouse's back button return you to the row you left. Go to a session outside the list (a key, a question in Needs you) and the tabs
   follow it to its project.
-  **Needs you**, at the top of the sidebar, lists every session waiting on you, newest first: what it asks (a
-  command to approve, a file to edit, a question its turn ended on, a plan), its project and since when. Click
-  one to go answer it. Projects lists the ones with sessions running; the rest wait folded under **Recent**, the
+  **Needs you**, at the top of the sidebar, lists every session waiting on you, newest first: the name on its tab,
+  what it asks (a command to approve, a file to edit, a question its turn ended on, a plan), its project and since
+  when. Click one to go answer it. The session itself is easy to find too: its tab, its header and, among several,
+  the edge of its card turn amber. With the [question timer](claude-mod.md) on, the time left before Claude decides
+  counts down in all of these, on the row in **All sessions** and over the question in Focus View.
+  Not going to answer? Click **×** on the card or on the session's **Needs you** tag, press Alt+Shift+A, or
+  middle-click the card. **Dismiss all** clears the list. Dismissing answers nothing: the session goes on waiting,
+  marked **Waiting** in grey, and comes back when it asks something new. Bro remembers what you dismissed after a
+  restart and clears it on your other screens. Projects lists the ones with sessions running; the rest wait folded under **Recent**, the
   last used first, with a peek at their icons. Click Recent to open it (or press ↓ past the last project), and
   again to fold it. **+** beside Projects opens another folder; the search box finds projects by name, folded
   ones too, and questions by what they ask. When there are more tabs than fit, Settings → Appearance → Crowded session tabs
@@ -298,10 +304,10 @@ Everything else is the terminal UI's keymap, including your own bindings from `~
 
 ## Settings
 
-Session status indicators use a faint amber wash for an unread input request and green for an unread finish.
-The header and sidebar use an alert or check icon as well, so colour is not the only signal. Focusing a
-session marks that event checked and removes its wash; merely tiling a session beside another does not.
-A checked input request still shows its prompt. New work clears the old event, and a later finish or question
+Session status indicators use an amber wash for a session that needs you and green for an unread finish.
+The header and sidebar use an alert or check icon as well, so colour is not the only signal. The amber stays
+until you answer or dismiss the request. Focusing a session marks a finish checked and removes its green; merely
+tiling a session beside another does not. New work clears the old event, and a later finish or question
 can ask for attention again. Provider limits read as paused, rather than asking for an answer.
 
 Desktop Settings → Sessions → Session status indicators turns the treatment off. Mobile has the same switch

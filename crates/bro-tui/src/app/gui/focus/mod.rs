@@ -537,6 +537,12 @@ fn working_secs(prev: Option<(Mood, Instant)>, now: Instant) -> i64 {
     prev.filter(|(m, _)| *m == Mood::Working).map_or(0, |(_, at)| now.saturating_duration_since(at).as_secs() as i64)
 }
 
+/// What a session that needs you wants, in a word or two: an answer, one of several, or a limit to pass.
+pub fn ask_label(term: &crate::panes::term::Term) -> String {
+    if let Some(limit) = term.limit_warning() { return limit.title; }
+    term.focus_queued_questions().map_or_else(|| "Needs you".to_string(), |q| queued_question_label(q.count))
+}
+
 /// What a focus card's header says the agent is doing, its right edge at `right` (centred on its y): working and on
 /// what, or how its thinking is going; waiting on you; done. Nothing while it's ready. Returns the width it took.
 pub fn header_status(app: &App, ui: &mut Ui, id: PaneId, view: Option<&View>, right: Point, room: f32) -> Option<f32> {
@@ -551,7 +557,8 @@ pub fn header_status(app: &App, ui: &mut Ui, id: PaneId, view: Option<&View>, ri
     let (words, ink) = match mood {
         Mood::Working if busy && seen.activity != Some(Activity::Working) => (subagents::working(crew, &seen.tasks, crate::util::now_ms()), t.text.mix(t.muted, 0.35)),
         Mood::Working => (doing(&seen, crate::util::now_ms(), working_secs(prev, ui.now)), t.text.mix(t.muted, 0.35)),
-        Mood::Blocked => (seen.limit.as_ref().map_or_else(|| seen.queued_questions.map_or_else(|| "Needs you".to_string(), |q| queued_question_label(q.count)), |limit| limit.title.clone()), t.danger),
+        // (until you put it away the header has a tag for it: `gui::asks::badge`)
+        Mood::Blocked => ("Waiting".to_string(), t.muted),
         Mood::Done => ("Done".to_string(), t.good),
         Mood::Idle => return None,
     };
@@ -564,9 +571,7 @@ pub fn header_status(app: &App, ui: &mut Ui, id: PaneId, view: Option<&View>, ri
     match mood {
         Mood::Working => ui.spinner(Point::new(x + 7.0, mid), 4.6, 1.6, t.accent),
         Mood::Blocked => {
-            ui.ticking |= seen.limit.is_none();
-            let k = if seen.limit.is_some() { 1.0 } else { 0.7 + 0.3 * ((ui.time * 4.0).sin() as f32 * 0.5 + 0.5) };
-            ui.icon(Rect::new(x, mid - 8.0, 14.0, 16.0), "\u{F0026}", 13.0, t.danger.fade(k));
+            ui.icon(Rect::new(x, mid - 8.0, 14.0, 16.0), "\u{F03E4}", 13.0, t.muted);
         }
         Mood::Done => {
             if !seen.done && let Some((Mood::Done, since)) = prev {
@@ -668,7 +673,8 @@ pub fn draw(app: &mut App, ui: &mut Ui, id: PaneId, content: Rect, focused: bool
     // a browser page the agent handed you sits where a question would
     let handoff = app.panes.get(&id).and_then(|p| p.as_term_ref()).and_then(|t| t.browser_handoff.clone())
         .filter(|_| seen.limit.is_none() && v.choice.is_none() && queued.is_none());
-    let choice_h = v.choice.as_ref().map(|ch| choice_height(ui, &c, ch, measure)).unwrap_or(if queued.is_some() {
+    let timer = app.panes.get(&id).and_then(|p| p.as_term_ref()).and_then(|t| t.question_timer());
+    let choice_h = v.choice.as_ref().map(|ch| choice_height(ui, &c, ch, timer.is_some(), measure)).unwrap_or(if queued.is_some() {
         80.0
     } else if let Some(h) = &handoff {
         super::browser::focus_card_height(ui, c.small, c.body, h, measure)
@@ -707,7 +713,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, id: PaneId, content: Rect, focused: bool
         }
     }
     if let Some(ch) = v.choice.clone() {
-        draw_choice(ui, id, &c, &ch, choice_r);
+        draw_choice(ui, id, &c, &ch, timer.as_ref(), choice_r);
     } else if let Some(queued) = queued {
         draw_queued_questions(ui, id, &c, queued, choice_r);
     } else if let Some(h) = &handoff {
@@ -2285,7 +2291,7 @@ fn did(ui: &mut Ui, c: &Typo, steps: &[Step], i: usize, at: Point, w: f32, open:
         let ir = Rect::new(at.x, mid - 8.0, 16.0, 16.0);
         // a step waiting for your answer isn't working: it pauses, in the colour of needing you
         if running && c.waiting {
-            ui.icon(ir, "\u{F03E4}", c.small + 1.0, t.danger);
+            ui.icon(ir, "\u{F03E4}", c.small + 1.0, t.warn);
         } else if running {
             ui.spinner(Point::new(at.x + 8.0, mid), 4.4, 1.5, t.accent);
         } else if let Some(lead) = line.iter().find(|s| s.kind == StepKind::Skill).or(line.last()).or(steps.last()) {
@@ -2392,7 +2398,7 @@ fn did(ui: &mut Ui, c: &Typo, steps: &[Step], i: usize, at: Point, w: f32, open:
             // each by its own icon: spinning while it runs, a cross when it failed
             let icon = Rect::new(at.x + 26.0, m - 8.0, 16.0, 16.0);
             match s.state {
-                StepState::Running if c.waiting => ui.icon(icon, "\u{F03E4}", c.small, t.danger),
+                StepState::Running if c.waiting => ui.icon(icon, "\u{F03E4}", c.small, t.warn),
                 StepState::Running if c.working => ui.spinner(Point::new(at.x + 34.0, m), 4.0, 1.4, t.accent),
                 StepState::Failed => ui.icon(icon, "\u{F0156}", c.small, t.danger),
                 _ => ui.icon(icon, step_glyph(s), c.small, c.faint),
@@ -2588,24 +2594,55 @@ fn draw_queued_questions(ui: &mut Ui, id: PaneId, c: &Typo, queued: bro_core::te
     }
 }
 
-fn choice_height(ui: &mut Ui, c: &Typo, ch: &Choice, w: f32) -> f32 {
+/// The clock over a question: its words, the bar under them and the room below.
+fn timer_height(c: &Typo) -> f32 {
+    (c.small * 1.6).round() + 7.0 + 3.0 + 14.0
+}
+
+/// How long Claude waits for an answer before it decides by itself, over the question it's about.
+fn draw_timer(ui: &mut Ui, id: PaneId, c: &Typo, timer: &bro_bridge::QuestionTimer, r: Rect) {
+    let t = ui.t;
+    let clock = super::asks::clock(ui, timer);
+    let st = Style::mono(c.small, c.muted);
+    let h = (c.small * 1.6).round();
+    let (before, after) = if clock.paused { ("Paused at", "while you answer") } else { ("Claude decides in", "") };
+    let gap = ui.measure("0", st);
+    let b = ui.label(Point::new(r.x, r.y), before, st);
+    // the digits roll in a place of their own, so the words beside them stand still
+    let digits = Style::mono(c.small, if clock.paused { t.text } else { clock.ink }).weight(weight::SEMIBOLD);
+    let w = ui.measure(&clock.text, digits);
+    clock.digits(ui, ("focus-timer", id), r.x + b.w + gap + w, r.y + b.h / 2.0, digits);
+    if !after.is_empty() {
+        ui.label(Point::new(r.x + b.w + gap + w + gap, r.y), after, st);
+    }
+    let bar = Rect::new(r.x, r.y + h + 7.0, r.w, 3.0);
+    ui.round(bar, 1.5, t.text.with_alpha(0.09));
+    let left = ui.ease(("focus-timer-bar", id), clock.left, 220.0);
+    ui.round(Rect { w: (bar.w * left).max(3.0), ..bar }, 1.5, if clock.paused { t.faint } else { clock.ink });
+}
+
+fn choice_height(ui: &mut Ui, c: &Typo, ch: &Choice, timed: bool, w: f32) -> f32 {
     let inner = w - 32.0;
     let q = lay(ui, &[(ch.question.clone(), Style::mono(c.body, ui.t.text).weight(weight::SEMIBOLD))], c.body, 1.4, inner - 26.0, Some(3));
     let ctx = ch.context.iter().rev().take(3).count() as f32 * (c.small * 1.5).round();
     let opts: f32 = ch.options.iter().map(|o| option_height(c, o.detail.is_some())).sum::<f32>() + 4.0 * ch.options.len() as f32;
-    16.0 + q.h + if ctx > 0.0 { 8.0 + ctx } else { 0.0 } + 12.0 + opts + 8.0 + (c.small * 1.6).round() + 12.0
+    16.0 + if timed { timer_height(c) } else { 0.0 } + q.h + if ctx > 0.0 { 8.0 + ctx } else { 0.0 } + 12.0 + opts + 8.0 + (c.small * 1.6).round() + 12.0
 }
 
 fn option_height(c: &Typo, detail: bool) -> f32 {
     (c.body * 2.2).round() + if detail { (c.small * 1.4).round() } else { 0.0 }
 }
 
-fn draw_choice(ui: &mut Ui, id: PaneId, c: &Typo, ch: &Choice, r: Rect) {
+fn draw_choice(ui: &mut Ui, id: PaneId, c: &Typo, ch: &Choice, timer: Option<&bro_bridge::QuestionTimer>, r: Rect) {
     let t = ui.t;
-    ui.panel(r, radius::OVERLAY, t.danger.with_alpha(if t.light { 0.035 } else { 0.05 }), t.danger.with_alpha(0.35));
+    ui.panel(r, radius::OVERLAY, t.warn.with_alpha(if t.light { 0.06 } else { 0.05 }), t.warn.with_alpha(0.4));
     let inner = Rect::new(r.x + 16.0, r.y + 16.0, r.w - 32.0, r.h - 32.0);
     let mut y = inner.y;
-    ui.icon(Rect::new(inner.x, y + 1.0, 16.0, 18.0), "\u{F0026}", c.body, t.danger);
+    if let Some(timer) = timer {
+        draw_timer(ui, id, c, timer, inner);
+        y += timer_height(c);
+    }
+    ui.icon(Rect::new(inner.x, y + 1.0, 16.0, 18.0), "\u{F0026}", c.body, t.warn);
     let q = lay(ui, &[(ch.question.clone(), Style::mono(c.body, t.text).weight(weight::SEMIBOLD))], c.body, 1.4, inner.w - 26.0, Some(3));
     ui.draw(&q, Point::new(inner.x + 26.0, y));
     y += q.h;

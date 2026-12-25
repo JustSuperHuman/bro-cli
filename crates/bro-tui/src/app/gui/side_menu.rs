@@ -48,6 +48,7 @@ enum Cmd {
     WakeWatchdog,
     PauseWatchdog(bool),
     ClosePane,
+    Dismiss,
     Copy,
     Paste,
     Find,
@@ -174,6 +175,10 @@ fn lines(menu: &Menu, app: &App, icons: &Icons) -> Vec<Line> {
                 return vec![Line::Do("\u{F0156}", "Close view".into(), Cmd::ClosePane, true)];
             };
             let mut v = vec![];
+            if app.needs_you(*pane) {
+                v.push(Line::Do("\u{F009B}", "Dismiss what it needs".into(), Cmd::Dismiss, false));
+                v.push(Line::Head(None));
+            }
             if app.supports_conversation_fork(*pane) {
                 v.push(fork_line());
             }
@@ -284,6 +289,7 @@ pub fn run(g: &mut Gui, n: usize) {
             app.set_watchdog_paused(pane, paused);
         }
         (Of::Session(pane), Cmd::ClosePane) => app.ask_close(pane),
+        (Of::Session(pane), Cmd::Dismiss) => app.dismiss(pane),
         (Of::Conversation { selection: Some(text), .. }, Cmd::Copy) => super::window::set_clipboard(&text),
         (Of::Conversation { pane, .. }, Cmd::Find) => {
             app.focus_pane(pane);

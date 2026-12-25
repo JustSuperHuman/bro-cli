@@ -57,6 +57,8 @@ pub(crate) struct Entry {
     /// its agent, login and model: "claude · work · opus"
     pub who: String,
     pub state: State,
+    /// how long its question waits before Claude goes on by itself
+    pub timer: Option<bro_bridge::QuestionTimer>,
     /// What its state is about, and what to call that: why it waits on you, what it works on, its last reply
     pub summary: Option<(&'static str, String)>,
     /// the latest prompt you sent it
@@ -476,7 +478,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &mut SessionList, t: &Theme, time: f64
         let updated = ago(e.updated_secs);
         let right = vec![
             Span::styled(format!("{mark} "), fg(color).add_modifier(Modifier::BOLD)),
-            Span::styled(ui::pad(e.state.label(), 10), fg(color)),
+            Span::styled(ui::pad(&e.timer.map_or_else(|| e.state.label().to_string(), |t| format!("Asks {}", t.clock(crate::util::now_ms()))), 10), fg(color)),
             Span::styled(format!("{updated:>8} "), muted(t)),
         ];
         let right_w: usize = right.iter().map(|s| ui::width(&s.content)).sum();
@@ -535,6 +537,7 @@ pub(crate) mod tests {
             project_name: project.into(),
             who: "claude · work · opus".into(),
             state,
+            timer: None,
             summary: (state == State::NeedsYou).then(|| ("Waiting for you", "Allow the installer to run?".to_string())),
             prompt: Some("fix the installer".into()),
             branch: Some("main".into()),

@@ -555,6 +555,7 @@ impl Text {
         let mut out = Layout { colors: spans.iter().map(|s| s.color).collect(), text: text.clone(), ..Default::default() };
         let mut width: f32 = 0.0;
         let mut bottom: f32 = 0.0;
+        let mut above = None;
         for run in buffer.layout_runs() {
             if opts.max_lines.is_some_and(|n| out.lines.len() >= n) {
                 out.truncated = true;
@@ -563,7 +564,11 @@ impl Text {
             let base = line_starts.get(run.line_i).copied().unwrap_or(0);
             let first = out.glyphs.len();
             let (mut lo, mut hi) = (usize::MAX, 0usize);
-            for g in run.glyphs {
+            // the space a line broke at can land on the next one, which would start indented
+            let wrapped = above.replace(run.line_i) == Some(run.line_i) && !run.rtl && opts.align == Align::Left;
+            let spaces = if wrapped { run.glyphs.iter().take_while(|g| run.text.get(g.start..g.end) == Some(" ")).count() } else { 0 };
+            let indent: f32 = run.glyphs[..spaces].iter().map(|g| g.w).sum();
+            for (i, g) in run.glyphs.iter().enumerate() {
                 lo = lo.min(base + g.start);
                 hi = hi.max(base + g.end);
                 out.glyphs.push(LGlyph {
@@ -572,9 +577,9 @@ impl Text {
                     size: g.font_size,
                     weight: g.font_weight.0,
                     flags: g.cache_key_flags,
-                    x: g.x + g.font_size * g.x_offset,
+                    x: if i < spaces { 0.0 } else { g.x - indent + g.font_size * g.x_offset },
                     y: run.line_y - g.font_size * g.y_offset,
-                    w: g.w,
+                    w: if i < spaces { 0.0 } else { g.w },
                     start: base + g.start,
                     end: base + g.end,
                     span: g.metadata,
@@ -584,9 +589,9 @@ impl Text {
                 lo = base;
                 hi = base;
             }
-            width = width.max(run.line_w);
+            width = width.max(run.line_w - indent);
             bottom = bottom.max(run.line_top + run.line_height);
-            out.lines.push(LLine { top: run.line_top, baseline: run.line_y, height: run.line_height, width: run.line_w, glyphs: first..out.glyphs.len(), text: lo..hi });
+            out.lines.push(LLine { top: run.line_top, baseline: run.line_y, height: run.line_height, width: run.line_w - indent, glyphs: first..out.glyphs.len(), text: lo..hi });
         }
         if out.lines.is_empty() {
             bottom = opts.line_height;
@@ -1084,6 +1089,25 @@ mod tests {
         o.ellipsis = true;
         let l = t.layout(&[Span::new("one two three four five six", Color::WHITE)], &o);
         assert!(l.lines.len() >= 3, "{} lines", l.lines.len());
+    }
+
+    #[test]
+    fn a_wrapped_line_never_starts_with_the_space_it_broke_at() {
+        let mut t = Text::new(&[], &[], false);
+        let mut o = TextOpts::new(12.0);
+        (o.wrap, o.ellipsis, o.max_lines) = (true, true, Some(2));
+        let words = "Which font should the button use?";
+        // every width near the end of a word, where the space has no room left on its line
+        for w in 60..200 {
+            o.max_width = Some(w as f32);
+            let l = t.layout(&[Span::new(words, Color::WHITE)], &o);
+            for line in l.lines.iter().skip(1) {
+                let glyphs = &l.glyphs[line.glyphs.clone()];
+                let Some(g) = glyphs.iter().find(|g| l.text.get(g.start..g.end).is_some_and(|s| s != " ")) else { continue };
+                assert!(g.x < 2.0, "at {w}: starts {} in", g.x);
+                assert!(line.width <= w as f32 + 0.5);
+            }
+        }
     }
 
     #[test]

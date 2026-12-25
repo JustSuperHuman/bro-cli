@@ -488,6 +488,37 @@
   border: 1px solid var(--edge);
   border-radius: 13px;
 }
+.countdown {
+  margin-bottom: 14px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.countdown time {
+  color: var(--amber);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.countdown .bar {
+  display: block;
+  height: 3px;
+  margin-top: 8px;
+  border-radius: 2px;
+  background: var(--edge);
+  overflow: hidden;
+}
+.countdown .bar span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--amber);
+  transition: width 0.25s linear;
+}
+.countdown.paused time {
+  color: inherit;
+}
+.countdown.paused .bar span {
+  background: var(--muted);
+}
 .choice h3 {
   margin-bottom: 10px;
   white-space: pre-wrap;

@@ -93,6 +93,54 @@ impl Choice {
     }
 }
 
+/// The clock on a Claude question: with the question timer on, Bro's mod counts down above the question and answers
+/// for you at zero (`claude-mod/hooks/questions`, which draws the line this reads).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Countdown {
+    /// seconds to go
+    pub left: u32,
+    /// stopped while you answer
+    pub paused: bool,
+    /// how much of its bar is still filled, of [`COUNTDOWN_BAR`]
+    pub filled: u32,
+}
+
+/// Cells in the countdown's bar (the mod's `BAR`).
+const COUNTDOWN_BAR: u32 = 16;
+
+impl Countdown {
+    /// How long the question had, in seconds: one of the lengths Settings offers when the bar fits it.
+    pub fn total(&self) -> u32 {
+        if self.filled == 0 || self.left == 0 { return self.left.max(1); }
+        let fits = |total: u32| total >= self.left && (f64::from(self.left) / f64::from(total) * f64::from(COUNTDOWN_BAR)).round() as u32 == self.filled;
+        crate::claude_mod::TIMER_CHOICES.into_iter().find(|t| fits(*t)).unwrap_or_else(|| (self.left * COUNTDOWN_BAR).div_ceil(self.filled).max(self.left))
+    }
+}
+
+/// The countdown over the question on screen, if it has one: "━━━━━━━━━━━━──── 1:28 then Claude goes with …" or
+/// "… 1:14 paused while you answer …". Ask only about a screen that waits on you: a transcript can quote the line.
+pub fn countdown(rows: &[String]) -> Option<Countdown> {
+    let lines = lines(rows);
+    let end = dialog_end(&lines);
+    (end.saturating_sub(64)..end).rev().find_map(|i| {
+        let line = lines[i].trim();
+        let filled = line.chars().take_while(|c| *c == '━').count();
+        let rest = line.trim_start_matches('━');
+        let empty = rest.chars().take_while(|c| *c == '─').count();
+        if filled + empty != COUNTDOWN_BAR as usize { return None; }
+        let rest = rest.trim_start_matches('─').strip_prefix(' ')?;
+        // a narrow pane wraps the words under the bar
+        let (clock, words) = rest.split_once(' ').unwrap_or((rest, lines.get(i + 1).map_or("", |l| l.trim())));
+        let left = match clock.split_once(':') {
+            Some((m, s)) if s.len() == 2 => m.parse::<u32>().ok()?.checked_mul(60)?.checked_add(s.parse().ok()?)?,
+            Some(_) => return None,
+            None => clock.strip_suffix('s')?.parse().ok()?,
+        };
+        let paused = words.starts_with("paused");
+        (paused || words.starts_with("then")).then_some(Countdown { left, paused, filled: filled as u32 })
+    })
+}
+
 fn unframed(row: &str) -> &str {
     const FRAME: &[char] = &['│', '┃', '║', '╭', '╰', '╮', '╯', '▌', '▐'];
     let t = row.trim_end_matches(|c: char| FRAME.contains(&c) || c.is_whitespace());
@@ -559,6 +607,31 @@ mod tests {
     use super::*;
     fn rows(s: &str) -> Vec<String> {
         s.lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_claude_questions_countdown_reads_from_the_line_the_mod_draws_over_it() {
+        let screen = include_str!("../tests/fixtures/claude-question-timer.txt");
+        let now = countdown(&rows(screen)).unwrap();
+        assert_eq!((now.left, now.paused, now.total()), (88, false, 120));
+        // the question itself reads the same with the clock over it, so its card and its id hold still
+        let asked = choice(&rows(screen)).unwrap();
+        assert_eq!(asked.question, "Which colour should the button be?");
+        assert!(!asked.context.iter().any(|l| l.contains('━')));
+
+        let running = "━━━━━━━━━━━━──── 1:28 then Claude goes with its best judgement";
+        let with = |line: &str| countdown(&rows(&screen.replace(running, line)));
+        let paused = with("━━━━━━━━━━────── 1:14 paused while you answer · runs again after a minute idle").unwrap();
+        assert_eq!((paused.left, paused.paused, paused.total()), (74, true, 120));
+        let ending = with("━━━───────────── 5s then Claude goes with its best judgement").unwrap();
+        assert_eq!((ending.left, ending.total()), (5, 30));
+        assert_eq!(with("──────────────── 0s then Claude goes with its best judgement").unwrap().left, 0);
+        assert_eq!(with("━━━━━━━━━━━━━━━━ 45s\nthen Claude goes with\nits best judgement").unwrap().total(), 45, "a narrow pane, a length of your own");
+        // nothing else on a screen is a countdown
+        assert_eq!(with(""), None);
+        assert_eq!(with("────────────────────────"), None);
+        assert_eq!(with("━━━━━━━━━━━━──── 88% then done"), None);
+        assert_eq!(with("━━━━──── 23s then Claude goes with its best judgement"), None);
     }
 
     #[test]

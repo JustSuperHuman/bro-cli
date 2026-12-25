@@ -102,6 +102,10 @@ impl App {
                 Some(id) => self.go_session(id),
                 None => self.toast(Kind::Info, "nothing needs you right now"),
             },
+            Act::Dismiss => match self.dismiss_target() {
+                Some(id) => self.dismiss(id),
+                None => self.toast(Kind::Info, "nothing to dismiss here"),
+            },
             Act::ToggleSidebar => {
                 self.sidebar = !self.sidebar;
                 if !self.sidebar {

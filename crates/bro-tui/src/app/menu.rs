@@ -23,6 +23,7 @@ pub(crate) fn label(act: Act) -> String {
         Act::Reload => "Reload session with a profile…".into(),
         Act::ForkConversation => "Fork conversation".into(),
         Act::Continue => "Continue an earlier session…".into(),
+        Act::Dismiss => "Dismiss what it needs".into(),
         Act::SwitchLogin => "Move session to another login…".into(),
         Act::OpenedFile => "Last opened file".into(),
         Act::Jump(n) => format!("Jump to session {n}"),
@@ -52,7 +53,7 @@ impl Menu {
 impl App {
     pub(crate) fn menu_actions(&self) -> Vec<(String, Act)> {
         let mut items = self.keymap.prefix_actions();
-        items.retain(|(_, act)| !self.stays_home(*act));
+        items.retain(|(_, act)| !self.stays_home(*act) && (*act != Act::Dismiss || self.menu.pane.is_some_and(|id| self.needs_you(id))));
         if self.menu.pane.is_some_and(|id| self.supports_conversation_fork(id))
             && !items.iter().any(|(_, act)| *act == Act::ForkConversation)
         {
