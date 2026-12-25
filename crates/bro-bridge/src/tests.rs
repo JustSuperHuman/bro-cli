@@ -3214,3 +3214,170 @@ async fn a_phone_on_the_account_reaches_bro_through_the_tunnel_it_dials() {
     assert!(harness.bridge.status().devices.is_empty(), "a phone outlived the tunnel");
     tokio::time::timeout(Duration::from_secs(5), carrying).await.expect("the tunnel's task never ended").unwrap();
 }
+
+const CLAUDE_TRUST: &str = include_str!("../../bro-core/tests/fixtures/claude-folder-trust.txt");
+/// As Claude 2.1.357 draws it on a terminal `cols` wide: the rules run to the last column and wrap into the next row.
+fn claude_ready(cols: usize) -> String {
+    let rule = "─".repeat(cols);
+    format!("Claude Code v2.1.357\n\n{rule}❯\u{a0}Try \"edit <filepath> to…\"\r\n{rule}\r\n  ⏵⏵ bypass permissions on (shift+tab to cycle)")
+}
+
+/// A Claude session as a phone starts one, showing `screen`.
+fn starting_claude(harness: &Harness, id: &str, screen: &str) {
+    harness.bridge.register(SessionMeta {
+        id: id.into(), title: "Claude".into(), shell: "claude".into(), args: vec![], cwd: None, project: None,
+        pid: None, cols: 100, rows: 30, agent: Some("claude".into()), kind: None,
+    });
+    harness.bridge.state().mark_starting(id);
+    show(harness, id, screen);
+}
+
+fn show(harness: &Harness, id: &str, screen: &str) {
+    harness.bridge.output(id, format!("\x1b[2J\x1b[H{}", screen.replace("\r\n", "\n").replace('\n', "\r\n")).as_bytes());
+}
+
+async fn compose(url: String, body: Value) -> (u16, Value) {
+    let answer = reqwest::Client::new().post(url).json(&body).send().await.unwrap();
+    (answer.status().as_u16(), answer.json().await.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_waits_for_a_starting_agent_and_its_folder_question() {
+    let harness = Harness::start();
+    starting_claude(&harness, "new", CLAUDE_TRUST);
+    let context: Value = reqwest::get(harness.url("/api/sessions/new/input-context")).await.unwrap().json().await.unwrap();
+    assert_eq!(context["starting"], true);
+    assert_eq!(context["prompt"]["title"], "Trust this folder?", "a phone can answer it too");
+    assert_eq!(context["prompt"]["options"][1]["label"], "Yes, I trust this folder");
+
+    let sending = tokio::spawn(compose(harness.url("/api/sessions/new/compose"), json!({ "text": "hello", "submit": true })));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(harness.seen.lock().is_empty(), "nothing is typed into the folder question");
+    // accepted: the question goes, then the reply box draws
+    show(&harness, "new", "");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(harness.seen.lock().is_empty(), "nor into a screen that isn't up yet");
+    show(&harness, "new", &claude_ready(100));
+    let (status, receipt) = sending.await.unwrap();
+    assert_eq!((status, receipt["submitted"].as_bool()), (200, Some(true)));
+    let typed: Vec<_> = harness.seen.lock().iter().filter_map(|s| match s { Seen::Input(_, data) => Some(data.clone()), _ => None }).collect();
+    assert_eq!(typed.concat(), "\x1b[200~hello\x1b[201~\r");
+    let context: Value = reqwest::get(harness.url("/api/sessions/new/input-context")).await.unwrap().json().await.unwrap();
+    assert_eq!(context["starting"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_is_never_typed_into_an_unanswered_folder_question() {
+    let harness = Harness::start();
+    // Started on the desktop: nobody accepts it, and an Enter would choose "No, exit".
+    harness.bridge.register(SessionMeta {
+        id: "desk".into(), title: "Claude".into(), shell: "claude".into(), args: vec![], cwd: None, project: None,
+        pid: None, cols: 100, rows: 30, agent: Some("claude".into()), kind: None,
+    });
+    show(&harness, "desk", CLAUDE_TRUST);
+    let (status, body) = compose(harness.url("/api/sessions/desk/compose"), json!({ "text": "hello", "waitMs": 300 })).await;
+    assert_eq!((status, body["unsent"].as_bool()), (409, Some(true)));
+    assert!(body["message"].as_str().unwrap().contains("Trust this folder?"));
+    let (status, _) = compose(harness.url("/api/sessions/desk/write"), json!({ "data": "C:\\a.png", "message": true, "waitMs": 300 })).await;
+    assert_eq!(status, 409);
+    assert!(harness.seen.lock().is_empty());
+    // The person's own keys still reach it.
+    let status = reqwest::Client::new().post(harness.url("/api/sessions/desk/write")).json(&json!({ "data": "\x1b[B" })).send().await.unwrap().status();
+    assert_eq!(status, 204);
+    assert_eq!(harness.seen.lock().len(), 1);
+    // An agent past its start takes messages at once, whatever it shows; one that is only slow gets them after the wait.
+    show(&harness, "desk", "Working\r\nesc to interrupt");
+    let began = std::time::Instant::now();
+    assert_eq!(compose(harness.url("/api/sessions/desk/compose"), json!({ "text": "hi" })).await.0, 200);
+    assert!(began.elapsed() < Duration::from_secs(3));
+    starting_claude(&harness, "slow", "");
+    assert_eq!(compose(harness.url("/api/sessions/slow/compose"), json!({ "text": "hi", "waitMs": 300 })).await.0, 200);
+}
+
+/// A push service that takes everything but one phone, and keeps what it was sent.
+async fn push_service() -> (String, Arc<Mutex<Vec<Value>>>) {
+    let sent: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let keep = sent.clone();
+    let app = axum::Router::new()
+        .route("/send", axum::routing::post(move |axum::Json(batch): axum::Json<Value>| {
+            let keep = keep.clone();
+            async move {
+                let tickets: Vec<Value> = batch.as_array().unwrap().iter().map(|m| {
+                    keep.lock().push(m.clone());
+                    if m["to"].as_str().unwrap().contains("goneforever") {
+                        json!({ "status": "error", "message": "gone", "details": { "error": "DeviceNotRegistered" } })
+                    } else { json!({ "status": "ok", "id": format!("ticket-{}", m["to"].as_str().unwrap()) }) }
+                }).collect();
+                axum::Json(json!({ "data": tickets }))
+            }
+        }))
+        .route("/getReceipts", axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+            let fates: serde_json::Map<String, Value> = body["ids"].as_array().unwrap().iter().map(|id| {
+                let id = id.as_str().unwrap();
+                let fate = if id.contains("noapplekey") { json!({ "status": "error", "message": "no", "details": { "error": "InvalidCredentials" } }) } else { json!({ "status": "ok" }) };
+                (id.to_string(), fate)
+            }).collect();
+            axum::Json(json!({ "data": fates }))
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, sent)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phones_that_asked_are_pushed_to_and_gone_ones_are_dropped() {
+    let harness = Harness::start();
+    let (service, sent) = push_service().await;
+    harness.bridge.state().push.use_service(service);
+    let client = reqwest::Client::new();
+    let put = |token: &str, prefs: Value| client.put(harness.url("/api/push/phone")).json(&json!({ "token": token, "computer": "jsh:desk", "prefs": prefs })).send();
+    assert_eq!(put("not a token", json!({})).await.unwrap().status(), 400);
+    for (token, prefs) in [
+        ("ExponentPushToken[everything]", json!({})),
+        ("ExponentPushToken[onlyquestions]", json!({ "finished": false })),
+        ("ExponentPushToken[goneforever]", json!({})),
+        ("ExponentPushToken[noapplekey]", json!({ "finished": false, "needsYou": false })),
+    ] {
+        let answer = put(token, prefs).await.unwrap();
+        assert_eq!(answer.status(), 200);
+        assert_eq!(answer.json::<Value>().await.unwrap()["saved"], true);
+    }
+    harness.register("s", None, None);
+    harness.bridge.output("s", b"\x1b]777;notify;Build;All green\x1b\\");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sent.lock().len() < 2 && std::time::Instant::now() < deadline { tokio::time::sleep(Duration::from_millis(20)).await; }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut to: Vec<_> = sent.lock().iter().map(|m| m["to"].as_str().unwrap().to_string()).collect();
+    to.sort();
+    assert_eq!(to, ["ExponentPushToken[everything]", "ExponentPushToken[goneforever]"]);
+    let message = sent.lock()[0].clone();
+    assert_eq!((message["title"].as_str(), message["body"].as_str()), (Some("s title"), Some("All green")));
+    assert_eq!((message["data"]["sessionId"].as_str(), message["data"]["computer"].as_str()), (Some("s"), Some("jsh:desk")));
+    let kept = std::fs::read_to_string(harness.bridge.state().data_root.join("push-phones.json")).unwrap();
+    assert!(kept.contains("everything") && !kept.contains("goneforever"), "{kept}");
+
+    let test = |token: &'static str| { let (client, url) = (client.clone(), harness.url("/api/push/test")); async move {
+        let answer = client.post(url).json(&json!({ "token": token })).send().await.unwrap();
+        (answer.status().as_u16(), answer.json::<Value>().await.unwrap())
+    } };
+    assert_eq!(test("ExponentPushToken[everything]").await, (200, json!({ "delivered": true })));
+    assert_eq!(test("ExponentPushToken[noapplekey]").await, (200, json!({ "delivered": false, "error": "InvalidCredentials" })));
+    assert_eq!(test("ExponentPushToken[strangerstoken]").await.0, 404);
+    let gone = client.delete(harness.url("/api/push/phone")).json(&json!({ "token": "ExponentPushToken[everything]" })).send().await.unwrap();
+    assert_eq!(gone.status(), 204);
+    assert_eq!(test("ExponentPushToken[everything]").await.0, 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_answered_right_away_calls_nobody() {
+    let harness = Harness::start();
+    starting_claude(&harness, "quick", CLAUDE_TRUST);
+    starting_claude(&harness, "left", CLAUDE_TRUST);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    show(&harness, "quick", &claude_ready(100));
+    tokio::time::sleep(crate::notifications::INSIGHT_SETTLE + Duration::from_millis(700)).await;
+    let history: Vec<Value> = reqwest::get(harness.url("/api/notifications")).await.unwrap().json().await.unwrap();
+    let told: Vec<_> = history.iter().map(|n| n["sessionId"].as_str().unwrap()).collect();
+    assert_eq!(told, ["left"]);
+}

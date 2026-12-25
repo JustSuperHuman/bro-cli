@@ -366,7 +366,7 @@ fn task_json(t: &Task) -> Value {
         "expiresAt": t.expires_ms, "news": t.news })
 }
 
-fn to_json(rev: &str, c: &Conversation, limit: usize) -> Value {
+pub(crate) fn to_json(rev: &str, c: &Conversation, limit: usize) -> Value {
     let all: Vec<&Item> = c.items.iter().map(|i| i.as_ref()).filter(|i| served(i)).collect();
     let total = all.len();
     let skip = total.saturating_sub(limit);

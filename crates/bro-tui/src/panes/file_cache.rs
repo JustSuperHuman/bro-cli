@@ -74,6 +74,8 @@ struct Shared {
 pub struct FileCache {
     roots: ResolveRoots,
     shared: Arc<Mutex<Shared>>,
+    /// The session is on another computer, which says what's a file there: how it's reached, and the session's id.
+    far: Option<(Arc<super::far::Computer>, String)>,
 }
 
 /// A locked view for one render: answer lookups, then [`Lookup::finish`] starts a worker for what's unknown.
@@ -85,7 +87,11 @@ pub struct Lookup<'a> {
 
 impl FileCache {
     pub fn new(roots: ResolveRoots) -> FileCache {
-        FileCache { roots, shared: Arc::default() }
+        FileCache { roots, shared: Arc::default(), far: None }
+    }
+
+    pub fn far(on: Arc<super::far::Computer>, session: String, roots: ResolveRoots) -> FileCache {
+        FileCache { roots, shared: Arc::default(), far: Some((on, session)) }
     }
 
     pub fn roots(&self) -> &ResolveRoots {
@@ -180,6 +186,9 @@ impl Lookup<'_> {
             self.expires = Some(self.expires.map_or(at, |prior| prior.min(at)));
         }
         let file = e.file.as_deref()?;
+        if self.cache.far.is_some() {
+            return Some(super::links::far_uri(&file.to_string_lossy(), m.line, m.column).into());
+        }
         super::links::file_uri(file, m.line, m.column).map(Arc::from)
     }
 
@@ -193,10 +202,13 @@ impl Lookup<'_> {
         let batch: Vec<String> = self.shared.queue.drain(..take).collect();
         let mut dirs = self.shared.dirs.clone();
         self.shared.busy = true;
-        let (roots, shared) = (self.cache.roots.clone(), self.cache.shared.clone());
+        let (roots, shared, far) = (self.cache.roots.clone(), self.cache.shared.clone(), self.cache.far.clone());
         drop(self);
         std::thread::spawn(move || {
-            let results = FileCache::resolve_batch(&roots, &mut dirs, &batch);
+            let results = match &far {
+                Some((on, session)) => super::far::resolve(&on.link, session, &batch).unwrap_or_else(|| batch.iter().map(|w| (w.clone(), None)).collect()),
+                None => FileCache::resolve_batch(&roots, &mut dirs, &batch),
+            };
             FileCache::store(&shared, dirs, results);
             // re-render with the answers (and pick up whatever queued meanwhile)
             waker.wake();

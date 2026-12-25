@@ -20,7 +20,7 @@ fn with_view<R>(app: &mut App, id: PaneId, focused: bool, f: impl FnOnce(&mut dy
     let mut actions = vec![];
     let r = {
         let p = app.panes.get_mut(&id)?;
-        let mut cx = Cx { id, theme: &theme, svc: &svc, tx: &tx, actions: &mut actions, focused };
+        let mut cx = Cx { id, theme: &theme, svc: crate::app::services_for(&svc, p.as_ref()), tx: &tx, actions: &mut actions, focused };
         f((**p).as_any_mut(), &mut cx)
     };
     if !actions.is_empty() {

@@ -20,6 +20,8 @@ pub enum Overlay {
     Palette(Box<Palette>),
     Help(Help),
     Resume(Box<ResumePicker>),
+    /// Which computer to work in (alt+shift+C).
+    Computers(Box<crate::switcher::Switcher>),
     Confirm(Confirm),
     /// A file's preview (a clicked path, or an agent's `bro open`).
     File(Box<crate::file_view::FileView>),
@@ -137,6 +139,10 @@ impl App {
     /// Draw whatever overlay is open.
     pub(super) fn draw_overlay(&mut self, f: &mut Frame, area: Rect) {
         self.refresh_team_view();
+        let computers = matches!(self.overlay, Overlay::Computers(_)).then(|| {
+            self.svc.refresh_places(false);
+            self.switcher_rows()
+        });
         let t = self.theme.clone();
         let time = self.start.elapsed().as_secs_f64();
         match &mut self.overlay {
@@ -146,6 +152,7 @@ impl App {
             Overlay::Palette(p) => p.draw(f, area, &t),
             Overlay::Help(h) => h.draw(f, area, &self.keymap, &t, time),
             Overlay::Resume(p) => draw_resume(f, area, p, &t),
+            Overlay::Computers(s) => crate::switcher::draw(f, area, s, computers.as_deref().unwrap_or_default(), &self.svc.home().state().visit, &t),
             Overlay::Confirm(c) => self.confirm_hits = draw_confirm(f, area, c, self.hover, &t),
             Overlay::File(v) => crate::file_view::draw(f, area, v, self.hover, &t),
             Overlay::AgentFiles(v) => crate::agent_files::draw(f, area, v, &t),
@@ -195,7 +202,7 @@ impl App {
                 crate::views::settings::remote::set_justconnect(self.tx.clone(), Some(sign_in));
             }
             (true, ConfirmAction::Quit) => self.quit = true,
-            (true, ConfirmAction::Close(id)) => self.close(id),
+            (true, ConfirmAction::Close(id)) => self.end_session(id),
             (_, ConfirmAction::CloseFromList(id, list)) => self.return_to_list(list, yes.then_some(id)),
             (true, ConfirmAction::CloseProject(root)) => self.close_project_now(root),
             (true, ConfirmAction::RestartServer) => self.restart_server(),
@@ -280,7 +287,7 @@ fn draw_confirm(f: &mut Frame, area: Rect, c: &Confirm, hover: ratatui::layout::
 
 /// Build launcher data from services + app state (dirs: the preferred cwd first).
 pub(super) fn launcher_data(app: &App) -> launcher::Data {
-    let installed = bro_core::Harness::ALL.iter().map(|h| (*h, app.svc.is_demo() || cfg!(test) || bro_core::agent_install::installed(*h).is_some())).collect();
+    let installed = app.far_agents().unwrap_or_else(|| bro_core::Harness::ALL.iter().map(|h| (*h, app.svc.is_demo() || cfg!(test) || bro_core::agent_install::installed(*h).is_some())).collect());
     launcher_data_with_installed(app, installed)
 }
 
@@ -319,7 +326,8 @@ pub(super) fn launcher_data_with_installed(app: &App, installed: Vec<(bro_core::
         recents: app.recents.clone(),
         models: st.models.clone(),
         orchestrator_running: app.orchestrator_panes().into_iter().filter_map(|id| app.panes.get(&id).and_then(|p| p.as_term_ref()).map(|t| (t.meta.project.key.clone(), t.meta.label.clone()))).collect(),
-        shared: st.settings.proxy.shared,
+        // (proxy mode is this computer's: another one pools its logins, or doesn't, on its own)
+        shared: st.settings.proxy.shared && !app.is_away(),
         jsh: st.jsh.account.clone().filter(|_| st.jsh.signed_in),
         studio: st.studio.clone(),
         keyed: {

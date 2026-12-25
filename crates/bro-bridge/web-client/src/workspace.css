@@ -24,6 +24,30 @@ aside header {
   padding: 0 3px 0 6px;
   margin-bottom: 8px;
 }
+aside .system {
+  align-self: flex-start;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  height: 28px;
+  margin: -14px 0 10px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--text);
+  font-weight: 550;
+}
+aside button.system:hover {
+  background: color-mix(in srgb, var(--muted) 15%, transparent);
+}
+aside .system svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+}
 aside .new {
   height: 38px;
   justify-content: flex-start;

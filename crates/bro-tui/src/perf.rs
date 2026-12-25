@@ -52,6 +52,7 @@ fn kind(ev: &Event) -> &'static str {
         Event::Input(C::Resize(..)) => "resize",
         Event::Input(_) => "input",
         Event::Navigate(_) => "navigate",
+        Event::Far(_) => "another computer",
         Event::Alt(_) => "alt",
         Event::Wake(_) => "pane output",
         Event::Tick => "tick",

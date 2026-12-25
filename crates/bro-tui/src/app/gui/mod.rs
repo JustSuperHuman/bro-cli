@@ -37,6 +37,7 @@ mod script;
 mod scroll;
 mod side_menu;
 mod sidebar;
+mod spaces;
 pub(crate) use {icons::Look, sidebar::project_icon};
 mod startup;
 mod strip;
@@ -46,6 +47,7 @@ mod toasts;
 mod theme_editor;
 mod tui;
 mod views;
+pub(crate) mod visit;
 mod welcome;
 mod window;
 
@@ -71,6 +73,9 @@ const AMBIENT: Duration = Duration::from_millis(33);
 /// Output from a session that isn't on screen (only its sidebar row can change) draws at most this often.
 const OFFSCREEN: Duration = Duration::from_millis(250);
 
+/// Another workspace's sessions take this long to come in (seconds).
+const ARRIVE: f32 = 0.16;
+
 /// Events from bro's own threads, carried into winit's loop.
 pub enum UserEvent {
     App(Event),
@@ -81,6 +86,8 @@ pub enum UserEvent {
     Page(page::Msg),
     /// an MCP app's page, the mod or the disk said something (see [`apps`])
     Apps(apps::Msg),
+    /// something for a workspace on another computer (see [`spaces`])
+    Far(u64, Event),
 }
 
 /// How `bro gui` was asked for.
@@ -371,6 +378,10 @@ pub struct Gui {
     /// raised by the viewer's Back button
     browser_closed: Arc<std::sync::atomic::AtomicBool>,
     browser_wake: EventLoopProxy<UserEvent>,
+    /// this computer's workspace and the other computers' (the one on screen is `app`)
+    spaces: spaces::Spaces,
+    /// when another workspace came on screen
+    shown_at: Option<Instant>,
     occluded: bool,
 }
 
@@ -464,13 +475,21 @@ impl Gui {
             browser_url: None,
             browser_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             browser_wake: proxy.clone(),
+            spaces: spaces::Spaces::new(proxy.clone()),
+            shown_at: None,
             pages: page::Pages::new(proxy),
             occluded: false,
         }
     }
 
+    /// What's set here is remembered (not in the demo, nor in a window that only watches).
+    fn persists(&self) -> bool {
+        self.spaces.home().unwrap_or(&self.app).persist
+    }
+
     fn shutdown(&mut self) {
-        self.prefs.save(self.app.persist);
+        spaces::close(self);
+        self.prefs.save(self.persists());
         self.app.shutdown();
     }
 
@@ -478,7 +497,7 @@ impl Gui {
     /// here and for the session server (it answers for the sessions it holds).
     fn update_term_env(&mut self, cell: (u16, u16)) {
         term::update_env(&self.tokens, cell);
-        self.app.svc.set_answer_profile(term::profile());
+        self.app.svc.home().set_answer_profile(term::profile());
     }
 
     /// Draw once this batch of events is handled: `about_to_wait` asks for the frame after the workspace's
@@ -613,7 +632,7 @@ impl Gui {
         self.git.close();
         if !self.prefs.media_open {
             self.prefs.media_open = true;
-            self.prefs.save(self.app.persist);
+            self.prefs.save(self.persists());
         }
         self.media.select(path);
         self.dirty = true;
@@ -639,7 +658,7 @@ impl Gui {
                 self.prefs.media_open = false;
                 self.media.focus = false;
                 self.media.expanded = false;
-                self.prefs.save(self.app.persist);
+                self.prefs.save(self.persists());
             }
             media::Ask::Open(path) => {
                 if bro_media::is_executable(&path) {
@@ -680,6 +699,10 @@ impl Gui {
     /// A key the window doesn't keep for itself: the media panel's while it has the keyboard, else the
     /// workspace's.
     fn key(&mut self, k: crossterm::event::KeyEvent) {
+        if visit::key(self, k) {
+            self.dirty = true;
+            return;
+        }
         if git::key(self, k) || find::key(self, k) {
             self.dirty = true;
             return;
@@ -752,19 +775,23 @@ impl Gui {
                 w.request_user_attention(Some(winit::window::UserAttentionType::Informational));
             }
         }
-        self.dirty |= self.git.update(&mut self.app, !self.occluded && (self.focused_window || self.git.open));
-        if self.media.collect(&self.app) {
+        // (Git and the pictures panel are about this computer's sessions)
+        if !self.app.is_away() {
+            self.dirty |= self.git.update(&mut self.app, !self.occluded && (self.focused_window || self.git.open));
+        }
+        if self.media.collect(self.spaces.home().unwrap_or(&self.app)) {
             self.dirty = true;
         }
         // focus mode is remembered; what was written to sessions that closed goes with them
         if self.app.focus.on != self.prefs.focus {
             self.prefs.focus = self.app.focus.on;
-            self.prefs.save(self.app.persist);
+            self.prefs.save(self.persists());
         }
         let panes = &self.app.panes;
         self.app.focus.retain(|id| panes.contains_key(&id));
         for r in crate::panes::mirror::take_requests() {
             match r {
+                _ if self.app.is_away() => {}
                 crate::panes::mirror::Request::GitPanel => git::toggle(self, None, actions::GitEntry::Panel),
                 crate::panes::mirror::Request::MediaPanel => {
                     if self.git.open {
@@ -773,7 +800,7 @@ impl Gui {
                     }
                     self.prefs.media_open = !self.prefs.media_open;
                     self.media.focus = false;
-                    self.prefs.save(self.app.persist);
+                    self.prefs.save(self.persists());
                     self.dirty = true;
                 }
             }
@@ -904,6 +931,11 @@ impl Gui {
         }
         let mut attempts = 0;
         let band = caption::on() && window.fullscreen().is_none();
+        let arriving = self.shown_at.map_or(1.0, |at| ((now - at).as_secs_f32() / ARRIVE).min(1.0));
+        if arriving >= 1.0 {
+            self.shown_at = None;
+        }
+        let arriving = 1.0 - (1.0 - arriving).powi(3);
         find::reconcile(self);
         let (hits, overlay_grid, painted) = loop {
             attempts += 1;
@@ -936,7 +968,7 @@ impl Gui {
             // end of the tab row
             let window_rect = Rect::new(0.0, 0.0, w, h);
             let buttons = band.then(|| window.is_maximized());
-            let (grid, painted) = draw_all(&mut self.app, &mut ui, window_rect, buttons, &mut self.layout, &mut self.panes, &mut self.tui, &mut self.sidebar, &self.prefs, self.focused_window, self.drag.as_ref(), self.alt_alone, &mut self.git, &mut self.media, &mut self.apps, &mut self.icons);
+            let (grid, painted) = draw_all(&mut self.app, &mut ui, window_rect, buttons, &mut self.layout, &mut self.panes, &mut self.tui, &mut self.sidebar, &self.prefs, self.focused_window, self.drag.as_ref(), self.alt_alone, &mut self.git, &mut self.media, &mut self.apps, &mut self.icons, arriving);
             if self.app.overlay.is_open() || self.app.prefix_armed {
                 self.context_menu = None;
             }
@@ -1097,6 +1129,7 @@ impl Gui {
         let now = Instant::now();
         let mut d = self.app.pane_poll_wait().min(Duration::from_secs(30).saturating_sub(self.last_tick.elapsed()));
         if let Some(expiry) = self.app.toasts.next_expiry() { d = d.min(expiry); }
+        if let Some(wait) = self.spaces.wake().into_iter().chain(self.app.away_wake()).min() { d = d.min(wait); }
         if !self.occluded && (self.focused_window || self.git.open) && let Some(wait) = self.git.wake_in() { d = d.min(wait); }
         if !self.app.overlay.is_open() && let Some(wait) = self.app.screensaver_wake() { d = d.min(wait); }
         d = d.max(Duration::from_millis(1));
@@ -1286,8 +1319,10 @@ fn draw_all(
     media: &mut media::Media,
     apps: &mut apps::Apps,
     icons: &mut icons::Icons,
+    arriving: f32,
 ) -> (Option<overlays::Drawn>, chrome::Painted) {
     theme_editor::begin_frame();
+    let away = app.is_away();
     let overlay_open = app.overlay.is_open();
     let launcher = app.overlay.fills_body() || app.overlay.visible_session_list().is_some();
     // a studio (a Create Slop session with its storyboard) takes the whole window: the sidebar steps aside while
@@ -1306,7 +1341,7 @@ fn draw_all(
     }
     let git_floating = git.open && (git.covers_sessions() || window.w - if sidebar_on { prefs.sidebar_width } else { 0.0 } < 760.0);
     let media_w = if git.open { if git_floating { 0.0 } else { prefs.git_width.max(380.0) } }
-        else if prefs.media_open { prefs.media_width } else { 0.0 };
+        else if prefs.media_open && !away { prefs.media_width } else { 0.0 };
     let buttons_w = if buttons.is_some() { caption::BUTTONS_W } else { 0.0 };
     let side_w = if sidebar_on { prefs.sidebar_width } else { 0.0 };
     let on_screen = if app.full_width && app.stacked() { app.focused().into_iter().collect() } else { app.visible() };
@@ -1393,6 +1428,7 @@ fn draw_all(
     }
     // sidebar
     sidebar::draw_sliding(app, ui, side_r, prefs.sidebar_width, side, focused_window, prefs.media_open && !git.open, media.unseen, icons);
+    let from = ui.group_start();
     // the session tabs, their line carried on under the window's buttons
     if strip_r.h > 0.0 {
         let (tabs, slot) = strip_r.split_right(toggle_w);
@@ -1410,7 +1446,9 @@ fn draw_all(
     // sessions
     if let Some(area) = handoff_area { browser::draw_handoffs(app, ui, area, &handoffs); }
     let mut painted = chrome::Painted::default();
-    if app.tabs.is_empty() {
+    if app.tabs.is_empty() && away {
+        visit::body(app, ui, body);
+    } else if app.tabs.is_empty() {
         welcome::draw(app, ui, Rect::new(body.x - layout::MARGIN, body.y - layout::MARGIN, body.w + 2.0 * layout::MARGIN, body.h + 2.0 * layout::MARGIN), focused_window);
     } else {
         let active = app.focused().filter(|_| !app.side_focus);
@@ -1422,6 +1460,11 @@ fn draw_all(
         chrome::draw_edges(app, ui, layout);
         ui.unclip();
         chrome::scrollbar(ui, layout);
+    }
+    // another computer's workspace comes in over a moment, in place of a cut
+    if arriving < 1.0 {
+        ui.transform_since(from, body.center(), 1.0, Point::new(0.0, (1.0 - arriving) * 6.0), arriving);
+        ui.anim.moving = true;
     }
     // pictures and videos beside the sessions (video and animations only run while you can see them)
     media.set_active((media_r.w > 0.0 && !git.open || media.expanded) && focused_window);
@@ -1529,7 +1572,8 @@ impl ApplicationHandler<UserEvent> for Gui {
 
     fn user_event(&mut self, _el: &ActiveEventLoop, ev: UserEvent) {
         match ev {
-            UserEvent::App(ev) => self.app_event(ev),
+            UserEvent::App(ev) => spaces::event(self, 0, ev),
+            UserEvent::Far(space, ev) => spaces::event(self, space, ev),
             UserEvent::Wake => self.dirty = true,
             UserEvent::Page(m) => self.page_msg(m),
             UserEvent::Apps(m) => self.apps_msg(m),
@@ -1559,6 +1603,8 @@ impl ApplicationHandler<UserEvent> for Gui {
             self.swap_window(el);
         }
         self.pages.idle();
+        spaces::follow(self);
+        spaces::step(self);
         if self.gfx.is_some() && self.first_frame_done {
             script::step(self);
         }
@@ -1646,7 +1692,7 @@ impl ApplicationHandler<UserEvent> for Gui {
                     // every drag ends with the focus (a held tile edge too, which the terminal UI kept); a panel's
                     // edge keeps the width it was dragged to
                     if matches!(self.drag.take(), Some(Drag::Sidebar { .. } | Drag::Media { .. } | Drag::Git { .. })) {
-                        self.prefs.save(self.app.persist);
+                        self.prefs.save(self.persists());
                     }
                     self.pressing = false;
                 }
@@ -1847,13 +1893,17 @@ impl Gui {
             // cut what's selected in a focus view's reply box (nothing selected: the key goes on as before)
             Key::Character(c) if ctrl && !alt && !shift && c.eq_ignore_ascii_case("x") => focus::cut(self),
             Key::Named(NamedKey::F11) => {
-                if let Some(w) = &self.window {
-                    let full = w.fullscreen().is_some();
-                    w.set_fullscreen(if full { None } else { Some(winit::window::Fullscreen::Borderless(None)) });
-                }
+                self.fullscreen();
                 true
             }
             _ => false,
+        }
+    }
+
+    fn fullscreen(&self) {
+        if let Some(w) = &self.window {
+            let full = w.fullscreen().is_some();
+            w.set_fullscreen(if full { None } else { Some(winit::window::Fullscreen::Borderless(None)) });
         }
     }
 

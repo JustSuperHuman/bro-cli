@@ -587,7 +587,7 @@ mod tests {
             "connection":{"enabled":true,"provisioned":true,"broOnline":true,"broVersion":"2.0.1"}
         });
         let text = status(&ready);
-        assert!(!text.contains("What to do") && !text.contains("1. "), "{text}");
+        assert!(!text.contains("What to do") && !text.contains("\n  1. "), "{text}");
         assert!(text.contains("Studio workstation runs Bro 2.0.1; this computer runs"), "{text}");
     }
 

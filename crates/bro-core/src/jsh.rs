@@ -13,6 +13,8 @@
 //!
 //! One [`Login`] per process is shared by the desktop app, the terminal UI, the phone bridge and the CLI:
 //! a sign-in started from the phone shows in the window and the other way round.
+pub mod accounts;
+
 use crate::creds::restrict_permissions;
 use crate::providers::{Model, Provider, ProviderMode};
 use crate::util::{atomic_write, env_str, now_ms, read_json};
@@ -695,13 +697,16 @@ impl Login {
         self.changed();
     }
 
-    /// Revoke the token on the server and forget it here. Without a server answer it is forgotten here anyway.
+    /// Revoke the token on the server and forget it here, with the sign-ins to further accounts ([`accounts`]).
+    /// Without a server answer they are forgotten here anyway.
     pub fn sign_out(&self) -> SignedOut {
         self.cancel();
+        accounts::cancel();
+        let others = accounts::remove_all();
         let Some(stored) = stored() else {
-            return SignedOut { revoked: true, was_signed_in: false };
+            return SignedOut { revoked: others, was_signed_in: false };
         };
-        let result = revoke_token(&stored.origin, &stored.token);
+        let result = revoke_token(&stored.origin, &stored.token).and_then(|_| if others { Ok(()) } else { bail!("another account's sign-in couldn't be revoked") });
         forget();
         self.inner.lock().error = result.as_ref().err().map(|_| {
             "Signed out here, but Just Superhuman couldn't be reached to revoke this device. Revoke it under Account > Devices on console.justsuperhuman.com.".to_string()

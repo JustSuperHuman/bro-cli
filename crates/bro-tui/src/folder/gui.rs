@@ -110,6 +110,7 @@ pub(crate) fn opening(ui: &mut Ui) -> f32 {
 /// `current` is the launcher's folder (checked in the list).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw(p: &mut FolderPicker, ui: &mut Ui, anchor: Rect, page: Rect, current: &Path, act: &dyn Fn(usize) -> Action, focused: bool, k: f32) {
+    p.settle();
     let t = ui.t;
     // as tall as its rows need (room for six at least), growing downwards from just under the bar
     let w = anchor.w.max(320f32.min(page.w - 24.0));
@@ -164,7 +165,7 @@ pub(crate) fn draw(p: &mut FolderPicker, ui: &mut Ui, anchor: Rect, page: Rect, 
     let keys: Vec<(&str, &str)> = if p.pending.is_some() {
         vec![("esc", "cancel")]
     } else {
-        let creates = view.get(p.sel).is_some_and(|(path, kind)| *kind == Kind::Typed && !typed_state(ui, path).1);
+        let creates = view.get(p.sel).is_some_and(|(path, kind)| *kind == Kind::Typed && !p.is_away() && !typed_state(ui, path).1);
         vec![("⏎", if creates { "create and use" } else { "use project" }), ("ctrl+v", "paste path"), ("tab", "complete"), ("↑↓", "move"), ("esc", "cancel")]
     };
     page::hints(ui, Rect { x: footer.x + 4.0, w: footer.w - 4.0, ..footer }, &keys);
@@ -191,7 +192,7 @@ fn draw_rows(p: &FolderPicker, ui: &mut Ui, list: Rect, view: &[(PathBuf, Kind)]
         ui.hit(rr, act(ROW + k));
         let mid = rr.y + rr.h / 2.0;
         // what kind of row it is, as the terminal UI tags it
-        let (file, exists) = if *kind == Kind::Typed { typed_state(ui, path) } else { (false, true) };
+        let (file, exists) = if *kind == Kind::Typed && !p.is_away() { typed_state(ui, path) } else { (false, true) };
         let (icon, ink, tag) = match kind {
             Kind::Typed if file => (I_FILE, t.danger, Some(("file", t.danger))),
             Kind::Typed if !exists => (I_FOLDER_PLUS, t.shine, Some(("create", t.shine))),

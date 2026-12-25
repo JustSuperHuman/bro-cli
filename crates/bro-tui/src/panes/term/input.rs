@@ -164,7 +164,27 @@ impl Term {
         self.send_message(&text);
     }
 
+    /// A message for a session on another computer goes whole to its Bro, which types it in there.
+    fn send_far(&mut self, parts: Vec<Part>) -> Option<Delivery> {
+        let far = self.far.as_ref()?;
+        let delivery = Delivery::default();
+        let (told, errors) = (delivery.clone(), far.errors.clone());
+        far.send(parts, true, move |went| told.set(match went {
+            Ok(()) => DeliveryState::Submitted,
+            Err(why) => {
+                errors.lock().push(why.clone());
+                DeliveryState::Failed(why)
+            }
+        }));
+        self.note_typed();
+        self.scroll = 0;
+        Some(delivery)
+    }
+
     pub fn send_message(&mut self, text: &str) -> Delivery {
+        if let Some(delivery) = self.send_far(vec![Part::Text(text.to_string())]) {
+            return delivery;
+        }
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let wait = self.submit_delay(text.len());
         let bytes = self.paste_bytes(&text);
@@ -185,6 +205,9 @@ impl Term {
     }
 
     pub fn type_command(&mut self, command: &str) -> Delivery {
+        if let Some(delivery) = self.send_far(vec![Part::Text(command.to_string())]) {
+            return delivery;
+        }
         self.queue_input(vec![(command.as_bytes().to_vec(), Duration::from_millis(400))], None)
     }
 
@@ -229,6 +252,9 @@ impl Term {
     }
 
     pub fn send_parts(&mut self, parts: &[Part]) -> Delivery {
+        if let Some(delivery) = self.send_far(parts.to_vec()) {
+            return delivery;
+        }
         let mut steps = vec![];
         let mut bytes = 0;
         for part in parts {
@@ -720,6 +746,26 @@ mod tests {
         let narrow = term.live_screen().unwrap();
         term.follow_resizes()(30, 100);
         assert!(!std::sync::Arc::ptr_eq(&narrow, &term.live_screen().unwrap()), "hosted resize");
+    }
+
+    /// A phone or another computer opening a session grows it, and its program repaints for the new size: the
+    /// bridge has to have that size by then, or the top of the repaint scrolls out of sight.
+    #[test]
+    fn the_bridge_knows_a_hosted_sessions_new_size_before_what_is_drawn_for_it() {
+        let term = term(Harness::Codex);
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = bro_bridge::BridgeConfig { port: 0, automatic_port: false, bind: "127.0.0.1".into(), data_root: dir.path().join("bridge"), web_interface: false };
+        let bridge = bro_bridge::Bridge::start_with(cfg, bro_bridge::StartOptions { import_legacy_token: false }, Box::new(|_| {})).unwrap();
+        term.svc.set_bridge(Some(bridge.clone()));
+        term.svc.bridge_register(term.bridge_meta(&Spawn::default(), None));
+        let rows = term.size().0 + 10;
+        term.follow_resizes()(rows, 100);
+        let repaint = format!("\x1b[HPS> echo hello{}\x1b[1;17H", "\x1b[K\r\n".repeat(usize::from(rows) - 1));
+        term.svc.bridge_output(&term.meta.sid, repaint.as_bytes());
+        let shown = bridge.session_text(&term.meta.sid);
+        term.svc.set_bridge(None);
+        bridge.shutdown();
+        assert_eq!(shown.as_deref(), Some("PS> echo hello"));
     }
 
     #[test]

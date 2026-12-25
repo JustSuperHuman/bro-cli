@@ -1440,6 +1440,23 @@ pub(super) fn rmm_status() -> bro_bridge::rmm::Status {
     }
 }
 
+/// The window on another computer, for captures: on its way there, or turned away.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn visit(svc: &super::Services, state: &str) {
+    use super::visit::At;
+    if !svc.is_demo() {
+        return;
+    }
+    svc.update(|st| {
+        let Some(place) = st.visit.accounts.iter().flat_map(|a| &a.places).find(|p| !p.here && p.blocked.is_none()).cloned() else { return };
+        st.visit.at = match state {
+            "opening" => At::Opening { place, since: std::time::Instant::now() - std::time::Duration::from_secs(1) },
+            "failed" => At::Failed { place, why: "Bro isn’t connected on that computer. Open it there, or turn on “Keep working while bro is closed” in its Session server settings.".into() },
+            _ => At::Here,
+        };
+    });
+}
+
 /// The account's computers for the demo: this one, a laptop with sessions open, a build machine whose Bro is
 /// closed and one with access turned off, so every state the Computers view draws is there to see.
 /// `BRO_DEMO_COMPUTERS=offline` adds a look that couldn't reach the account (the list stays, under the notice);
@@ -1493,5 +1510,18 @@ pub fn fill_computers(st: &mut State) {
             }
         }
     }
+    if !matches!(mode.as_str(), "signedout" | "empty") {
+        // the switcher: this account's, and another one's
+        let row = |id: &str, name: &str, platform: &str, online: bool| json!({"id":id,"name":name,"platform":platform,"enabled":true,"provisioned":true,"broOnline":online,"broLastSeen":now - 26 * 3_600_000,"broVersion":env!("CARGO_PKG_VERSION"),"relay":true});
+        let clinic = json!({"computers":[
+            row("5a1d9e42-8c3a-4f6b-b2d1-9e8f7a6b5c4d", "Reception", "windows", true),
+            row("6b1d9e42-8c3a-4f6b-b2d1-9e8f7a6b5c4d", "Records server", "windows", true),
+            row("8c1d9e42-8c3a-4f6b-b2d1-9e8f7a6b5c4d", "X-ray room", "windows", false),
+        ]});
+        let account = |id: &str, name: &str, main: bool, answer: &serde_json::Value| super::visit::AccountPlaces { id: id.into(), name: name.into(), main, places: super::visit::places(answer, id, name, here, now), failure: None };
+        st.visit.accounts = vec![account("demo", "JustGains Studio", true, &answer), account("demo-clinic", "Harbor Dental", false, &clinic)];
+    }
+    st.visit.checked = true;
+    st.visit.looked = Some(Instant::now());
     st.computers = c;
 }

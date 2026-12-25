@@ -10,6 +10,7 @@ mod alt_hints;
 mod browser_handoff;
 mod commands;
 mod draw;
+pub(crate) mod far;
 mod files;
 pub(crate) mod focus;
 pub(crate) mod dictation;
@@ -29,6 +30,7 @@ mod screensaver;
 mod session_list;
 mod sessions;
 mod side_view;
+pub(crate) mod switcher;
 mod teams;
 mod theme_editor;
 pub(crate) mod tips;
@@ -315,10 +317,14 @@ pub struct App {
     comebacks: Vec<(PaneId, hosting::Comeback)>,
     /// Another bro took over the session server: this one quits, leaving the sessions running.
     pub(crate) taken_over: bool,
+    /// Another computer is on screen: how many of this one's sessions need you (while the switcher is open).
+    pub(crate) waiting_at_home: usize,
     /// Sessions left running in the session server when bro quit.
     pub(crate) left_running: usize,
     /// Quitting handed the sessions to the background bro.
     pub(crate) left_to_background: bool,
+    /// This is the background bro: no session is on a screen here.
+    pub(crate) headless: bool,
     /// Sessions a server that stopped unasked left, while bro asks whether to bring them back.
     lost: Vec<bro_host::SessionInfo>,
     /// Hosted panes held open while the connection to the server is picked up again.
@@ -331,6 +337,8 @@ pub struct App {
     _theme_watcher: Option<notify::RecommendedWatcher>,
     /// the loop pass being timed (slow ones go to `~/.bro/v2-perf.log`)
     perf: crate::perf::Pass,
+    /// This workspace is on another computer.
+    pub(crate) far: Option<far::Side>,
 }
 
 impl App {
@@ -339,6 +347,7 @@ impl App {
         let theme = theme::get(&settings.theme);
         ui::NERD.store(settings.nerd_font && std::env::var_os("BRO_PLAIN").is_none(), std::sync::atomic::Ordering::Relaxed);
         let keymap = Keymap::new(&settings.prefix, &settings.keys);
+        let away = svc.is_away();
         let mut app = App {
             panes: HashMap::new(),
             tabs: vec![],
@@ -437,8 +446,10 @@ impl App {
             quitting: false,
             comebacks: vec![],
             taken_over: false,
+            waiting_at_home: 0,
             left_running: 0,
             left_to_background: false,
+            headless: false,
             lost: vec![],
             held: vec![],
             voice: Default::default(),
@@ -454,7 +465,9 @@ impl App {
             },
             dictation: dictation::ComposerDictation::default(),
             alt_down: None,
-            probe: if cfg!(test) { Default::default() } else { crate::devprobe::Probe::start(tx.clone()) },
+            far: None,
+            // (what a session on another computer calls localhost is that computer)
+            probe: if cfg!(test) || away { Default::default() } else { crate::devprobe::Probe::start(tx.clone()) },
             card_links: vec![],
             last_input: Instant::now(),
             saver: vec![],
@@ -463,9 +476,12 @@ impl App {
         };
         app.seed_projects();
         let t2 = tx.clone();
-        app._theme_watcher = theme::watch(move || {
-            let _ = t2.send(Event::ThemeFilesChanged);
-        });
+        // (this computer's own workspace watches for the whole window)
+        if !app.svc.is_away() {
+            app._theme_watcher = theme::watch(move || {
+                let _ = t2.send(Event::ThemeFilesChanged);
+            });
+        }
         for e in app.keymap.errors.clone() {
             app.toast(Kind::Error, e);
         }
@@ -872,7 +888,7 @@ impl App {
         let focused = self.focused() == Some(id);
         let r = {
             let p = self.panes.get_mut(&id)?;
-            let mut cx = Cx { id, theme: &self.theme, svc: &self.svc, tx: &self.tx, actions: &mut actions, focused };
+            let mut cx = Cx { id, theme: &self.theme, svc: services_for(&self.svc, p.as_ref()), tx: &self.tx, actions: &mut actions, focused };
             f(p.as_mut(), &mut cx)
         };
         self.apply(id, actions);
@@ -962,6 +978,7 @@ impl App {
     /// does with its sessions (their output, the phone bridge, auto-resume, watchdogs) until a window takes over, or
     /// there's nothing left to stand in for: no session runs and bro doesn't start at sign-in.
     pub fn run_headless(&mut self, rx: Receiver<Event>) {
+        self.headless = true;
         // what a session the phone starts gets until a window sizes it
         if self.body.width == 0 {
             self.body = Rect::new(0, 0, 122, 42);
@@ -1012,6 +1029,7 @@ impl App {
         self.svc.set_focused_session(focused.as_deref());
         self.reap();
         self.sync_browser_handoffs();
+        self.far_step();
         self.track_agents();
         self.tick_watchdogs();
         self.update_insights();
@@ -1234,6 +1252,7 @@ impl App {
                 }
             }
             Event::Toast(k, s) => self.raise(k, s),
+            Event::Far(word) => self.far_word(*word),
             Event::OpenLink(uri) => {
                 if !cfg!(test) {
                     let tx = self.tx.clone();
@@ -1257,6 +1276,7 @@ impl App {
             Event::Clipboard(id, got, key) => match got {
                 // focus mode's box shows a picture as itself: no word about paths
                 Some(paths) if self.focus_view(id) => self.focus_attach(id, paths.iter().map(|p| std::path::PathBuf::from(p.trim_matches('"'))).collect()),
+                Some(paths) if self.far_pane(id) => self.give_files(id, paths.iter().map(|p| std::path::PathBuf::from(p.trim_matches('"'))).collect()),
                 Some(paths) => {
                     let text = crate::clip::paste_form(&paths);
                     self.with_pane(id, |p, cx| p.paste(&text, cx));
@@ -1372,6 +1392,11 @@ impl App {
             }
         }
     }
+}
+
+/// The services a pane works with: a session's are its own computer's, a view (Settings) is about this one.
+pub(crate) fn services_for<'a>(svc: &'a Services, pane: &dyn Pane) -> &'a Services {
+    if pane.is_terminal() { svc } else { svc.home() }
 }
 
 #[cfg(test)]

@@ -1,15 +1,16 @@
 [workspace]
 resolver = "3"
 members = ["crates/bro-core", "crates/bro-proxy", "crates/bro-bridge", "crates/bro-host", "crates/bro-tui", "crates/bro-voice", "crates/bro-gfx", "crates/bro-media"]
-exclude = ["vendor/vt100", "vendor/portable-pty"]
+exclude = ["vendor/vt100", "vendor/portable-pty", "vendor/vte"]
 
 # Preserve OSC 8 link targets on cells while scrolling and redrawing terminal panes.
 [patch.crates-io]
 vt100 = { path = "vendor/vt100" }
+vte = { path = "vendor/vte" }
 portable-pty = { path = "vendor/portable-pty" }
 
 [workspace.package]
-version = "2.1.70"
+version = "2.1.74"
 edition = "2024"
 license = "MIT"
 publish = false

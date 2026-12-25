@@ -758,6 +758,31 @@ struct Paint<'a> {
     subs: Option<&'a Subs>,
     opened: Vec<String>,
     quip_hover: Option<quips::Preview>,
+    /// the session is on another computer: its pictures come from there
+    far: Option<FarPictures>,
+}
+
+/// Where the pictures of a session on another computer come from.
+struct FarPictures {
+    on: Arc<crate::panes::far::Computer>,
+    session: String,
+    waker: crate::pane::Waker,
+}
+
+impl FarPictures {
+    fn of(app: &App, id: PaneId) -> Option<FarPictures> {
+        let far = app.panes.get(&id)?.as_term_ref()?.away()?;
+        Some(FarPictures { on: far.on.clone(), session: far.said.id.clone(), waker: crate::pane::Waker::new(id, app.tx.clone()) })
+    }
+
+    fn thumb(&self, path: &Path, media: &mut Media) -> Thumbnail {
+        let waker = self.waker.clone();
+        match self.on.picture(&self.session, &path.to_string_lossy(), move || waker.wake()) {
+            crate::panes::far::Picture::Here(copy) => media.thumb(&copy),
+            crate::panes::far::Picture::Coming => Thumbnail::Loading,
+            crate::panes::far::Picture::No => Thumbnail::Failed,
+        }
+    }
 }
 
 /// The conversation's selectable text as it's drawn: which item, the next piece's place in it and what goes
@@ -868,7 +893,7 @@ struct Card {
 
 impl Paint<'_> {
     fn measuring<'b>(id: PaneId) -> Paint<'b> {
-        Paint { draw: false, id, links: vec![], pictures: vec![], sounds: vec![], media: None, resolve: None, apps: AppPaint::default(), text: TextPaint::default(), find: search::Paint::default(), subs: None, opened: vec![], quip_hover: None }
+        Paint { draw: false, id, links: vec![], pictures: vec![], sounds: vec![], media: None, resolve: None, apps: AppPaint::default(), text: TextPaint::default(), find: search::Paint::default(), subs: None, opened: vec![], quip_hover: None, far: None }
     }
 
     /// Laid-out text about to be drawn at `at`: the selection goes under it, and a drag can land on it.
@@ -956,7 +981,11 @@ fn picture(ui: &mut Ui, p: &mut Paint, path: &Path, r: Rect, rad: f32) {
     }
     let t = ui.t;
     ui.round(r, rad, t.text.with_alpha(0.06));
-    match p.media.as_deref_mut().map(|m| m.thumb(path)) {
+    let far = p.far.as_ref();
+    match p.media.as_deref_mut().map(|m| match far {
+        Some(f) => f.thumb(path, m),
+        None => m.thumb(path),
+    }) {
         Some(Thumbnail::Ready(tex, w, h)) => {
             let (iw, ih) = (w.max(1) as f32, h.max(1) as f32);
             let (ra, ia) = (r.w / r.h.max(1.0), iw / ih);
@@ -988,7 +1017,8 @@ fn step_pictures(steps: &[Step]) -> Vec<PathBuf> {
             continue;
         }
         let Some(path) = s.detail.as_deref().and_then(|d| d.lines().next()).map(|d| PathBuf::from(d.trim().trim_start_matches("file:///"))) else { continue };
-        if path.is_absolute() && crate::focus::is_picture(&path) && !out.contains(&path) {
+        // (another computer's paths may be of another system)
+        if (path.is_absolute() || path.has_root()) && crate::focus::is_picture(&path) && !out.contains(&path) {
             out.push(path);
         }
     }
@@ -1024,7 +1054,8 @@ fn lens_conversation(v: &mut View, s: &Subagent, harness: Option<Harness>) -> Ar
 }
 
 /// Keep parsed items across frames and amend the last affected turn when output arrives.
-fn update_history(v: &mut View, shown: &Option<Arc<Conversation>>, skip: usize, switched: bool, media: &Media, in_lens: bool) {
+/// `not_yours`: its messages didn't come from this computer's clipboard (a subagent's, a session elsewhere).
+fn update_history(v: &mut View, shown: &Option<Arc<Conversation>>, skip: usize, switched: bool, media: &Media, not_yours: bool) {
     let items = shown.as_ref().map(|c| c.items.as_slice()).unwrap_or_default();
     let changed = match (&v.drawn, shown) {
         (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
@@ -1081,14 +1112,14 @@ fn update_history(v: &mut View, shown: &Option<Arc<Conversation>>, skip: usize, 
             .items
             .iter()
             // a subagent's brief came from its agent, not from your pastes
-            .filter(|it| it.source == super::media::Source::Pasted && !in_lens)
+            .filter(|it| it.source == super::media::Source::Pasted && !not_yours)
             .map(|it| (it.at.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64), it.path.clone()))
             .collect();
         v.message_pictures.extend(items[start..]
             .iter()
             .map(|it| match it.as_ref() {
                 Item::You { images, pictures, at_ms, .. } => {
-                    let mut out: Vec<PathBuf> = pictures.iter().map(PathBuf::from).filter(|p| p.is_absolute()).collect();
+                    let mut out: Vec<PathBuf> = pictures.iter().map(PathBuf::from).filter(|p| p.is_absolute() || p.has_root()).collect();
                     if *images > out.len()
                         && let Some(at) = *at_ms
                     {
@@ -1173,7 +1204,7 @@ fn conversation(app: &mut App, ui: &mut Ui, id: PaneId, area: Rect, col: Rect, c
         .unwrap_or_default();
     // the latest items show; earlier ones wait behind a button (a long session stays quick to lay out)
     let skip = items.len().saturating_sub(v.shown.max(HISTORY));
-    update_history(v, &shown, skip, switched, media, lens.is_some());
+    update_history(v, &shown, skip, switched, media, lens.is_some() || app.far_pane(id));
     let narration = &v.narration;
     let pics = &v.message_pictures;
     // the MCP apps' cards: their pages as far as they're read (the first look starts reading one), and how tall
@@ -1324,7 +1355,7 @@ fn conversation(app: &mut App, ui: &mut Ui, id: PaneId, area: Rect, col: Rect, c
         v.sel = None;
     }
     let selectable = TextPaint { sel: v.sel.as_ref().and_then(Sel::span), ..TextPaint::default() };
-    let mut p = Paint { draw: true, id, links: vec![], pictures: vec![], sounds: vec![], media: Some(media), resolve: Some(&mut resolve), apps: AppPaint { cards: Some(&cards), ..AppPaint::default() }, text: selectable, find: search::Paint { search, viewport: search.map(|_| area), ..search::Paint::default() }, subs: Some(subs), opened: vec![], quip_hover: None };
+    let mut p = Paint { draw: true, id, links: vec![], pictures: vec![], sounds: vec![], media: Some(media), resolve: Some(&mut resolve), apps: AppPaint { cards: Some(&cards), ..AppPaint::default() }, text: selectable, find: search::Paint { search, viewport: search.map(|_| area), ..search::Paint::default() }, subs: Some(subs), opened: vec![], quip_hover: None, far: FarPictures::of(app, id) };
     ui.clip(area, 0.0);
     let mut y = area.y + 18.0 - offset + (1.0 - lens_in) * arrive::RISE;
     match lens {
@@ -2710,7 +2741,7 @@ fn reply_box(app: &mut App, ui: &mut Ui, id: PaneId, r: Rect, focused: bool, c: 
     let mut thumbs: Vec<Rect> = vec![];
     let mut over = None;
     if !attachments.is_empty() {
-        let mut p = Paint { draw: true, id, links: vec![], pictures: std::mem::take(&mut v.pictures), sounds: vec![], media: Some(&mut *media), resolve: None, apps: AppPaint::default(), text: TextPaint::default(), find: search::Paint::default(), subs: None, opened: vec![], quip_hover: None };
+        let mut p = Paint { draw: true, id, links: vec![], pictures: std::mem::take(&mut v.pictures), sounds: vec![], media: Some(&mut *media), resolve: None, apps: AppPaint::default(), text: TextPaint::default(), find: search::Paint::default(), subs: None, opened: vec![], quip_hover: None, far: None };
         for (n, path) in attachments.iter().enumerate() {
             let pr = Rect::new(r.x + pad_x + n as f32 * (ATTACHED + 8.0), top, ATTACHED, ATTACHED);
             if pr.right() > r.right() - pad_x {
@@ -3736,6 +3767,10 @@ pub fn click(g: &mut Gui, id: PaneId, n: usize, p: Point, count: u32) {
         n if (SHOW_ATTACHED..MENU_ROW).contains(&n) => {
             let path = g.app.focus.drafts.get(&id).and_then(|d| d.attachments.get(n - SHOW_ATTACHED)).map(|a| a.path.clone());
             if let Some(path) = path {
+                // one on another computer opens like any of its files
+                if g.app.far_pane(id) {
+                    return g.app.open_far_file(id, path.to_string_lossy().into_owned(), None, None);
+                }
                 let owner = super::media::owner(&g.app, id);
                 g.media.add(path.clone(), super::media::Source::Opened, owner, None);
                 g.show_media(&path);
@@ -4140,7 +4175,7 @@ mod tests {
         let subs = Subs::new(None, &[Some(&conv)]);
         let launch = |id: &str| Step { id: id.into(), ..step(StepKind::Agent, "Started", StepState::Done) };
         let steps = [launch("a1"), launch("a2"), step(StepKind::Read, "Read a.rs", StepState::Done)];
-        let paint = |draw: bool| Paint { draw, id: 7, links: vec![], pictures: vec![], sounds: vec![], media: None, resolve: None, apps: AppPaint::default(), text: TextPaint::default(), find: search::Paint::default(), subs: Some(&subs), opened: vec![], quip_hover: None };
+        let paint = |draw: bool| Paint { draw, id: 7, links: vec![], pictures: vec![], sounds: vec![], media: None, resolve: None, apps: AppPaint::default(), text: TextPaint::default(), find: search::Paint::default(), subs: Some(&subs), opened: vec![], quip_hover: None, far: None };
         let measured = did(&mut ui, &c, &steps, 3, Point::new(20.0, 0.0), 680.0, false, &mut paint(false));
         let mut p = paint(true);
         let drawn = did(&mut ui, &c, &steps, 3, Point::new(20.0, 0.0), 680.0, false, &mut p);
@@ -4255,7 +4290,7 @@ mod tests {
     fn links_are_web_addresses_and_the_files_the_session_finds() {
         let spans = markdown::inline("see [docs](https://docs.rs/x), `src/focus.rs:12` and notes.txt");
         let mut found = |m: &FileLinkMatch| (m.path == "src/focus.rs").then(|| Arc::<str>::from(format!("file:///F:/app/{}#L{}", m.path, m.line.unwrap_or(0)).as_str()));
-        let mut p = Paint { draw: true, id: 1, links: vec![], pictures: vec![], sounds: vec![], media: None, resolve: Some(&mut found), apps: AppPaint::default(), text: TextPaint::default(), find: search::Paint::default(), subs: None, opened: vec![], quip_hover: None };
+        let mut p = Paint { draw: true, id: 1, links: vec![], pictures: vec![], sounds: vec![], media: None, resolve: Some(&mut found), apps: AppPaint::default(), text: TextPaint::default(), find: search::Paint::default(), subs: None, opened: vec![], quip_hover: None, far: None };
         let links = link_ranges(&spans, &mut p);
         let text = markdown::plain(&spans);
         let got: Vec<(&str, &str)> = links.iter().map(|(r, t)| (&text[r.clone()], t.as_str())).collect();

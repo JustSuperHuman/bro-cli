@@ -74,7 +74,7 @@ fn icon_for(a: Act) -> &'static str {
         Profiles => "account",
         Proxy => "proxy",
         Bridge => "bridge",
-        Computers => "remote",
+        SwitchComputer | Computers => "remote",
         Settings | QuickInstall => "settings",
         Sounds => "sound",
         Skills | Quips => "skills",

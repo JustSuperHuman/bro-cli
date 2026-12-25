@@ -21,7 +21,7 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import { Bridge, host, message, send, useQuery } from "./bridge";
+import { Bridge, host, message, send, switchComputer, useQuery, visiting, visitTheme } from "./bridge";
 import {
   byAttention,
   detail,
@@ -56,7 +56,7 @@ export function Desk({ initial, disconnect }: { initial: Workspace; disconnect: 
   const [overlay, setOverlay] = useState<Overlay>();
   const [mobile, setMobile] = useState(false);
   const [hidden, setHidden] = useState(() => localStorage.getItem("bro.sidebar") === "hidden");
-  const [theme, setTheme] = useState(() => localStorage.getItem("bro.theme") || "graphite");
+  const [theme, setTheme] = useState(() => visitTheme || localStorage.getItem("bro.theme") || "graphite");
   const [filter, setFilter] = useState("");
   const [folded, setFolded] = useState<Set<string>>(() => new Set());
   const [recents, setRecents] = useState(false);
@@ -242,6 +242,19 @@ export function Desk({ initial, disconnect }: { initial: Workspace; disconnect: 
             <PanelLeft />
           </IconButton>
         </header>
+        {visiting &&
+          (switchComputer ? (
+            <button className="system" title="Switch computer" onClick={switchComputer}>
+              <Monitor />
+              <span className="clip">{visiting}</span>
+              <ChevronDown />
+            </button>
+          ) : (
+            <div className="system">
+              <Monitor />
+              <span className="clip">{visiting}</span>
+            </div>
+          ))}
         <button className="primary new" onClick={() => launch(current)}>
           <Plus />
           New session<kbd>Alt N</kbd>
@@ -446,11 +459,13 @@ export function Desk({ initial, disconnect }: { initial: Workspace; disconnect: 
           <div className="settings">
             <h3>{initial.webAccount || host}</h3>
             <p>
-              {initial.webAccount
-                ? "Signed in with Just Superhuman"
-                : initial.local
-                  ? "On this computer"
-                  : "Paired with an access token"}{" "}
+              {visiting
+                ? "Open through your Just Superhuman account"
+                : initial.webAccount
+                  ? "Signed in with Just Superhuman"
+                  : initial.local
+                    ? "On this computer"
+                    : "Paired with an access token"}{" "}
               · Bro {data.hosts?.find((h) => h.current)?.version}
             </p>
             <div className="row">
@@ -466,7 +481,7 @@ export function Desk({ initial, disconnect }: { initial: Workspace; disconnect: 
                 </button>
               </div>
             </div>
-            {!initial.webAccount && initial.server.urls.length > 0 && (
+            {!visiting && !initial.webAccount && initial.server.urls.length > 0 && (
               <details>
                 <summary>Connection links</summary>
                 <p>
@@ -487,22 +502,24 @@ export function Desk({ initial, disconnect }: { initial: Workspace; disconnect: 
                 tab. Alt T tiles the project.
               </p>
             </details>
-            <button
-              className="secondary"
-              onClick={() =>
-                disconnect().catch((e) => {
-                  close();
-                  setError(message(e));
-                })
-              }
-            >
-              <LogOut />
-              {initial.webAccount
-                ? "Sign out"
-                : initial.local
-                  ? "Open sign-in screen"
-                  : "Disconnect and forget token"}
-            </button>
+            {!visiting && (
+              <button
+                className="secondary"
+                onClick={() =>
+                  disconnect().catch((e) => {
+                    close();
+                    setError(message(e));
+                  })
+                }
+              >
+                <LogOut />
+                {initial.webAccount
+                  ? "Sign out"
+                  : initial.local
+                    ? "Open sign-in screen"
+                    : "Disconnect and forget token"}
+              </button>
+            )}
           </div>
         </Dialog>
       )}

@@ -6,6 +6,20 @@ If the file arrives later, turn the switch on again or run `bro computers enable
 
 Everything Bro does on another computer goes through that account connection. There is no address to type, no port to open and no key to copy: a computer is reachable when it is on your account, its access is on and Bro is running there.
 
+## Switch to another computer
+
+The computer you're on is named under **bro** at the top of the sidebar. Click the name, or press `alt+shift+C`, and pick another. The same window now shows that computer's projects, sessions and terminals, drawn like your own. You can start a session with its logins in one of its folders, type in one that's running, read its conversation in Focus View, answer what it asks and close it. To come home, click the name again and pick this computer, the first in the list. Your sessions here keep running while you're away, and the list says when one of them needs you.
+
+Leaving a computer ends nothing on it. Bro keeps its place for ten minutes, so going back is immediate. If the connection drops, **reconnecting** shows beside the name until it's back.
+
+Some things belong to the computer they run on and aren't offered while you're on another: Git, the media panel, tasks, watchdogs, profiles, and continuing or forking an earlier session. Your theme, keys and settings stay your own.
+
+A computer can be opened when its access is on (**Phone and web access** is enough) and Bro is running there. The list says why when it can't. To keep a computer reachable with its window closed, turn on **Keep working while bro is closed** in its Session server settings.
+
+The list covers every account you're signed in to here. **Add an account** opens the approval page in your browser: choose the other account there, check the code and approve. Bro can't see who is signed in to your browser, so the page asks you to confirm that this Bro is yours and which account it may use. You do it once for each account on a computer, not each time you switch. Each account is a separate sign-in that reaches that account's computers and nothing else. Bro itself stays on the account it had. Point at an added account's name in the list to sign out of it. Signing out of Bro signs out of them all.
+
+In the terminal interface, the computer you pick opens in your browser.
+
 ## The Computers view
 
 Open it from the palette (search "computers"). It lists every computer on your account, this one first, with a dot for whether each can run sessions right now and a few words on where it stands ("ready · 3 sessions", "closed · last open 2 hr ago", "access turned off").
@@ -14,7 +28,7 @@ Pick one to see more:
 
 - A computer that is ready shows its sessions, the ones waiting on someone first, with what each is doing and how long a request there and back took.
 - A computer that isn't shows the four links between here and it (this computer, Just Superhuman, that computer, Bro there), which of them answered, and what fixes the first one that didn't.
-- **System desktop** opens its screen in your browser. **Run bro ctl there** points `bro ctl` at it; the same button brings it back. **Install Bro there** or **Update Bro there** appears for a Windows computer that has no Bro or an older one.
+- **Open** switches this window to its Bro. **System desktop** opens its screen in your browser. **Run bro ctl there** points `bro ctl` at it; the same button brings it back. **Install Bro there** or **Update Bro there** appears for a Windows computer that has no Bro or an older one.
 
 The list is kept while Bro looks again, and when a look fails: a notice above it says the account couldn't be reached, and the header says how old the list is.
 
@@ -30,7 +44,7 @@ Who can open a computer from a phone is who can reach it anywhere else on the ac
 
 Bro older than 2.1.58 can't be opened this way. The app says so, and the computer's page still offers its desktop and command line.
 
-Bro on a computer reaches the computers on the account it is signed in to. Your other accounts, and staff access to customers' computers, open from the phone app or the console.
+Bro on a computer reaches the computers on the accounts signed in to there: its own, and any you added in the switcher. Staff access to customers' computers opens from the phone app or the console.
 
 ## From a terminal
 

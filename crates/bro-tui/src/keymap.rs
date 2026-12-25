@@ -61,6 +61,8 @@ pub enum Act {
     Bridge,
     /// Computers: the computers on your Just Superhuman account, their sessions, and where `bro ctl` runs.
     Computers,
+    /// The computer switcher: work in another of your computers' Bro.
+    SwitchComputer,
     /// Token totals per login (the ⓘ on the sidebar's usage).
     Stats,
     /// Claude Code privacy / update / behaviour presets.
@@ -153,7 +155,7 @@ impl Act {
         v.extend((0..=9).map(ShowTab));
         v.extend([LastTab, NextTab, PrevTab, FocusSidebar, ToggleSidebar]);
         v.extend([Split, SplitRight, SplitDown, TileAll, Zoom, Grow, Shrink, Flip, FlipAll, Focus, FocusLeft, FocusRight, FocusUp, FocusDown, ResizeLeft, ResizeRight, ResizeUp, ResizeDown]);
-        v.extend([Tasks, Usage, UsageDetails, Stats, Profiles, Proxy, ToggleProxyMode, ToggleTrim, Bridge, Computers, Settings, WatchdogPrompt, QuickInstall, Sounds, Quips, Skills, Setup, RefreshUsage, Media, Git]);
+        v.extend([Tasks, Usage, UsageDetails, Stats, Profiles, Proxy, ToggleProxyMode, ToggleTrim, Bridge, SwitchComputer, Computers, Settings, WatchdogPrompt, QuickInstall, Sounds, Quips, Skills, Setup, RefreshUsage, Media, Git]);
         v.extend([Palette, Help, Themes, ToggleIcons, ToggleAutoResume, ToggleCaveman, RestartServer, Quit]);
         v
     }
@@ -203,6 +205,7 @@ impl Act {
             Proxy => "proxy".into(),
             Bridge => "bridge".into(),
             Computers => "computers".into(),
+            SwitchComputer => "switch_computer".into(),
             Stats => "stats".into(),
             Settings => "settings".into(),
             QuickInstall => "quick_install".into(),
@@ -239,6 +242,12 @@ impl Act {
             RestartServer => "restart_server".into(),
             Quit => "quit".into(),
         }
+    }
+
+    /// Its name as words: "Quick install".
+    pub fn title(self) -> String {
+        let name = self.name().replace('_', " ");
+        name[..1].to_uppercase() + &name[1..]
     }
 
     pub fn from_name(s: &str) -> Option<Act> {
@@ -290,6 +299,7 @@ impl Act {
             Profiles => "profiles: accounts and logins".into(),
             Proxy => "proxy: routes and live requests".into(),
             Bridge => "bridge: phone / web pairing".into(),
+            SwitchComputer => "switch computer: work in Bro on another of your computers".into(),
             Computers => "computers: the computers on your Just Superhuman account · which can run sessions now, what's in the way of the others, their sessions, where bro ctl runs".into(),
             Stats => "stats: tokens per login — lifetime, last 24h / 7d / 30d".into(),
             Settings => "settings: bro options and Claude Code privacy, updates and long-run presets".into(),
@@ -335,7 +345,7 @@ impl Act {
             NewSession | QuickAgent | NewShell | Rename | Close | Attention | Continue | Reload | ForkConversation | Orchestrator | CreateSlop | SwitchLogin | CloseProject | OpenClipboardFolder | OpenedFile | AgentFiles | Team | Watchdog => Group::Sessions,
             NextSession | PrevSession | NextProject | PrevProject | Jump(_) | ShowTab(_) | LastTab | NextTab | PrevTab | FocusSidebar | ToggleSidebar => Group::Navigate,
             Split | SplitRight | SplitDown | TileAll | Zoom | Grow | Shrink | Flip | FlipAll | Focus | FocusLeft | FocusRight | FocusUp | FocusDown | ResizeLeft | ResizeRight | ResizeUp | ResizeDown => Group::Panes,
-            Tasks | Usage | UsageDetails | Stats | Profiles | Proxy | ToggleProxyMode | ToggleTrim | Bridge | Computers | Settings | WatchdogPrompt | QuickInstall | Sounds | Quips | Skills | Setup | RefreshUsage | Media | Git => Group::Views,
+            Tasks | Usage | UsageDetails | Stats | Profiles | Proxy | ToggleProxyMode | ToggleTrim | Bridge | SwitchComputer | Computers | Settings | WatchdogPrompt | QuickInstall | Sounds | Quips | Skills | Setup | RefreshUsage | Media | Git => Group::Views,
             Palette | Help | Themes | ToggleIcons | ToggleAutoResume | ToggleCaveman | RestartServer | Quit => Group::App,
         }
     }
@@ -387,6 +397,7 @@ impl Act {
             Profiles => vec!["alt+o"],
             Proxy => vec!["alt+y"],
             Bridge => vec!["alt+g"],
+            SwitchComputer => vec!["alt+C"],
             Settings => vec!["alt+,"],
             Media => vec!["alt+m"],
             Git => vec!["ctrl+shift+g"],
@@ -460,7 +471,7 @@ impl Act {
             Setup => vec!["e"],
             Media => vec!["m"],
             Git => vec!["G"],
-            Split | Focus | ShowTab(_) | ToggleProxyMode | ToggleTrim | ToggleAutoResume | ToggleCaveman | WatchdogPrompt | OpenClipboardFolder | Sounds | Quips | Skills | Computers | RestartServer | ForkConversation => vec![],
+            Split | Focus | ShowTab(_) | ToggleProxyMode | ToggleTrim | ToggleAutoResume | ToggleCaveman | WatchdogPrompt | OpenClipboardFolder | Sounds | Quips | Skills | SwitchComputer | Computers | RestartServer | ForkConversation => vec![],
         }
     }
 }

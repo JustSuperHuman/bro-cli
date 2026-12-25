@@ -10,6 +10,7 @@
 //! `rune:<welcome|boot|queued>` (the demo's Rune scenes: every session closed, the focused one starting, or waiting
 //! its turn to resume), `rune:<working|finish|toast>` (the sessions you aren't in set to work, then finished, for
 //! the finish celebration; two toasts),
+//! `visit:<opening|failed|off>` (the demo's window on another computer),
 //! `shot:<file.png>`, `exit`.
 
 use super::Gui;
@@ -58,6 +59,8 @@ pub enum Step {
     Storyboard(std::path::PathBuf),
     /// Demo-only: the states the Rune scenes show in (the welcome screen, a session starting, a queued resume).
     RuneFixture(String),
+    /// Demo-only: on another computer (`opening`, `failed`), or back (`off`).
+    VisitFixture(String),
     Exit,
 }
 
@@ -129,6 +132,7 @@ fn parse(raw: &str) -> Option<Step> {
         "project" => Step::Project(std::path::PathBuf::from(arg.trim())),
         "storyboard" => Step::Storyboard(std::path::PathBuf::from(arg.trim())),
         "rune" if matches!(arg, "welcome" | "boot" | "queued" | "working" | "finish" | "toast") => Step::RuneFixture(arg.into()),
+        "visit" if matches!(arg, "opening" | "failed" | "off") => Step::VisitFixture(arg.into()),
         "exit" => Step::Exit,
         _ => return None,
     })
@@ -278,6 +282,7 @@ pub fn step(g: &mut Gui) {
                 let id = g.app.open_storyboard(from, project, true);
                 g.app.focus_pane(id);
             }
+            Step::VisitFixture(state) => crate::services::demo::visit(g.app.svc.home(), &state),
             Step::Exit => {
                 g.app.quit = true;
                 g.script.active = false;

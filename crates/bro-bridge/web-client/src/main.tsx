@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ArrowLeft, ArrowUpRight, KeyRound, LoaderCircle, Monitor } from "lucide-react";
-import { Failure, connect, forget, host, message, send } from "./bridge";
+import { Failure, connect, forget, host, message, send, switchComputer, visiting, visitTheme } from "./bridge";
 import { pairingToken, type Workspace } from "./model";
 import { ErrorLine, Knot, Logo } from "./ui";
 import { Desk } from "./Desk";
@@ -175,16 +175,45 @@ function Login({
   );
 }
 
+// Another computer's Bro that stopped answering: the way back in is to ask again, not to sign in here.
+function Away({ enter, reason }: { enter: (w: Workspace) => void; reason?: string }) {
+  const [error, setError] = useState(reason);
+  const [busy, setBusy] = useState(false);
+  async function retry() {
+    setBusy(true);
+    try {
+      enter(await connect());
+    } catch (e) {
+      setError(message(e));
+      setBusy(false);
+    }
+  }
+  return (
+    <main className="gateway">
+      <div className="signin">
+        <Logo large />
+        <h1>{visiting} isn’t answering</h1>
+        <ErrorLine error={error} />
+        <button className="primary" onClick={retry} disabled={busy}>
+          {busy ? "Connecting…" : "Try again"}
+        </button>
+        {switchComputer && <button onClick={switchComputer}>Switch computer</button>}
+      </div>
+    </main>
+  );
+}
+
 function App() {
   const [data, setData] = useState<Workspace>();
   const [ready, setReady] = useState(false);
   const [reason, setReason] = useState<string>();
   const [local, setLocal] = useState(false);
   useEffect(() => {
+    if (visitTheme) document.documentElement.dataset.theme = visitTheme;
     connect()
       .then(setData)
       .catch((e) => {
-        if (e instanceof Failure && e.status === 401) forget();
+        if (e instanceof Failure && e.status === 401 && !visiting) forget();
         else setReason(message(e));
       })
       .finally(() => setReady(true));
@@ -209,6 +238,7 @@ function App() {
         <Logo large />
       </main>
     );
+  if (!data && visiting) return <Away enter={setData} reason={reason} />;
   if (!data) return <Login enter={setData} local={local} initialError={reason} />;
   return <Desk initial={data} disconnect={disconnect} />;
 }

@@ -1,15 +1,28 @@
 import { useEffect, useState } from "react";
-import { pairingToken, type Session, type Workspace } from "./model";
+import { needsKey, pairingToken, type Session, type Workspace } from "./model";
 
 const key = "terminal-web-access-token";
 const initial = new URL(location.href);
 let token = pairingToken(location.href) || sessionStorage.getItem(key) || localStorage.getItem(key) || "";
-if (initial.searchParams.has("token") || initial.searchParams.has("access_token")) {
-  initial.searchParams.delete("token");
-  initial.searchParams.delete("access_token");
+// In the desktop's window this page is another computer's Bro, reached through the account. Bro handles the
+// signing in and says which computer it is and which theme the desktop wears; a reload keeps both.
+const kept = (name: string) => {
+  const given = initial.searchParams.get(name);
+  if (given) sessionStorage.setItem("bro.visit." + name, given);
+  return given || sessionStorage.getItem("bro.visit." + name) || "";
+};
+export const visiting = kept("computer");
+export const visitTheme = visiting && kept("theme");
+// its key too, before the first answer: a reload while the other computer is still being reached keeps the visit
+if (visiting && token) sessionStorage.setItem(key, token);
+if (initial.search) {
+  for (const name of ["token", "access_token", "computer", "theme"]) initial.searchParams.delete(name);
   history.replaceState(null, "", initial);
 }
-export const host = location.host;
+export const host = visiting || location.host;
+// Bro's window lists the other computers. A visit shown in the browser has nothing to ask.
+const ipc = (window as { ipc?: { postMessage(message: string): void } }).ipc;
+export const switchComputer = visiting && ipc ? () => ipc.postMessage("switch") : undefined;
 export const sessionPath = (id: string) => "/api/sessions/" + encodeURIComponent(id);
 export const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -73,7 +86,7 @@ export async function blob(path: string, signal?: AbortSignal) {
 export async function connect(input = token) {
   token = input;
   const data = await get<Workspace>("/api/bootstrap", AbortSignal.timeout(15000));
-  if (data.webAccount || data.local) token = "";
+  if (!needsKey(data, !!visiting)) token = "";
   if (token) sessionStorage.setItem(key, token);
   return data;
 }
@@ -139,6 +152,8 @@ export class Bridge {
           for (const sessionId of this.viewers.keys())
             this.write({ type: "subscribe", sessionId, slot: sessionId });
         }
+        // in order with the output, which is drawn for the size it follows
+        if (event.type === "session" && event.session) this.viewers.get(event.session.id)?.("", false, event.session);
         if (event.type === "snapshot" || event.type === "output") {
           this.viewers.get(event.sessionId!)?.(
             event.screen ?? event.data ?? "",

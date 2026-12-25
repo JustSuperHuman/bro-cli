@@ -295,6 +295,21 @@ mod tests {
     }
 
     #[test]
+    fn text_survives_a_read_that_ends_anywhere_inside_it() {
+        let text = "éa世b😀c";
+        let whole = Mirror::standalone();
+        whole.resize(3, 20);
+        whole.feed(text.as_bytes());
+        for cut in 0..=text.len() {
+            let m = Mirror::standalone();
+            m.resize(3, 20);
+            m.feed(&text.as_bytes()[..cut]);
+            m.feed(&text.as_bytes()[cut..]);
+            assert_eq!(screen_text(&m), screen_text(&whole), "cut after {cut} bytes");
+        }
+    }
+
+    #[test]
     fn hosted_snapshot_keeps_narrow_input_repaints_in_the_same_rows() {
         let live = Mirror::standalone();
         let attached = Mirror::standalone();

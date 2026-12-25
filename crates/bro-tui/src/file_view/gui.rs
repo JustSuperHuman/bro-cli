@@ -721,6 +721,28 @@ fn buttons(s: &FileView) -> &'static [Button] {
     const BROWSER: Button = Button { key: "o", label: "browser", target: SYSTEM };
     const PAGE: &[Button] = &[TEXT[0], BROWSER, TEXT[2], TEXT[3], TEXT[4], Button { key: "m", label: "source", target: RENDERED }];
     const PAGE_SOURCE: &[Button] = &[TEXT[0], BROWSER, TEXT[2], TEXT[3], TEXT[4], Button { key: "m", label: "page", target: RENDERED }];
+    // a file on another computer: this one has a copy to look at, not the file to edit or its folder
+    if s.away().is_some() {
+        const TEXT_AWAY: &[Button] = &[TEXT[1], TEXT[3], TEXT[4]];
+        const MD_RENDERED_AWAY: &[Button] = &[TEXT[1], TEXT[3], TEXT[4], MD_RENDERED[5]];
+        const MD_SOURCE_AWAY: &[Button] = &[TEXT[1], TEXT[3], TEXT[4], MD_SOURCE[5]];
+        const PAGE_AWAY: &[Button] = &[BROWSER, TEXT[3], TEXT[4], PAGE[5]];
+        const PAGE_SOURCE_AWAY: &[Button] = &[BROWSER, TEXT[3], TEXT[4], PAGE_SOURCE[5]];
+        const MEDIA_AWAY: &[Button] = &[MEDIA[0], MEDIA[2]];
+        const FAILED_AWAY: &[Button] = &[FAILED[2]];
+        return match &s.body {
+            Body::Text(_) if s.can_render() => match (s.is_markdown(), s.rendered) {
+                (true, true) => MD_RENDERED_AWAY,
+                (true, false) => MD_SOURCE_AWAY,
+                (false, true) => PAGE_AWAY,
+                (false, false) => PAGE_SOURCE_AWAY,
+            },
+            Body::Text(_) => TEXT_AWAY,
+            Body::Media(_) => MEDIA_AWAY,
+            Body::Failed { path: Some(_), .. } => FAILED_AWAY,
+            _ => &[],
+        };
+    }
     match &s.body {
         Body::Text(_) if s.can_render() && !s.is_markdown() => {
             if s.rendered {

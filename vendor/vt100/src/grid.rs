@@ -484,18 +484,14 @@ impl Grid {
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
-        for col in pos.col..size.cols {
-            row.erase(col, attrs);
-        }
+        row.erase_run(pos.col, size.cols, attrs);
     }
 
     pub fn erase_row_backward(&mut self, attrs: crate::attrs::Attrs) {
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
-        for col in 0..=pos.col.min(size.cols - 1) {
-            row.erase(col, attrs);
-        }
+        row.erase_run(0, pos.col.min(size.cols - 1) + 1, attrs);
     }
 
     pub fn insert_cells(&mut self, count: u16) {
@@ -510,7 +506,8 @@ impl Grid {
                 .unwrap()
                 .is_wide_continuation();
         let row = self.current_row_mut();
-        for _ in 0..count {
+        // more than a row's worth pushes everything out all the same
+        for _ in 0..count.min(size.cols + 1) {
             if wide {
                 row.get_mut(pos.col).unwrap().set_wide_continuation(false);
             }
@@ -536,13 +533,15 @@ impl Grid {
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
-        for col in pos.col..((pos.col.saturating_add(count)).min(size.cols)) {
-            row.erase(col, attrs);
-        }
+        row.erase_run(
+            pos.col,
+            pos.col.saturating_add(count).min(size.cols),
+            attrs,
+        );
     }
 
     pub fn insert_lines(&mut self, count: u16) {
-        for _ in 0..count {
+        for _ in 0..count.min(self.size.rows) {
             self.rows.remove(usize::from(self.scroll_bottom));
             self.rows.insert(usize::from(self.pos.row), self.new_row());
             // self.scroll_bottom is maintained to always be a valid row
@@ -560,15 +559,22 @@ impl Grid {
 
     pub fn scroll_up(&mut self, count: u16) {
         for _ in 0..(count.min(self.size.rows - self.scroll_top)) {
-            self.rows
-                .insert(usize::from(self.scroll_bottom) + 1, self.new_row());
-            let mut removed = self.rows.remove(usize::from(self.scroll_top));
-            if self.scrollback_len > 0 && !self.scroll_region_active() {
-                removed.forget_text();
-                self.scrollback.push_back(removed);
-                while self.scrollback.len() > self.scrollback_len {
+            // the row that leaves at the top is emptied and comes back at the bottom
+            let keep = self.scrollback_len > 0 && !self.scroll_region_active();
+            let region = &mut self.rows[usize::from(self.scroll_top)
+                ..=usize::from(self.scroll_bottom)];
+            region.rotate_left(1);
+            let Some(leaving) = region.last_mut() else {
+                return;
+            };
+            if !keep {
+                leaving.clear(crate::attrs::Attrs::DEFAULT);
+            } else {
+                let removed = leaving.archive();
+                while self.scrollback.len() >= self.scrollback_len {
                     self.scrollback.pop_front();
                 }
+                self.scrollback.push_back(removed);
                 if self.scrollback_offset > 0 {
                     self.scrollback_offset =
                         self.scrollback.len().min(self.scrollback_offset + 1);
@@ -578,7 +584,7 @@ impl Grid {
     }
 
     pub fn scroll_down(&mut self, count: u16) {
-        for _ in 0..count {
+        for _ in 0..count.min(self.size.rows) {
             self.rows.remove(usize::from(self.scroll_bottom));
             self.rows
                 .insert(usize::from(self.scroll_top), self.new_row());
@@ -681,6 +687,10 @@ impl Grid {
             let mut prev_pos = self.pos;
             self.pos.col = 0;
             let scrolled = self.row_inc_scroll(1);
+            // on a screen one row high the row that wrapped is gone
+            if scrolled > prev_pos.row {
+                return;
+            }
             prev_pos.row -= scrolled;
             let new_pos = self.pos;
             self.drawing_row_mut(prev_pos.row)

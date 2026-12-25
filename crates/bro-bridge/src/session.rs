@@ -111,6 +111,23 @@ pub(crate) struct Session {
     /// When insights last produced a `session` event, and whether one is queued.
     pub insights_published: Option<Instant>,
     pub insights_scheduled: bool,
+    /// Since when a client's new agent has been starting; None once its reply box has been up.
+    starting: Option<Instant>,
+}
+
+/// How long an agent may be thought of as starting. Past it, a message goes through as it is.
+const STARTING_AT_MOST: Duration = Duration::from_secs(180);
+
+/// What a message sent to a session now would meet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Intake {
+    Ready,
+    /// Its reply box isn't up yet: keys typed now are lost, or land in whatever draws first.
+    Starting,
+    /// A question that text can't answer. Its Enter would pick an option, and Claude Code's folder question
+    /// starts on "No, exit".
+    Asking(String),
+    Ended,
 }
 
 /// One session as the orchestrator and the composed-input context see it,
@@ -122,6 +139,12 @@ pub(crate) struct SessionView {
     /// The question an agent is blocked on, when one is rendered.
     pub prompt: Option<Value>,
     pub bracketed_paste: bool,
+}
+
+/// A line of an agent's reply box: its caret, after any frame. Claude's rule fills the row above it to the last
+/// column, which makes the two one line of text.
+fn reply_box(line: &str) -> bool {
+    line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '\u{2500}'..='\u{257f}')).starts_with(['❯', '›'])
 }
 
 impl Session {
@@ -147,6 +170,7 @@ impl Session {
             media: Vec::new(),
             insights_published: None,
             insights_scheduled: false,
+            starting: None,
         }
     }
 
@@ -185,6 +209,9 @@ impl Session {
         let waiting = observation.agent.is_some() && (self.screen_limit.is_some()
             || bro_core::terminal_prompt::waiting(&text.lines().map(str::to_string).collect::<Vec<_>>())
             || prompt::detect_prompt(&text).is_some());
+        if self.starting.is_some() && !waiting && text.lines().any(reply_box) {
+            self.starting = None;
+        }
         let activity = agents::activity(&observation, waiting).map(str::to_owned);
         let agent = observation.agent.map(|agent| agent.id().to_owned());
         let source = observation.source.map(str::to_owned);
@@ -267,12 +294,46 @@ impl Session {
 
     /// The composed-input context (`GET /api/sessions/{id}/input-context`).
     pub fn input_context(&self) -> Value {
-        prompt::input_context(
+        let mut context = prompt::input_context(
             &self.summary,
             &self.plain_text(),
             self.parser.screen().bracketed_paste(),
             self.parser.screen().application_cursor(),
-        )
+        );
+        context["starting"] = Value::Bool(self.is_starting());
+        context
+    }
+
+    /// Claude Code and Codex draw a reply box when they can take a message; other programs have no such mark.
+    pub(crate) fn mark_starting(&mut self) {
+        if matches!(self.agent_hint, Some(agents::Agent::Claude | agents::Agent::Codex)) {
+            self.starting = Some(Instant::now());
+            self.observe();
+        }
+    }
+
+    fn is_starting(&self) -> bool {
+        self.starting.is_some_and(|since| since.elapsed() < STARTING_AT_MOST)
+    }
+
+    /// As of the last observation.
+    pub(crate) fn intake(&self) -> Intake {
+        if self.summary.status != "running" {
+            return Intake::Ended;
+        }
+        let rows: Vec<String> = self.plain_text().lines().map(str::to_string).collect();
+        if let Some(choice) = self.summary.agent.as_ref().and_then(|_| bro_core::terminal_prompt::choice(&rows))
+            && (self.is_starting() || choice.question.starts_with("Trust this folder?") || bro_core::terminal_prompt::claude_folder_trust(&choice).is_some())
+        {
+            return Intake::Asking(choice.question);
+        }
+        if !self.is_starting() {
+            return Intake::Ready;
+        }
+        if self.summary.agent_activity.as_deref() == Some("awaiting") {
+            return Intake::Asking("a question".into());
+        }
+        Intake::Starting
     }
 
     /// The last `tail` rows of the screen plus scrollback, oldest first.

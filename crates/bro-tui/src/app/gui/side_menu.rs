@@ -105,6 +105,7 @@ fn fork_line() -> Line {
 
 fn watchdog_lines(app: &App, pane: PaneId, lines: &mut Vec<Line>) {
     let Some(term) = app.panes.get(&pane).and_then(|p| p.as_term_ref()).filter(|t| t.meta.harness.is_some()) else { return };
+    if term.away().is_some() { return; }
     let dog = app.svc.watchdog(&term.meta.sid);
     let label = if dog.is_some() { "Manage Watchdog…" } else { "Set up Watchdog…" };
     lines.push(Line::Head(None));
@@ -131,6 +132,8 @@ fn short(p: &Path, root: &Path) -> String {
 
 fn lines(menu: &Menu, app: &App, icons: &Icons) -> Vec<Line> {
     match &menu.of {
+        // another computer's project: its folder and its icon are there
+        Of::Project { .. } if app.is_away() => vec![Line::Do("\u{F0415}", "New session here".into(), Cmd::NewHere, false)],
         Of::Project { key, root, live, .. } => {
             let icon = icons.icon(key);
             let mut v = vec![Line::Do("\u{F087C}", "Choose an icon from a file…".into(), Cmd::Icon(Change::Choose), false)];
@@ -175,7 +178,7 @@ fn lines(menu: &Menu, app: &App, icons: &Icons) -> Vec<Line> {
                 v.push(fork_line());
             }
             v.push(Line::Do("\u{F03EB}", "Rename session…".into(), Cmd::Rename, false));
-            if term.meta.harness.is_some() && term.queued.is_none() && !term.reloading {
+            if term.meta.harness.is_some() && term.queued.is_none() && !term.reloading && term.away().is_none() {
                 v.push(Line::Do("\u{F0450}", "Reload session…".into(), Cmd::Reload, false));
             }
             watchdog_lines(app, *pane, &mut v);

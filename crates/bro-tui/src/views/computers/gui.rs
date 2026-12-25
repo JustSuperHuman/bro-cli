@@ -34,6 +34,8 @@ const SIGN_IN: usize = 6;
 const SETTINGS: usize = 7;
 /// Install or update Bro on the picked computer.
 const INSTALL: usize = 8;
+/// Work in the picked computer's Bro.
+const OPEN: usize = 9;
 /// `ROW + i`: pick computer `i`.
 const ROW: usize = 100;
 
@@ -48,6 +50,7 @@ const CROSS: &str = "\u{F0156}";
 const ALERT: &str = "\u{F0026}";
 const COPY_ICON: &str = "\u{F018F}";
 const DESKTOP_ICON: &str = "\u{F0989}";
+const OPEN_ICON: &str = "\u{F0379}";
 const CTL_ICON: &str = "\u{F048B}";
 const ACCOUNT_ICON: &str = "\u{F0004}";
 const INSTALL_ICON: &str = "\u{F0463}";
@@ -79,7 +82,7 @@ pub(crate) fn draw(v: &mut ComputersView, ui: &mut Ui, area: Rect, cx: &mut Cx) 
     let on_ctl = picked.as_ref().is_some_and(|x| c.ctl.as_deref() == Some(x.id.as_str()));
     // only the keys that do something here
     if listed {
-        hints(ui, Point::new(page.x, foot_y), &[("j/k", "pick"), ("enter", if on_ctl { "bro ctl back here" } else { "run bro ctl there" }), ("d", "desktop"), ("c", "copy id"), ("r", "look again")]);
+        hints(ui, Point::new(page.x, foot_y), &[("j/k", "pick"), ("o", "open"), ("enter", if on_ctl { "bro ctl back here" } else { "run bro ctl there" }), ("d", "desktop"), ("c", "copy id"), ("r", "look again")]);
     } else {
         hints(ui, Point::new(page.x, foot_y), &[("r", "look again")]);
     }
@@ -220,6 +223,9 @@ fn detail_card(v: &mut ComputersView, ui: &mut Ui, r: Rect, x: &Computer, c: &Co
     let on_ctl = c.ctl.as_deref() == Some(x.id.as_str());
     let busy = c.busy.as_ref().filter(|(id, _, _)| id == &x.id || id.is_empty() && x.here);
     // only what can be done with this computer right now
+    if x.health.ready() && !x.here {
+        action(ui, OPEN_ICON, "Open", widgets::Kind::Primary, OPEN);
+    }
     if x.desktop_reachable() {
         action(ui, DESKTOP_ICON, "System desktop", widgets::Kind::Secondary, DESKTOP);
     }
@@ -229,7 +235,7 @@ fn detail_card(v: &mut ComputersView, ui: &mut Ui, r: Rect, x: &Computer, c: &Co
     if on_ctl || x.here && c.ctl.is_some() {
         action(ui, CTL_ICON, "Run bro ctl here again", widgets::Kind::Secondary, CTL);
     } else if x.runs_ctl() {
-        action(ui, CTL_ICON, "Run bro ctl there", widgets::Kind::Primary, CTL);
+        action(ui, CTL_ICON, "Run bro ctl there", widgets::Kind::Secondary, CTL);
     }
     let copy = Rect::new(right - 32.0, inner.y, 32.0, 32.0);
     if widgets::icon_button(ui, copy, COPY_ICON, t.muted, Action::View(cx.id, COPY)) {
@@ -389,6 +395,7 @@ pub(crate) fn click(v: &mut ComputersView, n: usize, _p: Point, _mods: KeyModifi
     match n {
         REFRESH => cx.svc.refresh_computers(),
         CTL => v.toggle_ctl(cx),
+        OPEN => v.open_bro(cx),
         DESKTOP => v.open_desktop(cx),
         COPY => v.copy_id(cx),
         INSTALL => v.install_bro(cx),
@@ -399,9 +406,9 @@ pub(crate) fn click(v: &mut ComputersView, n: usize, _p: Point, _mods: KeyModifi
                 let st = cx.svc.state();
                 v.pick(&st.computers.list, n - ROW);
             }
-            // a double click on another computer opens its desktop
+            // a double click works in it
             if count >= 2 {
-                v.open_desktop(cx);
+                v.open_bro(cx);
             }
         }
         _ => {}

@@ -206,7 +206,7 @@ pub fn pressed(g: &mut Gui, p: Point, button: MouseButton) {
             }
             Some(Action::Toast(i)) => dismiss_toast(g, i),
             Some(Action::CloseOverlay) | None => {
-                if matches!(g.app.overlay, Overlay::Palette(_) | Overlay::Help(_)) {
+                if matches!(g.app.overlay, Overlay::Palette(_) | Overlay::Help(_) | Overlay::Computers(_)) {
                     if let Overlay::Palette(pl) = &g.app.overlay {
                         let before = pl.theme_before.clone();
                         g.app.set_theme(&before, false);
@@ -220,6 +220,7 @@ pub fn pressed(g: &mut Gui, p: Point, button: MouseButton) {
     }
     match hit {
         Some(Action::Toast(i)) => dismiss_toast(g, i),
+        Some(Action::Visit(what)) if cb == CButton::Left => super::visit::run(&mut g.app, what),
         Some(Action::SessionLayout { full_width }) if cb == CButton::Left => {
             g.app.set_full_width(full_width);
             g.layout.scroll.reveal();
@@ -257,7 +258,7 @@ pub fn pressed(g: &mut Gui, p: Point, button: MouseButton) {
                 g.prefs.media_open = false;
             }
             g.prefs.media_open = !g.prefs.media_open;
-            g.prefs.save(g.app.persist);
+            g.prefs.save(g.persists());
         }
         Some(Action::MediaResize) if cb == CButton::Left => {
             g.drag = Some(Drag::Media { start_x: p.x, start_w: g.prefs.media_width });
@@ -288,7 +289,7 @@ pub fn pressed(g: &mut Gui, p: Point, button: MouseButton) {
             if count >= 2 {
                 // back to the automatic width, remembered at once
                 g.prefs.sidebar_width = super::prefs::Prefs::default().sidebar_width;
-                g.prefs.save(g.app.persist);
+                g.prefs.save(g.persists());
                 g.drag = None;
                 g.sidebar.resizing = false;
             } else {
@@ -701,7 +702,7 @@ pub fn released(g: &mut Gui, p: Point, button: MouseButton) {
     }
     let m = mods(g);
     match g.drag.take() {
-        Some(Drag::Sidebar { .. } | Drag::Media { .. } | Drag::Git { .. }) => g.prefs.save(g.app.persist),
+        Some(Drag::Sidebar { .. } | Drag::Media { .. } | Drag::Git { .. }) => g.prefs.save(g.persists()),
         Some(Drag::Select { pane }) => {
             // copied on release, like the terminal UI
             let text = with_screen(g, pane, |s| s.term.selection_to_string()).flatten().map(|t| tidy_copy(&t)).filter(|s| !s.trim().is_empty());
@@ -737,7 +738,7 @@ pub fn released(g: &mut Gui, p: Point, button: MouseButton) {
 
 /// Open a link the user clicked: files in the preview, the rest with the system.
 pub fn open_link(g: &mut Gui, id: PaneId, uri: &str) {
-    if uri.starts_with("file:") {
+    if crate::panes::links::is_file(uri) {
         g.app.open_file_link(id, uri);
     } else {
         g.app_event(Event::OpenLink(uri.to_string()));
@@ -1095,7 +1096,7 @@ pub fn dropped(g: &mut Gui, path: std::path::PathBuf) {
     g.app.touched();
     g.layout.scroll.reveal();
     // a picture or a video dropped on the window shows beside the session too
-    if super::media::is_media(&path) {
+    if super::media::is_media(&path) && !g.app.is_away() {
         let owner = g.focused_owner();
         g.media.add(path.clone(), super::media::Source::Dropped, owner, None);
         if g.media.items.iter().any(|it| it.path == path) {
@@ -1109,6 +1110,10 @@ pub fn dropped(g: &mut Gui, path: std::path::PathBuf) {
     {
         g.app.focus_attach(id, vec![path]);
         return;
+    }
+    // a session on another computer can't read a path on this one: the file goes over first
+    if !g.app.overlay.is_open() && let Some(id) = g.app.focused().filter(|id| g.app.far_pane(*id)) {
+        return g.app.give_files(id, vec![path]);
     }
     // a space after it, so a second file dropped next isn't glued on
     let text = crate::clip::paste_form(&[path.to_string_lossy().to_string()]);

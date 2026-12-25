@@ -85,15 +85,19 @@ fn clean(value: &str) -> Option<String> {
 
 /// What a client connecting with `query` (the `/ws` URL's) and `user_agent` is.
 pub(crate) fn describe(query: Option<&str>, user_agent: Option<&str>) -> About {
-    let mut app = false;
+    let (mut app, mut bro) = (false, false);
     let (mut device, mut system) = (None, None);
     for (key, value) in url::form_urlencoded::parse(query.unwrap_or("").as_bytes()) {
         match key.as_ref() {
-            "client" => app = value == "app",
+            "client" => (app, bro) = (value == "app", value == "bro"),
             "device" => device = clean(&value),
             "os" => system = clean(&value),
             _ => {}
         }
+    }
+    // another computer's Bro, working here through the account (`crate::visit`)
+    if bro {
+        return About { form: Form::Computer, app: false, name: device.unwrap_or_else(|| "Bro".into()), system };
     }
     if app {
         let name = device.unwrap_or_else(|| "Phone".into());
@@ -188,6 +192,8 @@ mod tests {
         assert_eq!(edge.name, "Edge on Windows");
         let android = describe(None, Some("Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"));
         assert_eq!((android.form, android.name.as_str(), android.system.as_deref()), (Form::Phone, "Chrome on Android", Some("Android 15")));
+        let bro = describe(Some("client=bro&device=DESK-1&os=windows"), Some("Bro/2.1.73"));
+        assert_eq!((bro.form, bro.app, bro.name.as_str()), (Form::Computer, false, "DESK-1"));
         let mac = describe(None, Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15"));
         assert_eq!(mac.name, "Safari on Mac");
         assert_eq!(describe(None, Some("curl/8.9.1")).name, "curl");

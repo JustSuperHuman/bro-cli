@@ -92,6 +92,7 @@ fn spawn_jsh(svc: &Services) {
         let s = s.clone();
         std::thread::spawn(move || {
             read_jsh(&s);
+            s.accounts_changed();
             let cfg = s.state().config.clone().unwrap_or_default();
             let providers = guard("providers::load", || bro_core::providers::load(&cfg));
             s.update(|st| st.providers = avail(providers, &mut st.issues));

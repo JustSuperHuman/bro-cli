@@ -2,66 +2,125 @@ use crate::term::BufWrite as _;
 
 #[derive(Clone, Debug)]
 pub struct Row {
+    // Shorter than `cols` only in the scrollback (see `archive`); the rest are empty.
     cells: Vec<crate::Cell>,
+    cols: u16,
     wrapped: bool,
     // Only populated by live_rows. Moving a row carries its text with it.
     text: Option<String>,
     // Exclusive upper bound on cells with text. A short line in a wide
     // terminal needn't read hundreds of trailing empty cells.
     used: u16,
+    // Exclusive upper bound on cells that aren't as `Cell::new` makes them.
+    dirty: u16,
 }
 
 impl Row {
     pub fn new(cols: u16) -> Self {
         Self {
             cells: vec![crate::Cell::new(); usize::from(cols)],
+            cols,
             wrapped: false,
             text: None,
             used: 0,
+            dirty: 0,
         }
     }
 
     fn cols(&self) -> u16 {
-        self.cells
-            .len()
-            .try_into()
-            // we limit the number of cols to a u16 (see Size)
-            .unwrap()
+        self.cols
+    }
+
+    /// This row's contents for the scrollback, without the empty cells at its end. Leaves an empty row.
+    pub fn archive(&mut self) -> Self {
+        let kept = self.cells[..usize::from(self.dirty)]
+            .iter()
+            .rposition(|cell| cell != &crate::cell::BLANK)
+            .map_or(0, |last| last + 1);
+        let row = Self {
+            cells: self.cells[..kept].iter_mut().map(std::mem::take).collect(),
+            cols: self.cols,
+            wrapped: self.wrapped,
+            text: None,
+            used: self.used,
+            dirty: self.dirty,
+        };
+        self.wrapped = false;
+        self.text = None;
+        self.used = 0;
+        self.dirty = 0;
+        row
+    }
+
+    fn cell(&self, col: u16) -> &crate::Cell {
+        self.cells.get(usize::from(col)).unwrap_or(&crate::cell::BLANK)
     }
 
     pub fn clear(&mut self, attrs: crate::attrs::Attrs) {
         self.text = None;
         self.used = 0;
-        for cell in &mut self.cells {
-            cell.clear(attrs);
-        }
+        let default = attrs == crate::attrs::Attrs::DEFAULT;
+        let end = if default { self.dirty } else { self.cols };
+        self.cells[..usize::from(end)].fill(crate::Cell::blank(attrs));
+        self.dirty = if default { 0 } else { self.cols };
         self.wrapped = false;
     }
 
     fn cells(&self) -> impl Iterator<Item = &crate::Cell> {
-        self.cells.iter()
+        self.cells
+            .iter()
+            .chain(std::iter::repeat(&crate::cell::BLANK))
+            .take(usize::from(self.cols))
     }
 
     pub fn get(&self, col: u16) -> Option<&crate::Cell> {
-        self.cells.get(usize::from(col))
+        (col < self.cols).then(|| self.cell(col))
+    }
+
+    /// Write a character one column wide over a cell that isn't part of a wide one.
+    #[inline]
+    pub fn put_narrow(
+        &mut self,
+        col: u16,
+        c: char,
+        attrs: crate::attrs::Attrs,
+        extra: &Option<std::sync::Arc<crate::cell::Extra>>,
+    ) -> bool {
+        let Some(cell) = self.cells.get_mut(usize::from(col)) else {
+            return false;
+        };
+        if cell.is_wide() || cell.is_wide_continuation() {
+            return false;
+        }
+        cell.put(c, false, attrs, extra.clone());
+        if self.text.is_some() {
+            self.text = None;
+        }
+        self.used = self.used.max(col + 1);
+        self.dirty = self.dirty.max(col + 1);
+        true
     }
 
     pub fn get_mut(&mut self, col: u16) -> Option<&mut crate::Cell> {
         self.text = None;
         self.used = self.used.max(col.saturating_add(1));
+        self.dirty = self.dirty.max(col.saturating_add(1));
         self.cells.get_mut(usize::from(col))
     }
 
     pub fn insert(&mut self, i: u16, cell: crate::Cell) {
         self.text = None;
         self.used = self.used.max(i).saturating_add(1);
+        self.dirty = self.dirty.max(i).saturating_add(1);
         self.cells.insert(usize::from(i), cell);
+        self.cols += 1;
         self.wrapped = false;
     }
 
     pub fn remove(&mut self, i: u16) {
         self.clear_wide(i);
         self.cells.remove(usize::from(i));
+        self.cols -= 1;
         self.wrapped = false;
     }
 
@@ -69,15 +128,48 @@ impl Row {
         let wide = self.cells[usize::from(i)].is_wide();
         self.clear_wide(i);
         self.cells[usize::from(i)].clear(attrs);
+        if attrs != crate::attrs::Attrs::DEFAULT {
+            self.dirty = self.dirty.max(i + 1);
+        }
         if i == self.cols() - if wide { 2 } else { 1 } {
             self.wrapped = false;
+        }
+    }
+
+    /// `erase` each cell from `from` up to `end`. Only the ones at the ends can be half of a character outside.
+    pub fn erase_run(
+        &mut self,
+        from: u16,
+        end: u16,
+        attrs: crate::attrs::Attrs,
+    ) {
+        if from >= end {
+            return;
+        }
+        self.erase(from, attrs);
+        if end - from > 1 {
+            self.erase(end - 1, attrs);
+        }
+        if end - from > 2 {
+            // past `dirty` they're already as erasing to the default leaves them
+            let end = if attrs == crate::attrs::Attrs::DEFAULT {
+                (end - 1).min(self.dirty)
+            } else {
+                end - 1
+            };
+            if from + 1 < end {
+                self.cells[usize::from(from + 1)..usize::from(end)]
+                    .fill(crate::Cell::blank(attrs));
+            }
         }
     }
 
     pub fn truncate(&mut self, len: u16) {
         self.text = None;
         self.used = self.used.min(len);
+        self.dirty = self.dirty.min(len);
         self.cells.truncate(usize::from(len));
+        self.cols = self.cols.min(len);
         self.wrapped = false;
         if let Some(last_cell) = self.cells.last_mut().filter(|c| c.is_wide()) {
             last_cell.clear(*last_cell.attrs());
@@ -87,17 +179,21 @@ impl Row {
     pub fn resize(&mut self, len: u16, cell: crate::Cell) {
         // Shrinking can cut off the second cell of a wide character. Don't
         // leave a leading half that would address a missing cell on erase.
-        if usize::from(len) < self.cells.len() {
+        if len < self.cols {
             self.truncate(len);
             return;
         }
         self.text = None;
+        if cell != crate::cell::BLANK {
+            self.dirty = len;
+        }
         self.used = if cell.has_contents() {
             len
         } else {
             self.used.min(len)
         };
         self.cells.resize(usize::from(len), cell);
+        self.cols = len;
         self.wrapped = false;
     }
 
@@ -130,10 +226,6 @@ impl Row {
             self.text = Some(text);
         }
         self.text.as_deref().unwrap()
-    }
-
-    pub fn forget_text(&mut self) {
-        self.text = None;
     }
 
     pub fn write_contents(
@@ -195,7 +287,7 @@ impl Row {
         prev_attrs: Option<crate::attrs::Attrs>,
     ) -> (crate::grid::Pos, crate::attrs::Attrs) {
         let mut prev_was_wide = false;
-        let default_cell = crate::Cell::new();
+        let default_cell = &crate::cell::BLANK;
 
         let mut prev_pos = prev_pos.unwrap_or_else(|| {
             if wrapping {
@@ -209,8 +301,8 @@ impl Row {
         });
         let mut prev_attrs = prev_attrs.unwrap_or_default();
 
-        let first_cell = &self.cells[usize::from(start)];
-        if wrapping && first_cell == &default_cell {
+        let first_cell = self.cell(start);
+        if wrapping && first_cell == default_cell {
             let default_attrs = default_cell.attrs();
             if &prev_attrs != default_attrs {
                 default_attrs.write_escape_code_diff(contents, &prev_attrs);
@@ -226,6 +318,8 @@ impl Row {
         for (col, cell) in self
             .cells()
             .enumerate()
+            // the first cell past `dirty` ends an erased stretch before it; the ones after that write nothing
+            .take(usize::from(self.dirty) + 1)
             .skip(usize::from(start))
             .take(usize::from(width))
         {
@@ -270,7 +364,7 @@ impl Row {
                 }
             }
 
-            if cell != &default_cell {
+            if cell != default_cell {
                 let attrs = cell.attrs();
                 if cell.has_contents() {
                     if pos != prev_pos {
@@ -345,8 +439,8 @@ impl Row {
     ) -> (crate::grid::Pos, crate::attrs::Attrs) {
         let mut prev_was_wide = false;
 
-        let first_cell = &self.cells[usize::from(start)];
-        let prev_first_cell = &prev.cells[usize::from(start)];
+        let first_cell = self.cell(start);
+        let prev_first_cell = prev.cell(start);
         if wrapping
             && !prev_wrapping
             && first_cell == prev_first_cell
@@ -488,8 +582,7 @@ impl Row {
         // drawing the next line can just start writing and be wrapped.
         if (!self.wrapped && prev.wrapped) || (!prev.wrapped && self.wrapped)
         {
-            let end_pos = if self.cells[usize::from(self.cols() - 1)]
-                .is_wide_continuation()
+            let end_pos = if self.cell(self.cols() - 1).is_wide_continuation()
             {
                 crate::grid::Pos {
                     row,
@@ -507,7 +600,7 @@ impl Row {
             if !self.wrapped {
                 crate::term::EraseChar::new(1).write_buf(contents);
             }
-            let end_cell = &self.cells[usize::from(end_pos.col)];
+            let end_cell = self.cell(end_pos.col);
             if end_cell.has_contents() {
                 let attrs = end_cell.attrs();
                 if &prev_attrs != attrs {

@@ -355,7 +355,7 @@ fn draw_card(app: &mut App, ui: &mut Ui, layout: &Layout, b: &PaneBox, at: Rect,
             // would stack over a see-through window)
             let fill = None;
             let theme = app.theme.clone();
-            let svc = app.svc.clone();
+            let svc = crate::app::services_for(&app.svc, p.as_ref()).clone();
             let tx = app.tx.clone();
             let mut actions = vec![];
             let area = super::layout::inset(content, 6.0);
@@ -514,7 +514,8 @@ fn draw_header_inner(app: &mut App, ui: &mut Ui, b: &PaneBox, r: Rect, accent: C
         } else if let Some(w) = status_pill(ui, Point::new(right, mid), p.activity(), false, false) {
             right -= w + 6.0;
         }
-        if show_buttons && right - r.x > 220.0 {
+        // (Git here is about this computer's folders)
+        if show_buttons && right - r.x > 220.0 && !app.far_pane(id) {
             let badge = view.and_then(|v| v.git.as_ref());
             use super::actions::GitEntry;
             if right - r.x > 740.0 && badge.is_some_and(|g| !g.open && g.changed > 0) {

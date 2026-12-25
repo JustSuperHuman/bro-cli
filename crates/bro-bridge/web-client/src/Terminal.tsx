@@ -5,8 +5,11 @@ import { SearchAddon } from "@xterm/addon-search";
 import { ArrowDown, ArrowUp, Paperclip } from "lucide-react";
 import "@xterm/xterm/css/xterm.css";
 import { Bridge, message, upload } from "./bridge";
-import type { Session } from "./model";
+import { textSize, type Session } from "./model";
 import { ErrorLine, IconButton } from "./ui";
+
+const BASE = 13;
+const LEAST = 10;
 
 export default function Terminal({
   s,
@@ -36,7 +39,7 @@ export default function Terminal({
     if (!node.current || !online) return;
     const term = (instance.current = new XTerm({
       fontFamily: '"JetBrains Mono Variable", Consolas, monospace',
-      fontSize: 13,
+      fontSize: BASE,
       lineHeight: 1.18,
       scrollback: 10000,
       allowTransparency: false,
@@ -60,34 +63,64 @@ export default function Terminal({
     term.open(node.current);
     term.attachCustomKeyEventHandler((e) => !((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f"));
     term.onData(input);
-    let ready = false,
+    let closed = false,
+      ready = false,
+      over = false,
+      line = -1,
       frame = 0,
       cols = 0,
       rows = 0;
+    // Too tall to show whole at a size one can read: the line being written stays in view.
+    function follow() {
+      const box = node.current;
+      const y = term.buffer.active.cursorY;
+      if (!over || !box || y === line) return;
+      line = y;
+      const cell = (term.element?.querySelector(".xterm-screen")?.clientHeight || 0) / term.rows;
+      if ((y + 2) * cell > box.scrollTop + box.clientHeight) box.scrollTop = (y + 2) * cell - box.clientHeight;
+      else if (y * cell < box.scrollTop) box.scrollTop = y * cell;
+    }
+    term.onWriteParsed(follow);
     function resize() {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
         if (!node.current?.clientWidth || !node.current.clientHeight) return;
-        fit.fit();
-        if (live && ready && (cols !== term.cols || rows !== term.rows)) {
-          cols = term.cols;
-          rows = term.rows;
+        // The session decides its size (another screen may be showing it, or it keeps to a minimum). Ask for what
+        // fits here, and show all of what it is.
+        term.options.fontSize = BASE;
+        const fits = fit.proposeDimensions();
+        if (!fits?.cols || !fits.rows) return;
+        if (live && ready && (cols !== fits.cols || rows !== fits.rows)) {
+          cols = fits.cols;
+          rows = fits.rows;
           bridge.write({ type: "resize", sessionId: id, cols, rows });
         }
+        // (a cell is a whole number of pixels, so the size worked out may still be a little too large)
+        for (let size = textSize(fits, term); ; size -= 0.25) {
+          term.options.fontSize = size;
+          const now = fit.proposeDimensions();
+          over = !!now && (now.cols < term.cols || now.rows < term.rows);
+          if (!over || size <= LEAST) break;
+        }
+        node.current.classList.toggle("over", over);
+        follow();
       });
     }
     const stop = bridge.watch(id, (data, reset, session) => {
-      if (reset) {
-        term.reset();
-        if (session) term.resize(session.cols, session.rows);
-        ready = true;
-      }
-      term.write(data);
-      if (reset) resize();
+      // what's written before the size changed is still drawn at the old one
+      if (reset || session)
+        term.write("", () => {
+          if (closed) return;
+          if (reset) term.reset();
+          ready ||= reset;
+          const changed = session && (session.cols !== term.cols || session.rows !== term.rows);
+          if (changed) term.resize(session.cols, session.rows);
+          if (reset || changed) resize();
+        });
+      if (data) term.write(data);
     });
     const observer = new ResizeObserver(resize);
     observer.observe(node.current);
-    let closed = false;
     document.fonts.ready.then(() => {
       if (!closed) resize();
     });

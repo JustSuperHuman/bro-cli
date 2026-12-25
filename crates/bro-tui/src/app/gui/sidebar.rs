@@ -146,8 +146,9 @@ fn draw_inner(app: &mut App, ui: &mut Ui, r: Rect, s: &mut SideState, _focused_w
 
     // ---- header: wordmark, settings, clock
     let head = Rect::new(inner.x, r.y + 8.0, inner.w, HEAD_BOTTOM - 8.0);
-    let mark = ui.label(Point::new(head.x + 6.0, head.y + 8.0), "bro", Style::new(17.0, weight::BOLD, t.text));
-    ui.circle(Point::new(head.x + 6.0 + mark.w + 4.0, head.y + 24.0), 2.2, t.accent);
+    // the wordmark opens the computer switcher; signed in, the computer is named under it
+    let named = app.has_computers();
+    let mark_end = super::visit::wordmark(app, ui, Point::new(head.x + 6.0, head.y + 8.0), !named);
     let clock = crate::util::clock();
     let cs = Style::new(size::SMALL, weight::MEDIUM, t.faint);
     let cw = ui.measure(&clock, cs);
@@ -155,21 +156,25 @@ fn draw_inner(app: &mut App, ui: &mut Ui, r: Rect, s: &mut SideState, _focused_w
     ui.rolling("side-clock", head.right() - 4.0, head.y + 10.0, &clock, cs, None);
     let gear = Rect::new(head.right() - cw - 34.0, head.y + 5.0, 26.0, 26.0);
     widgets::icon_button(ui, gear, "\u{F0493}", t.muted, Action::Side(SideHit::Settings));
+    // (pictures, voice, Git and tasks are this computer's)
+    let away = app.is_away();
     let media = Rect::new(gear.x - 27.0, gear.y, 26.0, 26.0);
     let fresh = media_unseen > 0 && !media_open;
-    if widgets::icon_button(ui, media, "\u{F02E9}", if media_open || fresh { t.accent } else { t.muted }, Action::MediaToggle) {
+    if !away && widgets::icon_button(ui, media, "\u{F02E9}", if media_open || fresh { t.accent } else { t.muted }, Action::MediaToggle) {
         let key = app.keymap.primary(crate::keymap::Act::Media);
         let what = if fresh { format!("{media_unseen} new · pictures and videos · {key}") } else { format!("Pictures and videos · {key}") };
         widgets::tooltip(ui, media, &what);
     }
     let voice = Rect::new(media.x - 27.0, gear.y, 26.0, 26.0);
-    voice_button(app, ui, voice);
+    if !away {
+        voice_button(app, ui, voice);
+    }
     let git = Rect::new(voice.x - 27.0, gear.y, 26.0, 26.0);
-    if git.x > head.x + mark.w + 18.0 && widgets::icon_button(ui, git, "\u{F062C}", t.muted, Action::GitToggle(None, super::actions::GitEntry::Panel)) {
+    if !away && git.x > mark_end + 2.0 && widgets::icon_button(ui, git, "\u{F062C}", t.muted, Action::GitToggle(None, super::actions::GitEntry::Panel)) {
         widgets::tooltip(ui, git, &format!("Git · {}", app.keymap.primary(crate::keymap::Act::Git)));
     }
     // beside the session tabs the list has no room for the Tasks link: it's up here
-    if app.side.compact && git.x - 27.0 > head.x + mark.w + 18.0 {
+    if !away && app.side.compact && git.x - 27.0 > mark_end + 2.0 {
         let tasks = Rect::new(git.x - 27.0, gear.y, 26.0, 26.0);
         if widgets::icon_button(ui, tasks, "\u{F08C9}", t.muted, Action::Side(SideHit::Tasks)) {
             widgets::tooltip(ui, tasks, "Tasks · the outcomes you've handed your agents");
@@ -177,7 +182,12 @@ fn draw_inner(app: &mut App, ui: &mut Ui, r: Rect, s: &mut SideState, _focused_w
     }
 
     // ---- filter
-    let filter_r = Rect::new(inner.x, head.bottom() + 4.0, inner.w, 32.0);
+    let mut below = head.bottom() + 4.0;
+    if named {
+        super::visit::system(app, ui, Rect::new(inner.x, head.bottom() - 5.0, inner.w, super::visit::SYSTEM_H));
+        below += super::visit::SYSTEM_H - 3.0;
+    }
+    let filter_r = Rect::new(inner.x, below, inner.w, 32.0);
     let filtering = app.side_filtering || !app.side.filter.is_empty();
     let placeholder = match (app.side.compact, focused) {
         (true, true) => "Type to search",
@@ -212,8 +222,15 @@ fn draw_inner(app: &mut App, ui: &mut Ui, r: Rect, s: &mut SideState, _focused_w
     let status_h = if app.usage_expanded { STATUS_H } else { 0.0 };
     let usage_h = if usage.is_empty() { 0.0 } else { 30.0 + usage.len() as f32 * 26.0 };
     let foot_h = 12.0 + if tile_row { 34.0 } else { 0.0 } + 44.0 + usage_h + status_h + 8.0;
-    let foot_h = foot_h.min((r.h - filter_r.bottom() - 120.0).max(60.0));
+    // a computer that hasn't answered has nothing to list, and nothing can be started on it
+    let blank = app.panes.is_empty() && app.away_at().is_some();
+    let foot_h = if blank { 0.0 } else { foot_h.min((r.h - filter_r.bottom() - 120.0).max(60.0)) };
     let foot = Rect::new(inner.x, r.bottom() - foot_h, inner.w, foot_h);
+    if blank {
+        (s.list, s.bar) = (Rect::default(), None);
+        s.rows.clear();
+        return;
+    }
     draw_footer(app, ui, foot, &usage, tile_row, sessions);
 
     // ---- list
@@ -728,26 +745,29 @@ fn draw_footer(app: &mut App, ui: &mut Ui, r: Rect, usage: &[crate::app::side_vi
     let show_icons = strip.w >= 210.0;
     // Continue keeps its word when there's room for "New session" beside it
     let rest = strip.w - if show_icons { icons_w + 6.0 } else { 0.0 };
-    let cont_w = if rest >= 230.0 { 96.0 } else { 34.0 };
-    let new_w = (rest - cont_w - 6.0).max(34.0);
+    // (earlier sessions are continued on the computer they ran on)
+    let cont_w = if app.is_away() { 0.0 } else if rest >= 230.0 { 96.0 } else { 34.0 };
+    let new_w = (rest - if cont_w > 0.0 { cont_w + 6.0 } else { 0.0 }).max(34.0);
     let new_r = Rect::new(strip.x, strip.y, new_w, strip.h);
     let label = if new_w >= 116.0 { "New session" } else { "New" };
     widgets::button(ui, new_r, "", widgets::Kind::Primary, Action::Side(SideHit::Launcher));
     ui.icon(Rect::new(new_r.x + 8.0, new_r.y, 18.0, new_r.h), "\u{F0415}", size::TITLE, t.on_accent);
     ui.label_in(Rect::new(new_r.x + 28.0, new_r.y, new_r.w - 30.0, new_r.h), label, Style::new(size::BODY, weight::SEMIBOLD, t.on_accent), Align::Left);
-    let cont_r = Rect::new(new_r.right() + 6.0, strip.y, cont_w, strip.h);
-    let ch = ui.hover_amount("side-cont", cont_r);
-    widgets::control(ui, cont_r, t.control.mix(t.control_hover, ch));
-    if cont_w > 40.0 {
-        ui.icon(Rect::new(cont_r.x + 6.0, cont_r.y, 18.0, cont_r.h), "\u{F02DA}", size::BODY, t.text);
-        ui.label_in(Rect::new(cont_r.x + 26.0, cont_r.y, cont_r.w - 28.0, cont_r.h), "Continue", Style::new(size::SMALL, weight::SEMIBOLD, t.text), Align::Left);
-    } else {
-        ui.icon(cont_r, "\u{F02DA}", size::BODY, t.text);
-        if ch > 0.5 {
-            widgets::tooltip(ui, cont_r, "Continue an earlier session");
+    if cont_w > 0.0 {
+        let cont_r = Rect::new(new_r.right() + 6.0, strip.y, cont_w, strip.h);
+        let ch = ui.hover_amount("side-cont", cont_r);
+        widgets::control(ui, cont_r, t.control.mix(t.control_hover, ch));
+        if cont_w > 40.0 {
+            ui.icon(Rect::new(cont_r.x + 6.0, cont_r.y, 18.0, cont_r.h), "\u{F02DA}", size::BODY, t.text);
+            ui.label_in(Rect::new(cont_r.x + 26.0, cont_r.y, cont_r.w - 28.0, cont_r.h), "Continue", Style::new(size::SMALL, weight::SEMIBOLD, t.text), Align::Left);
+        } else {
+            ui.icon(cont_r, "\u{F02DA}", size::BODY, t.text);
+            if ch > 0.5 {
+                widgets::tooltip(ui, cont_r, "Continue an earlier session");
+            }
         }
+        ui.hit(cont_r, Action::Side(SideHit::Continue));
     }
-    ui.hit(cont_r, Action::Side(SideHit::Continue));
     if show_icons {
         let mut x = strip.right() - icons_w;
         for (h, label) in icons {

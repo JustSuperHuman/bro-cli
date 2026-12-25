@@ -123,7 +123,63 @@ pub(crate) async fn launch_terminal(
         state.set_project_id(&id, requested_project);
         session = state.summary(&id).unwrap_or(session);
     }
+    state.mark_starting(&id);
     Ok(session)
+}
+
+/// How long a startup question gets to be answered by itself (bro accepting the folder a phone chose) before
+/// whoever is sending hears about it.
+const ASKING_GRACE: Duration = Duration::from_secs(5);
+
+/// Why a message wasn't typed. Nothing of it reached the session.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Unsent {
+    Gone,
+    Ended,
+    Asking(String),
+}
+
+impl Unsent {
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Gone => "Unknown terminal session.".into(),
+            Self::Ended => "The session ended before it could take your message.".into(),
+            Self::Asking(question) => format!("It's asking \u{201c}{question}\u{201d} first."),
+        }
+    }
+}
+
+/// Holds a message until the session's agent can take it. An agent that is only slow to start gets the message
+/// after `wait` all the same; one that is asking something never does.
+pub(crate) async fn wait_for_intake(state: &AppState, id: &str, wait: Duration) -> Result<(), Unsent> {
+    use crate::session::Intake;
+    let began = tokio::time::Instant::now();
+    let mut asking_since = None;
+    let mut waited = false;
+    loop {
+        match state.intake(id).ok_or(Unsent::Gone)? {
+            Intake::Ended => return Err(Unsent::Ended),
+            Intake::Ready => {
+                if waited {
+                    // the box is drawn a moment before it listens
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    waited = false;
+                    continue;
+                }
+                return Ok(());
+            }
+            Intake::Starting if began.elapsed() >= wait => return Ok(()),
+            Intake::Starting => asking_since = None,
+            Intake::Asking(question) => {
+                let since = *asking_since.get_or_insert_with(tokio::time::Instant::now);
+                if since.elapsed() >= ASKING_GRACE.min(wait) {
+                    return Err(Unsent::Asking(question));
+                }
+            }
+        }
+        waited = true;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// How long to let a paste settle before Enter. Agents buffer a paste (Claude

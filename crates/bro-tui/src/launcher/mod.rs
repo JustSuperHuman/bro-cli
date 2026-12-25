@@ -42,9 +42,17 @@ use bro_core::catalogue::ModelRow;
 use bro_core::launch::{LaunchSpec, Permission};
 use bro_core::profiles::{Profile, ProfileKind};
 use bro_core::providers::{Provider, ProviderMode};
+use crate::panes::far::Computer;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+/// The other computer a launcher starts sessions on.
+pub struct Away {
+    pub on: Arc<Computer>,
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+}
 
 /// Which list has the keyboard.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -216,6 +224,8 @@ pub struct Launcher {
     pub place: Place,
     /// The Create Slop tab: the cast and the tools switched off.
     pub studio: studio::Studio,
+    /// It starts sessions on another computer: only what that computer's Bro can start is offered.
+    pub away: Option<Away>,
     /// clickable regions from the last draw, and the popup's own rect
     pub hits: Vec<(ratatui::layout::Rect, Hit)>,
     pub area: ratatui::layout::Rect,
@@ -277,6 +287,7 @@ impl Launcher {
             browser,
             place,
             studio: studio::Studio::default(),
+            away: None,
             hits: vec![],
             area: ratatui::layout::Rect::default(),
         };
@@ -288,6 +299,19 @@ impl Launcher {
     pub fn with_projects(mut self, projects: Vec<PathBuf>) -> Launcher {
         self.projects = projects;
         self
+    }
+
+    /// Start sessions on `on` (`wake`: draw again, its folders are in).
+    pub fn on_computer(mut self, on: Arc<Computer>, wake: Arc<dyn Fn() + Send + Sync>) -> Launcher {
+        self.away = Some(Away { on, wake });
+        match Harness::ALL.into_iter().find(|h| self.installed(*h)) {
+            Some(h) if !self.installed(self.harness) => self.with_harness(h),
+            _ => {
+                self.list_sel = self.last_sel();
+                self.reset_models();
+                self
+            }
+        }
     }
 
     pub fn with_continue(mut self, entries: Vec<continue_picker::Entry>, project: Option<(String, String)>) -> Launcher {
@@ -316,7 +340,11 @@ impl Launcher {
 
     pub(crate) fn open_project_picker(&mut self) {
         let dirs = folder::dedup(std::iter::once(self.dir.clone()).chain(self.projects.iter().cloned()));
-        self.project_picker = Some(FolderPicker::new(dirs));
+        let picker = FolderPicker::new(dirs);
+        self.project_picker = Some(match &self.away {
+            Some(a) => picker.on_computer(a.on.clone(), a.wake.clone()),
+            None => picker,
+        });
     }
 
     fn project_outcome(&mut self, outcome: folder::Outcome) -> Outcome {
@@ -460,6 +488,10 @@ impl Launcher {
 
     /// Switch to the orchestrator tab on its smartest harness and login.
     fn enter_orchestrator(&mut self) {
+        // (a computer's orchestrator is started from its own Bro)
+        if self.away.is_some() {
+            return;
+        }
         self.studio.choosing_agent = false;
         self.orchestrator = true;
         self.no_project |= bro_core::orchestrator::is_global(&self.dir);
@@ -536,6 +568,11 @@ impl Launcher {
             return k;
         }
         sel.iter().position(|&i| matches!(&items[i], Item::Account(a) if a.ready)).unwrap_or(0)
+    }
+
+    /// Worth a tile: on this computer any agent (a missing one can be installed), on another the ones it has.
+    pub fn offers(&self, h: Harness) -> bool {
+        self.away.is_none() || self.installed(h)
     }
 
     pub fn installed(&self, h: Harness) -> bool {
@@ -698,11 +735,19 @@ impl Launcher {
             ),
             }
         };
+        // another computer's Bro starts each login on its own agent
+        let (own, via) = match self.away {
+            Some(_) => {
+                let own: Vec<Account> = own.into_iter().filter(|a| a.kind != AccountKind::Pool).collect();
+                (if own.is_empty() && self.installed(h) { vec![native()] } else { own }, vec![])
+            }
+            None => (own, via),
+        };
         // The main providers: your own logins first (Pi and omp keep theirs in proxy mode: only Claude and Codex
         // share), the Just Superhuman account's credits straight after, then the other family through the proxy
         // and Google's.
         let mut main = own;
-        main.extend(self.data.providers.iter().filter(|p| p.id == bro_core::jsh::PROVIDER_ID).map(|p| self.jsh_account(p)));
+        main.extend(self.data.providers.iter().filter(|p| p.id == bro_core::jsh::PROVIDER_ID && (self.away.is_none() || h == Harness::Claude)).map(|p| self.jsh_account(p)));
         main.extend(via);
         main.extend(self.data.profiles.iter().filter(|p| p.is_gemini()).map(|p| self.profile_account(p, true)));
         // the API providers: the ones with a key are connected, the rest fold away. Google's sign-in is a main
@@ -888,8 +933,12 @@ impl Launcher {
 
     /// ←/→ across the tabs: the agents, then ★ orchestrator.
     fn set_harness(&mut self, d: i32) {
-        let all = Harness::ALL;
-        let n = all.len() as i32 + 1;
+        let all: Vec<Harness> = Harness::ALL.into_iter().filter(|h| self.offers(*h)).collect();
+        // (its orchestrator, last, only here)
+        let n = all.len() as i32 + self.away.is_none() as i32;
+        if n == 0 {
+            return;
+        }
         let i = if self.orchestrator { all.len() as i32 } else { all.iter().position(|h| *h == self.harness).unwrap_or(0) as i32 };
         let next = (i + d).rem_euclid(n) as usize;
         if next == all.len() {
@@ -1011,6 +1060,9 @@ impl Launcher {
     }
 
     fn launch(&mut self) -> Outcome {
+        if !self.offers(self.harness) {
+            return Outcome::None;
+        }
         if self.sign_in_needed() && !(self.orchestrator && self.running_orchestrator().is_some()) {
             return Outcome::SignIn;
         }

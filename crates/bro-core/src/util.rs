@@ -349,6 +349,25 @@ pub(crate) mod test_env {
     }
 }
 
+/// How long since anyone used this computer's keyboard or mouse. None where bro can't tell.
+pub fn person_idle() -> Option<std::time::Duration> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        // SAFETY: `last` is a LASTINPUTINFO that says its own size, as the call requires.
+        if unsafe { GetLastInputInfo(&mut last) } == 0 {
+            return None;
+        }
+        // both are the same 32-bit millisecond clock, which wraps
+        let now = unsafe { GetTickCount() };
+        Some(std::time::Duration::from_millis(u64::from(now.wrapping_sub(last.dwTime))))
+    }
+    #[cfg(not(windows))]
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

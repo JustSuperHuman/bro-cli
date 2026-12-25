@@ -2,6 +2,7 @@
 //! [`super::surface`]); otherwise the terminal UI's drawing of it is painted cell for cell and clicks are
 //! translated to its cells, so every overlay works either way.
 
+pub(super) mod computers;
 mod confirm;
 mod help;
 mod palette;
@@ -56,6 +57,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, canvas: &mut TuiCanvas, window: Rect, bo
         Overlay::Palette(_) => palette::draw(app, ui, window, time),
         Overlay::Help(_) => help::draw(app, ui, window, time),
         Overlay::Resume(_) => resume::draw(app, ui, window, time),
+        Overlay::Computers(_) => computers::draw(app, ui, window, time),
         Overlay::Confirm(_) => confirm::draw(app, ui, window, time),
         Overlay::Quips(id) => { let id = *id; super::focus::draw_quips_overlay(app, ui, id, window); true }
         Overlay::Sessions(_) => true,
@@ -113,6 +115,7 @@ pub fn click(g: &mut Gui, n: usize, p: Point, button: CButton, m: KeyModifiers, 
         Overlay::Palette(_) => return palette::click(app, n, p, m, count),
         Overlay::Help(_) => return help::click(app, n, p, m, count),
         Overlay::Resume(_) => return resume::click(app, n, p, m, count),
+        Overlay::Computers(_) => return computers::click(app, n),
         Overlay::Confirm(_) => return confirm::click(app, n, p, m, count),
         _ => {}
     }
@@ -164,6 +167,7 @@ pub fn wheel(g: &mut Gui, n: Option<usize>, down: bool) {
         Overlay::Palette(_) => palette::wheel(app, n, down),
         Overlay::Help(_) => help::wheel(app, n, down),
         Overlay::Resume(_) => resume::wheel(app, n, down),
+        Overlay::Computers(_) => computers::wheel(app, down),
         Overlay::Launcher(l) => crate::launcher::gui::wheel(l, n, down),
         Overlay::File(v) => crate::file_view::gui::wheel(v, n, down),
         Overlay::AgentFiles(v) => crate::agent_files::gui::wheel(v, n, down),

@@ -187,6 +187,42 @@ mod tests {
     }
 
     #[test]
+    fn text_survives_a_read_that_ends_anywhere_inside_it() {
+        let text = "éa世b😀c";
+        for cut in 0..=text.len() {
+            let mut s = Screen::new(4, 20);
+            feed(&mut s, &text.as_bytes()[..cut]);
+            feed(&mut s, &text.as_bytes()[cut..]);
+            assert_eq!(s.parser.screen().contents(), text, "cut after {cut} bytes");
+        }
+    }
+
+    #[test]
+    fn a_screen_one_row_or_one_column_small_takes_any_text() {
+        for (rows, cols) in [(1, 10), (24, 1), (1, 1)] {
+            let mut s = Screen::new(24, 80);
+            s.resize(rows, cols);
+            feed(&mut s, "0123456789abc世界e\u{301}\r\n\x1b[2@\x1b[3Lx\x1b[K".as_bytes());
+            s.replay();
+        }
+    }
+
+    #[test]
+    fn history_keeps_its_text_colours_links_and_width() {
+        let mut s = Screen::new(2, 30);
+        feed(&mut s, "\x1b[31mred\x1b[m 世 e\u{301} 👩\u{200d}🚀 \x1b]8;;https://a.b/\x07link\x1b]8;;\x07\r\n\x1b[44m\x1b[K\x1b[m\r\n\r\n".as_bytes());
+        let screen = s.parser.screen_mut();
+        screen.set_scrollback(usize::MAX);
+        assert!(screen.contents().starts_with("red 世 e\u{301} 👩\u{200d}"));
+        assert_eq!(screen.cell(0, 0).unwrap().fgcolor(), vt100::Color::Idx(1));
+        let linked: String = (0..30).filter_map(|c| screen.cell(0, c)).filter(|c| c.hyperlink() == Some("https://a.b/")).map(vt100::Cell::contents).collect();
+        assert_eq!(linked, "link");
+        assert_eq!(screen.cell(0, 29).unwrap().contents(), "", "the empty cells at the end are still there");
+        assert!(screen.cell(0, 30).is_none());
+        assert_eq!(screen.cell(1, 29).unwrap().bgcolor(), vt100::Color::Idx(4), "and so is an erased row's colour");
+    }
+
+    #[test]
     fn the_kitty_keyboard_flags_follow_pushes_pops_and_sets() {
         let mut s = Screen::new(5, 20);
         feed(&mut s, b"\x1b[>1u\x1b[>3u");

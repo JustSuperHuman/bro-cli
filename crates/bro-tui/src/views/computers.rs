@@ -98,6 +98,20 @@ impl ComputersView {
         }
     }
 
+    /// Work in the picked computer's Bro.
+    pub(crate) fn open_bro(&mut self, cx: &mut Cx) {
+        let picked = {
+            let st = cx.svc.state();
+            st.computers.list.get(self.index(&st.computers.list)).cloned()
+        };
+        match picked {
+            Some(x) if x.here => cx.toast(Kind::Info, "That's this computer: you're in its Bro now."),
+            Some(x) if x.health.ready() => cx.svc.open_computer(&x.id, !crate::app::switcher::in_window()),
+            Some(x) => cx.toast(Kind::Info, x.health.headline),
+            None => {}
+        }
+    }
+
     pub(crate) fn open_desktop(&mut self, cx: &mut Cx) {
         let picked = {
             let st = cx.svc.state();
@@ -222,7 +236,7 @@ impl Pane for ComputersView {
         let picked = c.list.get(sel);
         let on_ctl = picked.is_some_and(|x| c.ctl.as_deref() == Some(x.id.as_str()));
         // only the keys that do something here
-        let keys: &[(&str, &str)] = if c.list.is_empty() { &[("r", "look again")] } else { &[("j/k", "pick"), ("enter", if on_ctl { "bro ctl back here" } else { "run bro ctl there" }), ("d", "desktop"), ("c", "copy id"), ("r", "look again")] };
+        let keys: &[(&str, &str)] = if c.list.is_empty() { &[("r", "look again")] } else { &[("j/k", "pick"), ("o", "open"), ("enter", if on_ctl { "bro ctl back here" } else { "run bro ctl there" }), ("d", "desktop"), ("c", "copy id"), ("r", "look again")] };
         let area = ui::hint_line(f, area, keys, t);
         let row = |y: u16| Rect { y, height: 1, ..area };
         let mut y = area.y;
@@ -341,6 +355,7 @@ impl Pane for ComputersView {
             KeyCode::PageUp => self.scroll = (self.scroll - 6.0).max(0.0),
             KeyCode::Char('r') => cx.svc.refresh_computers(),
             KeyCode::Enter | KeyCode::Char('u') => self.toggle_ctl(cx),
+            KeyCode::Char('o') => self.open_bro(cx),
             KeyCode::Char('d') => self.open_desktop(cx),
             KeyCode::Char('c') => self.copy_id(cx),
             KeyCode::Char('i') => self.install_bro(cx),

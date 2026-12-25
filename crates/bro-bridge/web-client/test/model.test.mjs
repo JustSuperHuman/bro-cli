@@ -6,6 +6,8 @@ import {
   groupProjects,
   matches,
   mood,
+  needsKey,
+  textSize,
   pairingToken,
   stepsSummary,
   thinking,
@@ -86,4 +88,19 @@ test("step groups use live labels and count changes", () => {
     thinking({ items: [{ at: 2000 }], thought: { at: 500, text: "Old heading" } }, undefined, 47000),
     "Deep in thought · 45s",
   );
+});
+
+test("a visit keeps its key whatever the other computer says about the connection", () => {
+  assert.equal(needsKey({ local: true }, true), true);
+  assert.equal(needsKey({ webAccount: "a@example.com" }, true), true);
+  assert.equal(needsKey({ local: true }, false), false);
+  assert.equal(needsKey({ webAccount: "a@example.com" }, false), false);
+  assert.equal(needsKey({}, false), true);
+});
+
+test("a terminal larger than its place shrinks its text until all of it shows", () => {
+  assert.equal(textSize({ cols: 140, rows: 44 }, { cols: 140, rows: 44 }), 13);
+  assert.equal(textSize({ cols: 140, rows: 44 }, { cols: 120, rows: 40 }), 13);
+  assert.equal(textSize({ cols: 140, rows: 44 }, { cols: 140, rows: 50 }), 11.25);
+  assert.equal(textSize({ cols: 60, rows: 44 }, { cols: 120, rows: 40 }), 10);
 });

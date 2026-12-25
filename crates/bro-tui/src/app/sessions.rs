@@ -328,6 +328,10 @@ impl App {
 
     /// Open a plain shell tab in `cwd`.
     pub(crate) fn open_shell(&mut self, cwd: Option<PathBuf>, place: Place) -> PaneId {
+        if self.is_away() {
+            self.shell_there(cwd, place);
+            return self.focused().unwrap_or_default();
+        }
         let settings = self.svc.settings();
         let (prog, args) = crate::util::default_shell(settings.shell.as_deref());
         let cwd = cwd.or_else(|| self.focused_cwd()).or_else(|| std::env::current_dir().ok()).unwrap_or_default();
@@ -402,7 +406,7 @@ impl App {
             }
             BridgeCommand::Input { id, data } => {
                 if let Some(t) = self.term_id(&id).and_then(|pid| self.panes.get_mut(&pid)).and_then(|p| p.as_term()) {
-                    t.send(&data);
+                    t.send_remote(&data);
                 }
             }
             BridgeCommand::TypedAgo { id, reply } => {
@@ -419,10 +423,12 @@ impl App {
             }
             BridgeCommand::Resize { id, cols, rows } => {
                 // the local view wins while the pane is on screen
-                if let Some(pid) = self.term_id(&id).filter(|pid| !self.visible().contains(pid))
-                    && let Some(t) = self.panes.get_mut(&pid).and_then(|p| p.as_term()) {
-                        t.resize(rows, cols);
+                if let Some(pid) = self.term_id(&id) {
+                    let shown = !self.headless && self.visible().contains(&pid);
+                    if let Some(t) = self.panes.get_mut(&pid).and_then(|p| p.as_term()) {
+                        t.viewer_size(rows, cols, shown);
                     }
+                }
             }
             BridgeCommand::Kill { id } => {
                 if let Some(pid) = self.term_id(&id) {
@@ -477,7 +483,7 @@ impl App {
                         }
                         let mut lr = LaunchRequest::new(spec, Place::Tab);
                         lr.reply = Some(reply);
-                        lr.trust_folder = req.trust_folder && folder_selected && harness == Harness::Codex;
+                        lr.trust_folder = req.trust_folder && folder_selected && matches!(harness, Harness::Codex | Harness::Claude);
                         lr.name = req.title.clone();
                         self.svc.launch(lr);
                     }
@@ -737,6 +743,9 @@ impl App {
 
     /// Open projects first, then folders from earlier sessions for the launcher's project chooser.
     pub(crate) fn launcher_projects(&self) -> Vec<PathBuf> {
+        if self.is_away() {
+            return self.far_folders();
+        }
         let mut dirs = self.open_projects.roots.clone();
         dirs.extend(self.past_infos().into_iter().map(|p| p.project_root));
         dirs.extend(crate::recents::dirs(&self.recents));
@@ -748,7 +757,8 @@ impl App {
     pub(crate) fn select_launcher_project(&mut self, dir: PathBuf) {
         let project = self.svc.project_for(&dir);
         let root = project.root.clone();
-        let added = self.open_projects.add(root.clone());
+        // (another computer's projects are its own to add: it does once a session starts in one)
+        let added = !self.is_away() && self.open_projects.add(root.clone());
         if added {
             self.open_projects.save(self.persist);
         }
@@ -795,6 +805,9 @@ impl App {
 
     /// Group the folder under its git root and open the session picker in the selected directory.
     pub(crate) fn add_project(&mut self, dir: std::path::PathBuf) {
+        if self.is_away() {
+            return self.open_launcher(Some(dir), Place::Tab);
+        }
         let root = self.svc.project_for(&dir).root;
         let added = self.open_projects.add(root.clone());
         self.open_projects.save(self.persist);
@@ -819,6 +832,9 @@ impl App {
 
     /// x on a project row: take it off the sidebar (the folder and its sessions are untouched).
     pub(crate) fn close_project(&mut self, root: std::path::PathBuf, live: usize) {
+        if self.is_away() {
+            return self.run_act(crate::keymap::Act::CloseProject);
+        }
         if live > 0 {
             let name = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             self.overlay = Overlay::Confirm(super::overlays::Confirm {
@@ -1167,11 +1183,11 @@ impl App {
     }
 
     pub(crate) fn supports_conversation_fork(&self, pane: PaneId) -> bool {
-        self.panes.get(&pane).and_then(|p| p.as_term_ref()).is_some_and(super::focus::focusable)
+        self.panes.get(&pane).and_then(|p| p.as_term_ref()).is_some_and(|t| t.away().is_none() && super::focus::focusable(t))
     }
 
     pub(crate) fn fork_conversation(&mut self, pane: PaneId) {
-        let Some(t) = self.panes.get(&pane).and_then(|p| p.as_term_ref()).filter(|t| super::focus::focusable(t)) else {
+        let Some(t) = self.panes.get(&pane).and_then(|p| p.as_term_ref()).filter(|t| t.away().is_none() && super::focus::focusable(t)) else {
             self.toast(Kind::Info, "Choose a Claude Code or Codex conversation to fork.");
             return;
         };

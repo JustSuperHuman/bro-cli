@@ -59,6 +59,8 @@ pub enum Action {
     /// An exact agent-requested handoff; the id protects against a stale button.
     BrowserHandoff { tab_id: u32, id: String, finish: bool },
     BrowserHandoffNext,
+    /// The computer switcher: open it, or from another computer's bar, try it again or come back.
+    Visit(super::visit::Do),
     /// Close the open overlay (clicks on a scrim).
     CloseOverlay,
 }

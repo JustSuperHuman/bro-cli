@@ -52,6 +52,7 @@ impl Menu {
 impl App {
     pub(crate) fn menu_actions(&self) -> Vec<(String, Act)> {
         let mut items = self.keymap.prefix_actions();
+        items.retain(|(_, act)| !self.stays_home(*act));
         if self.menu.pane.is_some_and(|id| self.supports_conversation_fork(id))
             && !items.iter().any(|(_, act)| *act == Act::ForkConversation)
         {

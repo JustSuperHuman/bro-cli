@@ -76,6 +76,7 @@ pub mod schedule;
 mod output_filter;
 mod profiles;
 mod project_icons;
+mod push;
 mod project_store;
 mod projects;
 mod prompt;
@@ -91,6 +92,10 @@ pub mod slash_commands;
 mod focus_controls;
 mod state;
 pub mod voice;
+mod reach;
+mod visit;
+pub use visit::Visit;
+pub mod link;
 mod vt_stream;
 pub mod watchdog;
 mod web_auth;
@@ -619,6 +624,11 @@ impl Bridge {
     /// What session `id` was last given by [`Bridge::set_agent_files`] (None for an unknown id).
     pub fn agent_files(&self, id: &str) -> Option<AgentFiles> {
         self.state().agent_files(id)
+    }
+
+    /// What session `id` shows, as a client opening it would see it (None for an unknown id).
+    pub fn session_text(&self, id: &str) -> Option<String> {
+        self.state().plain_text(id)
     }
 
     /// Replaces the launch profiles advertised to clients (default: shell,

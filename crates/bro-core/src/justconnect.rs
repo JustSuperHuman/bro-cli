@@ -195,7 +195,11 @@ pub fn roll() -> f64 {
 }
 
 fn credentials() -> anyhow::Result<crate::jsh::Stored> {
-    let stored = crate::jsh::stored().context("Sign in with `bro jsh login` first.")?;
+    trusted(crate::jsh::stored().context("Sign in with `bro jsh login` first.")?)
+}
+
+/// `stored`, when the server that issued it is one a sign-in may be sent to: over HTTPS, or on this computer.
+pub fn trusted(stored: crate::jsh::Stored) -> anyhow::Result<crate::jsh::Stored> {
     let url = url::Url::parse(&stored.origin)?;
     if !url.username().is_empty()
         || url.password().is_some()
@@ -211,6 +215,33 @@ fn credentials() -> anyhow::Result<crate::jsh::Stored> {
         bail!("JustConnect requires an HTTPS account server.");
     }
     Ok(stored)
+}
+
+/// Leave to use one computer's Bro through the account server for a while.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ticket {
+    /// Stands for this sign-in at that one computer and nowhere else.
+    pub ticket: String,
+    /// Where that computer's bridge is on the account server: `/api/justconnect/v1/computers/<id>/bridge`.
+    pub path: String,
+    /// ms since the epoch
+    pub expires_at: i64,
+}
+
+/// Ask to use computer `id`, which is on `stored`'s account. This also has the account server wake the
+/// computer's connection, so the first request finds it up.
+pub fn open_computer(stored: &crate::jsh::Stored, id: &str) -> anyhow::Result<Ticket> {
+    if !valid_id(id) {
+        bail!("That isn't a computer on your account.");
+    }
+    let stored = trusted(stored.clone())?;
+    let answer = call_with(&stored, "POST", &format!("/computers/{id}/relay"), serde_json::json!({}))?;
+    let ticket = answer["ticket"].as_str().filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()));
+    let path = format!("/api/justconnect/v1/computers/{id}/bridge");
+    let (Some(ticket), true) = (ticket, answer["path"] == path.as_str()) else {
+        bail!("Just Superhuman's answer wasn't what Bro expects. Update Bro and try again.");
+    };
+    Ok(Ticket { ticket: ticket.to_string(), path, expires_at: answer["expiresAt"].as_i64().unwrap_or(0) })
 }
 
 pub fn call(method: &str, route: &str, body: Value) -> anyhow::Result<Value> {

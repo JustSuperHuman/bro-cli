@@ -35,6 +35,15 @@ impl RemoteHold {
     }
 }
 
+/// The minimum for a viewer that said how much it shows (rows, cols). One with room for an ordinary terminal (a
+/// computer's window) needs no more than it can show; a phone gets the minimum as it is.
+pub fn within(min: MinSize, viewer: Option<(u16, u16)>) -> MinSize {
+    match viewer {
+        Some((rows, cols)) if rows >= 24 && cols >= 80 => MinSize { rows: min.rows.min(rows), cols: min.cols.min(cols), ..min },
+        _ => min,
+    }
+}
+
 /// (rows, cols) for the pty: `base` (the tile, or what a remote asked for while the pane is
 /// hidden) grown to the minimum on each enabled axis, when the minimum is active.
 pub fn effective(base: (u16, u16), min: MinSize, active: bool) -> (u16, u16) {
@@ -50,6 +59,16 @@ mod tests {
     use super::*;
 
     const MIN: MinSize = MinSize { rows: 50, cols: 80, grace: Duration::from_secs(15) };
+
+    #[test]
+    fn a_viewer_with_room_for_a_terminal_isnt_given_more_than_it_shows() {
+        let given = |viewer| effective((30, 60), within(MIN, viewer), true);
+        assert_eq!(given(Some((36, 141))), (36, 80));
+        assert_eq!(given(Some((70, 141))), (50, 80));
+        // a phone, or one that never said
+        assert_eq!(given(Some((40, 48))), (50, 80));
+        assert_eq!(given(None), (50, 80));
+    }
 
     #[test]
     fn grows_only_small_axes_and_only_while_active() {

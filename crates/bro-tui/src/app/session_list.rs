@@ -195,7 +195,7 @@ impl App {
     pub(super) fn return_to_list(&mut self, mut list: Box<SessionList>, close: Option<PaneId>) {
         if let Some(id) = close.filter(|id| self.panes.get(id).is_some_and(|p| p.is_terminal())) {
             list.removing(id);
-            self.close(id);
+            self.end_session(id);
         }
         self.overlay = Overlay::Sessions(list);
         self.refresh_session_list();

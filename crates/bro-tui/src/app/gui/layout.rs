@@ -488,11 +488,22 @@ pub fn key_of(v: impl Hash) -> u64 {
     h.finish()
 }
 
+thread_local! {
+    static STAGE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Everything on screen is about to be another workspace's: it's drawn where it belongs, not slid there from where
+/// the last one's things were.
+pub fn new_stage() {
+    STAGE.set(STAGE.get().wrapping_add(1));
+}
+
 /// Start a frame of `scope`: what was drawn under it last frame becomes "known". `tag` names the setting the
 /// layout is in (a window's size, say): when it changes from one frame to the next, everything snaps rather than
 /// glides, so a drag or a resize stays 1:1 with the pointer. Returns whether this frame snaps. Safe to call more
 /// than once in a frame.
 pub fn flow_begin(scope: &'static str, now: Instant, tag: u64) -> bool {
+    let tag = tag.wrapping_add(STAGE.get());
     FLOWS.with(|f| {
         let mut f = f.borrow_mut();
         let s = f.entry(scope).or_default();
@@ -573,11 +584,26 @@ pub fn inset(r: Rect, v: f32) -> Rect {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::session_list::Outcome;
 
-    fn workspace() -> App {
+    /// What a window's threads wake it with. winit makes one event loop per process, so tests share one that never runs.
+    #[cfg(windows)]
+    pub(crate) fn proxy() -> winit::event_loop::EventLoopProxy<crate::app::gui::UserEvent> {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        static PROXY: std::sync::OnceLock<winit::event_loop::EventLoopProxy<crate::app::gui::UserEvent>> = std::sync::OnceLock::new();
+        PROXY
+            .get_or_init(|| {
+                let el = winit::event_loop::EventLoop::with_user_event().with_any_thread(true).build().unwrap();
+                let proxy = el.create_proxy();
+                std::mem::forget(el);
+                proxy
+            })
+            .clone()
+    }
+
+    pub(crate) fn workspace() -> App {
         crate::testkit::isolate();
         let (tx, _rx) = std::sync::mpsc::channel();
         let svc = crate::services::Services::offline(crate::services::fallback_settings(), tx.clone());
@@ -748,11 +774,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn switching_layouts_and_clicking_a_summary_routes_input_to_that_session() {
-        use crate::app::gui::{Gui, UserEvent, actions::{Action, PaneAct}, draw_all, focus::{PICTURE, UNATTACH}, mouse, scroll::Wheel};
+        use crate::app::gui::{Gui, actions::{Action, PaneAct}, draw_all, focus::{PICTURE, UNATTACH}, mouse, scroll::Wheel};
         use crate::file_view::gui::tests::with_ui;
         use winit::event::MouseButton;
-        use winit::event_loop::EventLoop;
-        use winit::platform::windows::EventLoopBuilderExtWindows;
 
         fn frame(g: &mut Gui) {
             let (_, hits) = with_ui("graphite", 1080.0, 530.0, |ui| {
@@ -760,7 +784,7 @@ mod tests {
                 ui.top_layer = g.top_layer;
                 draw_all(&mut g.app, ui, ui.screen, Some(false), &mut g.layout, &mut g.panes,
                     &mut g.tui, &mut g.sidebar, &g.prefs, true, g.drag.as_ref(), false,
-                    &mut g.git, &mut g.media, &mut g.apps, &mut g.icons);
+                    &mut g.git, &mut g.media, &mut g.apps, &mut g.icons, 1.0);
             });
             g.hits = hits;
             g.update_hover();
@@ -785,8 +809,7 @@ mod tests {
             h.rect
         }
 
-        let el = EventLoop::<UserEvent>::with_user_event().with_any_thread(true).build().unwrap();
-        let mut g = Gui::new(workspace(), el.create_proxy());
+        let mut g = Gui::new(workspace(), proxy());
         g.app.focus.on = true;
         frame(&mut g);
         let icon = toggle(&g);

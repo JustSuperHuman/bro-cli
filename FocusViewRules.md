@@ -8,6 +8,7 @@ User-facing behaviour is described in full in `docs/gui.md` ("Focus mode").
 | Surface | Code | Gets its data from |
 |---|---|---|
 | Desktop GUI | `crates/bro-tui/src/focus.rs` (state), `app/focus.rs` (keys), `app/gui/focus/` (drawing) | `Conversation` in process |
+| Desktop GUI, a session on another computer | the same, with `panes/far.rs` for what is asked of that computer | that computer's bridge JSON, read back into a `Conversation` by `crates/bro-bridge/src/link/talk.rs` |
 | Phone | `F:\bro-cli-mobile\src\components\focus/`, `lib/conversation.ts`, `useConversation.ts` | bridge JSON |
 | Web | `crates/bro-bridge/web-client/src/` (`Pane.tsx`, `Focus.tsx`, `model.ts`) | bridge JSON |
 | Terminal UI | not supported | |
@@ -21,6 +22,16 @@ Only Claude Code and Codex sessions have a Focus View. Pi, omp, Antigravity, she
 - Web reads the latest 80 conversation items, with earlier items available in batches of 80. Ctrl+F or Command+F filters the retained chat, including tool details, or searches the terminal scrollback. Escape closes search.
 - A question from `input-context` takes the place of the draft. Answers carry the prompt ID. Web also sends `guardPrompt: true` to `compose` so the bridge checks again before accepting a draft. A rejected draft stays in place.
 - File links and step paths open a session file preview. Markdown replies render without embedded HTML. Model and thinking choices use the desktop's `focus-controls` endpoint.
+
+## Sessions on another computer
+
+When the window is on [another computer](docs/justconnect.md#switch-to-another-computer), its sessions have the same Focus View as local ones. Everything they need comes over the account connection, from endpoints the phone already uses.
+
+- `Talk` reads up to 400 items once, then the newest 60 each time `rev` moves. 60 is how far back `Conversation::find_step` can still change a step: change one and change the other. An answer that no longer reaches what is held is read again in full. Items that didn't change keep their `Arc`, so only the new ones are laid out.
+- A session on screen is asked about every 0.9 seconds, one out of sight every 30.
+- Replies go through `compose` with `guardPrompt`, so a question that came up a moment earlier isn't answered by the message's Enter: the message comes back as not sent. Model and thinking go through `focus-controls`, and the `/` list is that computer's. Nothing is typed into the far terminal to read any of these (`focus_settle` skips far panes).
+- Pictures are copied from the other computer the first time they are drawn, into a temporary folder that goes with the window's hold on that computer. They are never matched against pictures pasted here (`not_yours`). File links open that computer's file in the preview, without the editor and folder buttons.
+- Not offered there: an app's own page inside a step (the step shows instead), a subagent's full conversation (its current activity or result shows), recaps, and new Quips.
 
 ## Pipeline
 
@@ -75,7 +86,7 @@ Desktop: `mood_of`, `thinking`, `doing`, `header_status` in `gui/focus/mod.rs`, 
 ## Replying
 
 - Sent messages show at once from the draft (`Draft.sent`) until the transcript holds them (`holds`: same words or containing them, whitespace aside), for at most 15 minutes.
-- Captions: "Sending…", "Waiting for the agent…", "Queued · waiting for the agent", "Not sent · check the terminal".
+- Captions: "Sending…", "Waiting for the agent…", "Queued · waiting for the agent", "Not sent · check the terminal". Phone: "Goes in when Claude is ready" while it starts, "Not sent" with **Send again** when the host typed nothing, and "Not picked up yet" when an idle agent still doesn't have it after 45 s.
 - Pictures hold their place in the text with an invisible token (U+E0100–E01EF); deleting the token moves the picture to the end.
 - `/` lists the agent's commands. Commands that open their own screen (`opens_screen`) show the terminal while in use.
 - On the phone, type `/` or tap the slash beside the draft. Recent commands in this folder come first. Tap a command to insert it, add any arguments, then tap Send. In an empty chat draft or a bare slash query, the built-in `/model` and `/effort` open the pickers. Hold either to insert it as text.
@@ -117,11 +128,13 @@ Desktop: `mood_of`, `thinking`, `doing`, `header_status` in `gui/focus/mod.rs`, 
 
 ## Choices
 
-- Read from the live terminal screen, not the transcript: `bro_core::terminal_prompt::choice` (numbered single-select). Other interactive forms stay in the terminal.
+- Read from the live terminal screen, not the transcript: `bro_core::terminal_prompt::choice` (numbered single-select, and Claude's unnumbered lists that end in exactly "enter to confirm · esc to cancel"). Other interactive forms stay in the terminal.
 - Desktop reuses prompt checks until output arrives or the terminal resizes. New output refreshes only the rows it touches. Scrolling through history leaves the live prompt alone. Bro checks the live screen again before sending a choice or opening queued questions.
 - Desktop draws the options as buttons; keys go to the session's own menu. Phone gets the same choice from `crates/bro-bridge/src/prompt.rs` (plus `prompt/codex.rs`).
 - A visible choice takes priority over the reply box; the draft is kept and never sent into a choice.
-- When a phone or web client starts Codex in a folder it selected, Bro accepts the folder access prompt during startup. Codex saves the trust decision.
+- When a phone or web client starts Codex or Claude in a folder it selected, Bro accepts the folder access prompt during startup. The agent saves the trust decision. Claude opens on "No, exit", so Bro moves to the option that says it trusts the folder and presses Enter only once the screen shows that option selected. A session started or typed into at the desktop is left alone.
+- `compose` holds a message while an agent a phone or web client started is still coming up (`waitMs`, 12 s unless the client says). It never types into a startup or folder question: it answers 409 with `unsent: true`, and the phone keeps the message with **Send again**. `input-context.starting` says the agent isn't ready yet.
+- The phone offers the terminal when an agent is waiting on something that has no card.
 
 - The phone’s **Browser needs you** banner opens the pending request for that chat and keeps the original browser tab through reconnects. **Return control** lets you finish from the banner without opening a viewer. Bro checks the tab and request IDs before dismissing it. An active viewer on another screen keeps control.
 
@@ -178,7 +191,7 @@ Desktop: `mood_of`, `thinking`, `doing`, `header_status` in `gui/focus/mod.rs`, 
 ## Wire contract (phone and web)
 
 - `rev` changes whenever anything moved; `?since=<rev>` answers `{ rev, unchanged: true }`. Revs never repeat across bridge restarts.
-- `limit` defaults to 150, capped at 400. The phone pages 60 at a time; the desktop shows 80 and adds 80 per "Earlier".
+- `limit` defaults to 150, capped at 400. A desktop on another computer asks for 400 once and then 60 (`link/talk.rs`). The phone pages 60 at a time; the desktop shows 80 and adds 80 per "Earlier".
 - Item keys stay stable as the conversation grows (`you:<ms>`, `said:<ms>`, `did:<first step id>`, `note:<kind>:<ms>`, `#n` for repeats).
 - `skill` and `mcp` steps go out as `kind: "other"` with `family: "skill" | "mcp"`, for older apps.
 - `subagent` notes are not sent.

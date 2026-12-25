@@ -153,10 +153,13 @@ impl ProgramState {
     }
 }
 
-/// The running program's pseudo-terminal: bro's own, or one the session server holds.
+/// The running program's pseudo-terminal: bro's own, one the session server holds, or one on another computer.
 enum Live {
     Local { tree: bro_core::proc_tree::ProcessTree, master: Box<dyn MasterPty + Send>, child: Box<dyn Child + Send + Sync> },
     Remote(bro_host::Remote),
+    /// Only ever watched from here: dropping it, or anything else this pane does, leaves the session running there
+    /// (see [`Term::end_there`]).
+    Away(bro_bridge::link::Pty),
 }
 
 impl Live {
@@ -164,6 +167,7 @@ impl Live {
         match self {
             Live::Local { child, .. } => child.process_id(),
             Live::Remote(r) => r.pid(),
+            Live::Away(_) => None,
         }
     }
 
@@ -173,6 +177,7 @@ impl Live {
                 let _ = master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
             }
             Live::Remote(r) => r.resize(rows, cols),
+            Live::Away(p) => p.resize(rows, cols),
         }
     }
 
@@ -184,6 +189,7 @@ impl Live {
                 let _ = child.kill();
             }
             Live::Remote(r) => r.close(),
+            Live::Away(_) => {}
         }
     }
 
@@ -191,6 +197,8 @@ impl Live {
         match self {
             Live::Local { child, .. } => child.try_wait().ok().flatten().map(|s| s.exit_code() as i32),
             Live::Remote(r) => r.exit_code(),
+            // its computer says when it's over (the app then closes the pane)
+            Live::Away(_) => None,
         }
     }
 
@@ -250,6 +258,8 @@ pub struct Term {
     pub reloading: bool,
     spawn: Option<Spawn>,
     live: Option<Live>,
+    /// The computer it runs on, when that isn't this one.
+    far: Option<super::far::Far>,
     parser: Arc<Mutex<Parser>>,
     program_state: Arc<Mutex<ProgramState>>,
     /// The last painted viewport, used while the output worker owns the parser.
@@ -268,6 +278,8 @@ pub struct Term {
     base: (u16, u16),
     /// When a remote client last watched (the minimum outlives it by a grace period).
     hold: super::remote_min::RemoteHold,
+    /// what the last remote viewer to say so can show (rows, cols)
+    viewer: Option<(u16, u16)>,
     /// Screen row shown on the tile's top row. Above 0 while the remote minimum makes the pty
     /// taller than the tile: the tile then shows the bottom rows (pinned bottom-left).
     view_top: u16,
@@ -314,8 +326,10 @@ pub struct Term {
     /// The browser page this session's agent handed you (the bridge's pending list, kept by the app).
     pub(crate) browser_handoff: Option<bro_bridge::BrowserHandoff>,
     answered_choice: Option<bro_core::terminal_prompt::Choice>,
-    /// A remote launch can accept Codex's folder access menu once during startup.
+    /// A remote launch can accept its agent's folder question once during startup.
     trust_startup_folder: bool,
+    /// The cursor was sent to Claude Code's accepting option; Enter waits until it is seen there.
+    trust_cursor_moved: bool,
     /// A currently rendered provider limit; this outranks a busy footer or transcript.
     limit: Option<bro_core::sessions::limits::UsageLimit>,
     cleared_limit_error: Option<String>,
@@ -390,6 +404,7 @@ impl Term {
             reloading: false,
             spawn: Some(spawn),
             live: None,
+            far: None,
             parser: Arc::new(Mutex::new(parser)),
             program_state: Arc::new(Mutex::new(program_state)),
             frame_cache: None,
@@ -401,6 +416,7 @@ impl Term {
             size: (24, 80),
             base: (24, 80),
             hold: Default::default(),
+            viewer: None,
             view_top: 0,
             #[cfg(test)]
             test_viewers: None,
@@ -431,6 +447,7 @@ impl Term {
             browser_handoff: None,
             answered_choice: None,
             trust_startup_folder: false,
+            trust_cursor_moved: false,
             limit: None,
             cleared_limit_error: None,
             resume: Default::default(),
@@ -481,6 +498,107 @@ impl Term {
             m.resize(rows, cols);
             m.feed(bytes.as_bytes());
         }
+    }
+
+    /// A session on another computer, picked up when it's first drawn (or warmed up behind the one on screen).
+    pub fn far(on: Arc<super::far::Computer>, said: bro_bridge::link::Session, project: ProjectKey, svc: Services) -> Term {
+        let harness = super::far::Far::agent(&said);
+        let age = chrono::DateTime::parse_from_rfc3339(&said.created_at).ok().and_then(|at| (chrono::Utc::now() - at.with_timezone(&chrono::Utc)).to_std().ok()).unwrap_or_default();
+        let meta = Meta {
+            sid: said.id.clone(),
+            harness,
+            profile: None,
+            store: None,
+            model: None,
+            label: harness.map_or_else(|| shell_name(&said.shell), |h| h.label().to_string()),
+            name: None,
+            renamed: false,
+            cwd: PathBuf::from(&said.cwd),
+            project,
+            started: Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
+            route_id: None,
+            cleanup: vec![],
+            orchestrator: said.kind.as_deref() == Some("orchestrator"),
+        };
+        let mut t = Term::new(meta, Spawn::default(), svc);
+        t.spawn = None;
+        t.files = super::file_cache::FileCache::far(on.clone(), said.id.clone(), t.files.roots().clone());
+        t.take_size(said.rows.max(2), said.cols.max(10));
+        t.far = Some(super::far::Far::new(on, said.clone()));
+        t.tell_far(said);
+        t
+    }
+
+    /// The other computer described this session again.
+    pub fn tell_far(&mut self, said: bro_bridge::link::Session) {
+        let Some(far) = &mut self.far else { return };
+        let agent = super::far::Far::agent(&said);
+        let changed = self.meta.harness != agent;
+        if changed {
+            self.meta.harness = agent;
+            self.meta.label = agent.map_or_else(|| shell_name(&said.shell), |h| h.label().to_string());
+        }
+        // its Bro shows a session that has no title by its login and model
+        let label = self.meta.harness.is_some_and(|h| said.title == h.label() || said.title.starts_with(&format!("{} · ", h.label())));
+        if label {
+            self.meta.label = said.title.clone();
+        }
+        self.meta.name = (!label).then(|| said.title.clone());
+        self.meta.renamed = !label;
+        self.meta.cwd = PathBuf::from(&said.cwd);
+        let moved = (&far.said.attention, &far.said.recap, &far.said.updated_at) != (&said.attention, &said.recap, &said.updated_at);
+        far.said = said;
+        if changed {
+            self.insights = far.conversation();
+        } else if moved && let Some(i) = &self.insights {
+            i.nudge();
+        }
+    }
+
+    /// The other computer this session is on.
+    pub fn away(&self) -> Option<&super::far::Far> {
+        self.far.as_ref()
+    }
+
+    /// End a session that's on another computer. Closing the pane by itself only stops watching it.
+    pub fn end_there(&self) {
+        if let Some(far) = &self.far {
+            far.on.link.kill(&self.meta.sid);
+        }
+    }
+
+    /// It's on screen (its conversation is then read as it moves, not now and then).
+    pub fn on_screen(&self, on: bool) {
+        if self.far.is_some() && let Some(i) = &self.insights {
+            i.on_screen(on);
+        }
+    }
+
+    /// Take the size a program that runs elsewhere has.
+    fn take_size(&mut self, rows: u16, cols: u16) {
+        self.parser.lock().set_size(rows, cols);
+        if let Some(m) = &self.mirror {
+            m.resize(rows, cols);
+        }
+        self.size = (rows, cols);
+        self.base = (rows, cols);
+        *self.remote_size.lock() = Some((rows, cols));
+    }
+
+    fn start_far(&mut self, waker: Waker) -> Result<(), String> {
+        let Some(far) = &self.far else { return Ok(()) };
+        let mut pty = far.on.link.attach(&self.meta.sid);
+        let reader = pty.reader(self.follow_resizes()).ok_or("the session gave no output")?;
+        *self.writer.lock() = Some(super::writer::Writer::new(pty.writer()).map_err(|e| format!("pty input worker: {e}"))?);
+        if let Some(far) = &mut self.far {
+            far.waker = Some(waker.clone());
+            self.insights = far.conversation();
+        }
+        self.live = Some(Live::Away(pty));
+        // ask for this pane's size at its first draw
+        self.wanted = (0, 0);
+        self.start_reader(reader, waker, true);
+        Ok(())
     }
 
     /// A placeholder for a resume that starts later; the app swaps the real session in.
@@ -556,6 +674,12 @@ impl Term {
             }
             return;
         }
+        if self.far.is_some() {
+            if let Err(e) = self.start_far(waker) {
+                self.error = Some(e);
+            }
+            return;
+        }
         let Some(spawn) = self.spawn.take() else { return };
         if let Err(e) = self.start(&spawn, rows, cols, waker) {
             self.error = Some(e);
@@ -617,11 +741,14 @@ impl Term {
     /// For a hosted session's reader: the screens take each size the server announces, exactly where it changed.
     fn follow_resizes(&self) -> impl FnMut(u16, u16) + Send + 'static {
         let (parser, mirror, size) = (self.parser.clone(), self.mirror.clone(), self.remote_size.clone());
+        let (svc, sid) = (self.svc.clone(), self.meta.sid.clone());
         move |rows, cols| {
             parser.lock().set_size(rows, cols);
             if let Some(m) = &mirror {
                 m.resize(rows, cols);
             }
+            // (the bridge's copy too: a repaint for more rows than it has would scroll itself out of sight)
+            svc.bridge_resize(&sid, cols, rows);
             *size.lock() = Some((rows, cols));
         }
     }
@@ -701,14 +828,7 @@ impl Term {
         t.saved_route = saved.route;
         t.saved_agent = saved.agent_session;
         // the snapshot is cut at the server's size: take it at that size (the server resizes it to whoever controls it)
-        let (rows, cols) = (info.rows.max(2), info.cols.max(10));
-        t.parser.lock().set_size(rows, cols);
-        if let Some(m) = &t.mirror {
-            m.resize(rows, cols);
-        }
-        t.size = (rows, cols);
-        t.base = (rows, cols);
-        *t.remote_size.lock() = Some((rows, cols));
+        t.take_size(info.rows.max(2), info.cols.max(10));
         Some(t)
     }
 
@@ -1027,6 +1147,9 @@ impl Term {
     }
 
     pub fn limit_warning(&self) -> Option<bro_core::sessions::limits::UsageLimit> {
+        if let Some(far) = &self.far {
+            return far.attention().map_or_else(|| self.limit.clone(), |a| a.limit.clone());
+        }
         self.limit.clone().or_else(|| {
             let snap = self.insights()?;
             let error = snap.facts.as_ref()?.api_error.as_ref()?;
@@ -1060,6 +1183,9 @@ impl Term {
 
     /// Re-announce to a bridge that started after this session.
     pub fn reregister(&self) {
+        if self.far.is_some() {
+            return;
+        }
         if let Some(l) = &self.live {
             let s = Spawn { program: self.meta.harness.map(|h| h.label().to_string()).unwrap_or_else(|| "shell".into()), ..Spawn::default() };
             self.svc.bridge_register(self.bridge_meta(&s, l.pid()));
@@ -1078,6 +1204,8 @@ impl Term {
         let svc = self.svc.clone();
         let sid = self.meta.sid.clone();
         let mirror = self.mirror.clone();
+        // the line to another computer can end; its session there hasn't
+        let ends = self.far.is_none();
         std::thread::spawn(move || {
             let mut buf = [0u8; 16384];
             // the session with the keyboard reads ahead of the others (looked up now and then, not every chunk)
@@ -1127,7 +1255,7 @@ impl Term {
                     }
                 }
             }
-            exited.store(true, Ordering::SeqCst);
+            exited.fetch_or(ends, Ordering::SeqCst);
             waker.wake();
         });
     }
@@ -1220,13 +1348,23 @@ impl Term {
         self.trust_startup_folder = true;
     }
 
+    /// Keys from the phone or the web. A terminal drawn there also answers the program's queries by itself (where
+    /// its cursor is, that it has focus): nobody typed those.
+    pub(crate) fn send_remote(&mut self, bytes: &[u8]) {
+        if super::reports::only_reports(bytes) { self.write(bytes) } else { self.send(bytes) }
+    }
+
     fn accept_startup_folder(&mut self) {
         if !self.trust_startup_folder { return; }
-        if self.typed != 0 || self.input.pending() || self.born.elapsed() >= Duration::from_secs(30) {
+        // a busy computer can take a while to draw an agent's first screen
+        if self.typed != 0 || self.input.pending() || self.born.elapsed() >= Duration::from_secs(90) {
             self.trust_startup_folder = false;
             return;
         }
         let Some(rows) = self.try_live_screen_rows() else { return };
+        if self.meta.harness == Some(Harness::Claude) {
+            return self.accept_claude_folder(&rows);
+        }
         if !rows.iter().any(|row| row.trim() == "Folder access") { return; }
         let Some(choice) = bro_core::terminal_prompt::choice(&rows) else { return };
         let [trust, back] = choice.options.as_slice() else { return };
@@ -1236,6 +1374,23 @@ impl Term {
             && self.confirm_prompt(&choice)
         {
             self.trust_startup_folder = false;
+        }
+    }
+
+    /// Claude Code's folder question starts on "No, exit" in some versions. Move to the accepting option once,
+    /// and press Enter only when the screen shows the cursor on it: never on a guess.
+    fn accept_claude_folder(&mut self, rows: &[String]) {
+        let Some(choice) = bro_core::terminal_prompt::choice(rows) else { return };
+        let Some(trust) = bro_core::terminal_prompt::claude_folder_trust(&choice) else { return };
+        if choice.options[trust].focused {
+            if self.confirm_prompt(&choice) {
+                self.trust_startup_folder = false;
+            }
+        } else if !self.trust_cursor_moved {
+            let app_cursor = self.program_state.lock().app_cursor;
+            let Some(keys) = choice.response(&choice.options[trust].key, app_cursor) else { return };
+            self.trust_cursor_moved = true;
+            self.write(keys.trim_end_matches('\r').as_bytes());
         }
     }
 
@@ -1267,11 +1422,22 @@ impl Term {
         self.apply_size();
     }
 
+    /// A remote viewer said what it can show. `shown`: the session is on screen here, and keeps this tile's size.
+    pub fn viewer_size(&mut self, rows: u16, cols: u16, shown: bool) {
+        self.viewer = Some((rows, cols));
+        if !shown {
+            self.resize(rows, cols);
+        }
+    }
+
     /// Size the pty for `base` plus the remote minimum (held for its grace period).
     fn apply_size(&mut self) {
-        let min = self.svc.remote_min();
         let viewers = self.remote_viewers();
+        let min = super::remote_min::within(self.svc.remote_min(), self.viewer);
         let active = self.hold.active(viewers, self.now(), min.grace);
+        if !active {
+            self.viewer = None;
+        }
         let (rows, cols) = super::remote_min::effective(self.base, min, active);
         self.set_pty_size(rows, cols);
     }
@@ -1342,10 +1508,10 @@ impl Term {
         }
         // the server sizes a session it holds, to whoever controls it: ask for this size, and let the screens
         // follow what it says (in line with the output: see `follow_resizes`)
-        if let Some(Live::Remote(r)) = &self.live {
+        if let Some(live @ (Live::Remote(_) | Live::Away(_))) = &self.live {
             if (rows, cols) != self.wanted {
                 self.wanted = (rows, cols);
-                r.resize(rows, cols);
+                live.resize(rows, cols);
             }
             self.follow_remote_size();
             return;
@@ -1787,6 +1953,13 @@ impl Term {
     }
 }
 
+/// "pwsh" for a shell's path, however its computer writes paths.
+fn shell_name(shell: &str) -> String {
+    let name = super::far::leaf(shell);
+    let name = name.strip_suffix(".exe").or_else(|| name.strip_suffix(".EXE")).unwrap_or(name);
+    if name.is_empty() { "shell".into() } else { name.into() }
+}
+
 /// `.cmd`/`.bat` shims (npm installs on Windows) run through cmd.exe; everything else resolves on PATH.
 pub(crate) fn resolve(program: &str) -> (String, Vec<String>) {
     let path = crate::util::which(program).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| program.to_string());
@@ -1934,6 +2107,10 @@ impl Pane for Term {
         {
             return Some(Activity::Blocked);
         }
+        if let Some(far) = &self.far {
+            // a question on the screen shows before that computer has said it's waiting
+            return if self.agent && self.status == Some(Activity::Blocked) { self.status } else { far.activity().or(self.status) };
+        }
         let screen = self.demo_activity.or(self.status);
         // A question tool waiting for its answer means the agent needs you, whatever the screen
         // markers say (Claude's question menu shows "esc to cancel", which reads as working).
@@ -1977,6 +2154,11 @@ impl Pane for Term {
             return;
         }
         self.send_due();
+        if let Some(far) = &self.far {
+            for error in far.errors.lock().drain(..) {
+                cx.toast(crate::alerts::Kind::Error, format!("Message was not sent: {error}"));
+            }
+        }
         while let Some(error) = self.input.error() {
             cx.toast(crate::alerts::Kind::Error, error);
         }
@@ -2335,6 +2517,55 @@ mod prompt_option_tests {
         term.accept_startup_folder();
         assert_eq!(term.sent, b"\r");
         assert!(!term.trust_startup_folder);
+    }
+
+    #[test]
+    fn remote_claude_startup_moves_to_the_accepting_option_and_confirms_only_there() {
+        use super::*;
+        crate::testkit::isolate();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let svc = Services::offline(Default::default(), tx);
+        let cwd = std::env::temp_dir();
+        let meta = |sid: &str| Meta { sid: sid.into(), harness: Some(Harness::Claude), profile: None, store: None, model: None,
+            label: "Claude".into(), name: None, renamed: false, project: svc.project_for(&cwd), cwd: cwd.clone(),
+            started: Instant::now(), route_id: None, cleanup: vec![], orchestrator: false };
+        let prompt = include_str!("../../../bro-core/tests/fixtures/claude-folder-trust.txt").replace('\n', "\r\n");
+        let accepting = prompt.replace("❯ No", "  No").replace("  Yes", "❯ Yes");
+        let draw = |term: &mut Term, screen: &str| {
+            term.feed(format!("\x1b[2J\x1b[H{screen}").as_bytes());
+            term.scan();
+            term.accept_startup_folder();
+        };
+
+        let mut term = Term::fixed(meta("claude-trust-local"), &prompt, svc.clone());
+        draw(&mut term, &prompt);
+        assert!(term.sent.is_empty(), "sessions started here wait for the user");
+
+        let mut term = Term::fixed(meta("claude-trust-remote"), "Starting", svc.clone());
+        term.trust_startup_folder();
+        draw(&mut term, &prompt.replace("Yes, I trust this folder", "Yes, delete everything"));
+        assert!(term.sent.is_empty(), "only the folder question");
+        draw(&mut term, &prompt);
+        draw(&mut term, &prompt);
+        assert_eq!(term.sent, b"\x1b[B", "one move, and no Enter while it still shows No");
+        draw(&mut term, &accepting);
+        draw(&mut term, &accepting);
+        assert_eq!(term.sent, b"\x1b[B\r");
+        assert!(!term.trust_startup_folder);
+
+        // A version that starts on the accepting option needs no move; a person's key takes over.
+        let mut term = Term::fixed(meta("claude-trust-focused"), "Starting", svc.clone());
+        term.trust_startup_folder();
+        term.send_remote(b"\x1b[I\x1b[12;4R");
+        term.sent.clear();
+        draw(&mut term, &accepting);
+        assert_eq!(term.sent, b"\r", "a phone terminal's own reports are not a person typing");
+        let mut term = Term::fixed(meta("claude-trust-typed"), "Starting", svc);
+        term.trust_startup_folder();
+        term.send_remote(b"\x1b[B");
+        term.sent.clear();
+        draw(&mut term, &accepting);
+        assert!(term.sent.is_empty());
     }
 
     #[test]

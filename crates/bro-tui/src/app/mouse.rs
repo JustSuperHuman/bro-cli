@@ -142,10 +142,19 @@ impl App {
                     }
                     return;
                 }
+                Overlay::Computers(s) if left => {
+                    if let Some(i) = s.hits.iter().find(|(r, _)| r.contains(pos)).map(|(_, i)| *i) {
+                        let rows = self.switcher_rows();
+                        let Overlay::Computers(s) = &mut self.overlay else { return };
+                        let o = s.choose(&rows, i);
+                        self.switcher_outcome(o);
+                        return;
+                    }
+                }
                 _ => {}
             }
             // clicks outside a light overlay close it; the launcher and dialogs stay
-            if matches!(m.kind, MouseEventKind::Down(_)) && matches!(self.overlay, Overlay::Palette(_) | Overlay::Help(_)) {
+            if matches!(m.kind, MouseEventKind::Down(_)) && matches!(self.overlay, Overlay::Palette(_) | Overlay::Help(_) | Overlay::Computers(_)) {
                 if let Overlay::Palette(p) = &self.overlay {
                     let before = p.theme_before.clone();
                     self.set_theme(&before, false);
@@ -400,7 +409,7 @@ impl App {
             self.sel = None;
             if let Some((id, pressed, uri)) = self.link_press.take() {
                 if pressed == pos && self.inner.iter().any(|(pane, area)| *pane == id && area.contains(pos)) {
-                    if uri.starts_with("file:") {
+                    if crate::panes::links::is_file(&uri) {
                         self.open_file_link(id, &uri);
                     } else {
                         let _ = self.tx.send(crate::pane::Event::OpenLink(uri));
@@ -416,7 +425,7 @@ impl App {
         {
             self.sel = None;
             self.last_pane_click = None;
-            if uri.starts_with("file:") {
+            if crate::panes::links::is_file(&uri) {
                 self.open_file_link(id, &uri);
             } else {
                 let _ = self.tx.send(crate::pane::Event::OpenLink(uri));

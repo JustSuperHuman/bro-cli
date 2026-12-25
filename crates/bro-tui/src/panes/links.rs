@@ -25,13 +25,67 @@ pub fn file_uri(path: &Path, line: Option<u32>, column: Option<u32>) -> Option<S
 pub fn parse_file_uri(uri: &str) -> Option<(PathBuf, Option<u32>, Option<u32>)> {
     let url = url::Url::parse(uri).ok().filter(|u| u.scheme() == "file")?;
     let path = url.to_file_path().ok()?;
-    let (mut line, mut column) = (None, None);
-    if let Some(rest) = url.fragment().and_then(|f| f.strip_prefix('L')) {
-        let (l, c) = rest.split_once('C').map_or((rest, None), |(l, c)| (l, Some(c)));
-        line = l.parse().ok().filter(|n| *n > 0);
-        column = line.and(c.and_then(|c| c.parse().ok()).filter(|n| *n > 0));
-    }
+    let (line, column) = location(url.fragment().unwrap_or_default());
     Some((path, line, column))
+}
+
+/// `L12`, `L12C3`
+fn location(fragment: &str) -> (Option<u32>, Option<u32>) {
+    let Some(rest) = fragment.strip_prefix('L') else { return (None, None) };
+    let (l, c) = rest.split_once('C').map_or((rest, None), |(l, c)| (l, Some(c)));
+    let line = l.parse().ok().filter(|n| *n > 0);
+    (line, line.and(c.and_then(|c| c.parse().ok()).filter(|n| *n > 0)))
+}
+
+/// A file on the computer a session elsewhere runs on. Nothing opens these by itself: that computer is asked for the
+/// file first (see [`far_target`]).
+const FAR: &str = "bro-away:";
+
+pub fn far_uri(path: &str, line: Option<u32>, column: Option<u32>) -> String {
+    let at = match (line, column) {
+        (Some(line), Some(column)) => format!("#L{line}C{column}"),
+        (Some(line), None) => format!("#L{line}"),
+        (None, _) => String::new(),
+    };
+    format!("{FAR}{}{at}", url::form_urlencoded::byte_serialize(path.as_bytes()).collect::<String>())
+}
+
+/// The path and location a link on a session elsewhere names: bro's own, or a `file:` one its program printed. As
+/// that computer writes paths (this one may not be able to).
+pub fn far_target(uri: &str) -> Option<(String, Option<u32>, Option<u32>)> {
+    let (rest, own) = match uri.strip_prefix(FAR) {
+        Some(rest) => (rest, true),
+        None => (uri.strip_prefix("file://")?, false),
+    };
+    let (path, at) = rest.split_once('#').map_or((rest, ""), |(p, at)| (p, at));
+    let path = if own { path.replace('+', " ") } else { path.to_string() };
+    let path = percent(&path)?;
+    let path = match own {
+        true => path,
+        // `file:///C:/x`, `file://localhost/home/x`
+        false => {
+            let path = path.strip_prefix("localhost").unwrap_or(&path);
+            let drive = path.strip_prefix('/').filter(|p| p.as_bytes().get(1) == Some(&b':'));
+            drive.unwrap_or(path).to_string()
+        }
+    };
+    let (line, column) = location(at);
+    (!path.is_empty()).then_some((path, line, column))
+}
+
+fn percent(text: &str) -> Option<String> {
+    let (bytes, mut out, mut i) = (text.as_bytes(), vec![], 0);
+    while i < bytes.len() {
+        let code = (bytes[i] == b'%').then(|| text.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        out.push(code.unwrap_or(bytes[i]));
+        i += if code.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8(out).ok()
+}
+
+/// A link to a file, here or on another computer: bro shows those itself.
+pub fn is_file(uri: &str) -> bool {
+    uri.starts_with("file:") || uri.starts_with(FAR)
 }
 
 /// Only ordinary browser, mail and file links are handed to the OS, never shell commands.
@@ -221,6 +275,20 @@ pub fn open(raw: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_elsewhere_keeps_the_path_its_own_computer_gave_it() {
+        for path in [r"C:\Users\front desk\claims\50% off.csv", "/home/ana/a b/naïve.rs", r"\\nas\share\x.txt"] {
+            assert_eq!(far_target(&far_uri(path, Some(12), Some(3))), Some((path.to_string(), Some(12), Some(3))));
+            assert_eq!(far_target(&far_uri(path, None, None)), Some((path.to_string(), None, None)));
+            assert!(target(&far_uri(path, None, None)).is_none(), "never handed to this computer");
+        }
+        // what a program there printed
+        assert_eq!(far_target("file:///C:/repo/src/a%20b.rs#L4"), Some(("C:/repo/src/a b.rs".into(), Some(4), None)));
+        assert_eq!(far_target("file:///home/ana/x.rs"), Some(("/home/ana/x.rs".into(), None, None)));
+        assert_eq!(far_target("https://example.com/#L3"), None);
+        assert!(is_file(&far_uri("/x", None, None)) && is_file("file:///x") && !is_file("https://x.y"));
+    }
 
     #[test]
     fn programs_never_open_from_a_link() {

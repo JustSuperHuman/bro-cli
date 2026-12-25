@@ -238,6 +238,7 @@ impl App {
                 }
             }
             Overlay::Resume(_) => self.resume_key(k),
+            Overlay::Computers(_) => self.switcher_key(k),
             Overlay::Confirm(_) => self.confirm_key(k),
             Overlay::File(v) => {
                 let o = v.key(k);
@@ -298,6 +299,9 @@ impl App {
                     t.meta.renamed = t.meta.name.is_some();
                     let shown = t.display_name();
                     self.svc.bridge_title(&t.meta.sid, &shown);
+                    if let Some(far) = t.away() {
+                        far.on.link.rename(&t.meta.sid, &shown);
+                    }
                 }
             }
             KeyCode::Esc => {}

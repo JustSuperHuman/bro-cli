@@ -103,6 +103,8 @@ pub(crate) struct AppState {
     pub rmm: Arc<crate::rmm::Rmm>,
     /// The icons bro's window keeps for its projects (see [`crate::project_icons`]).
     pub icons: Arc<crate::project_icons::ProjectIcons>,
+    /// The phones that want to hear about sessions while their app is closed (see [`crate::push`]).
+    pub(crate) push: Arc<crate::push::Push>,
 }
 
 impl AppState {
@@ -118,6 +120,7 @@ impl AppState {
             data_root.parent().unwrap_or(&data_root).join("rmm")
         } else { data_root.join("rmm") };
         let icons = Arc::new(crate::project_icons::ProjectIcons::new(&data_root));
+        let push = Arc::new(crate::push::Push::new(&data_root));
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 sessions: HashMap::new(),
@@ -160,6 +163,7 @@ impl AppState {
             voice: Arc::new(crate::voice::VoiceHub::default()),
             rmm: Arc::new(crate::rmm::Rmm::new(rmm_root)),
             icons,
+            push,
         }
     }
 
@@ -490,6 +494,19 @@ impl AppState {
             .map(|session| session.seq)
     }
 
+    /// A client just started this agent: what it's sent waits until the agent can take it.
+    pub(crate) fn mark_starting(&self, session_id: &str) {
+        if let Some(session) = self.inner.lock().sessions.get_mut(session_id) {
+            session.mark_starting();
+        }
+    }
+
+    /// Whether a message typed into the session now would reach its agent.
+    pub(crate) fn intake(&self, session_id: &str) -> Option<crate::session::Intake> {
+        self.observe_now(session_id);
+        self.inner.lock().sessions.get(session_id).map(Session::intake)
+    }
+
     /// Observes one session right now, regardless of throttling.
     pub fn observe_now(&self, session_id: &str) {
         let observed = {
@@ -663,6 +680,7 @@ impl AppState {
             object.insert("type".into(), Value::String("notify".into()));
         }
         self.publish(ServerEvent::global(value));
+        self.push(&notification);
         if callbacks {
             let public = Notification {
                 session_id: notification.session_id.clone(),
@@ -702,7 +720,14 @@ impl AppState {
             let id = session_id.to_owned();
             runtime.spawn(async move {
                 tokio::time::sleep(crate::notifications::INSIGHT_SETTLE).await;
-                if state.summary(&id).is_some() {
+                state.observe_now(&id);
+                // Settled meanwhile: the question was answered (bro accepting a new folder, you at the desk), or
+                // the agent went straight on to its next message. Nobody needs calling over.
+                let settled = state.summary(&id).map(|session| match (&transition, session.agent_activity.as_deref()) {
+                    (Transition::Awaiting { .. }, activity) => activity != Some("awaiting"),
+                    (Transition::Done, activity) => activity == Some("working"),
+                });
+                if settled == Some(false) {
                     state.publish_transition(&id, transition);
                 }
             });

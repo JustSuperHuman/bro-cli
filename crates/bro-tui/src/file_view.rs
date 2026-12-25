@@ -154,6 +154,8 @@ pub struct FileView {
     /// where the desktop app draws the page this frame (None while it doesn't)
     #[cfg(feature = "gui")]
     pub page: Option<bro_gfx::Rect>,
+    /// the file is on another computer (and the session there it was opened from)
+    away: Option<(std::sync::Arc<crate::panes::far::Computer>, String)>,
     /// the page is on screen over the card (the desktop app's web view has painted it)
     pub page_shown: bool,
     theme: Theme,
@@ -164,6 +166,12 @@ impl FileView {
     /// Open the overlay and start loading `target` (a path, relative to the session or absolute).
     #[allow(clippy::too_many_arguments)]
     pub fn open(pane: Option<PaneId>, roots: ResolveRoots, target: String, line: Option<u32>, column: Option<u32>, fallback: Option<String>, theme: &Theme, tx: Sender<Event>) -> FileView {
+        FileView::open_on(None, pane, roots, target, line, column, fallback, theme, tx)
+    }
+
+    /// The same, for a file on another computer: read there, a page at a time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_on(away: Option<(std::sync::Arc<crate::panes::far::Computer>, String)>, pane: Option<PaneId>, roots: ResolveRoots, target: String, line: Option<u32>, column: Option<u32>, fallback: Option<String>, theme: &Theme, tx: Sender<Event>) -> FileView {
         let mut v = FileView {
             pane,
             roots,
@@ -181,7 +189,9 @@ impl FileView {
             hits: vec![],
             frame: Rect::default(),
             rendered: markdown::rendered_pref(),
-            pages: PAGES.load(Ordering::Relaxed),
+            // a page there loads its own files, which are there too: its source shows
+            pages: PAGES.load(Ordering::Relaxed) && away.is_none(),
+            away,
             #[cfg(feature = "gui")]
             page: None,
             page_shown: false,
@@ -201,8 +211,12 @@ impl FileView {
         self.req = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         self.loading = true;
         let (req, roots, target, theme, tx) = (self.req, self.roots.clone(), self.target.clone(), self.theme.clone(), self.tx.clone());
+        let away = self.away.clone();
         std::thread::spawn(move || {
-            let result = crate::services::guard("file_view::load", || read(&roots, &target, r, &theme)).unwrap_or_else(|e| Err((e, None)));
+            let result = crate::services::guard("file_view::load", || match &away {
+                Some((on, session)) => read_away(on, session, &roots, &target, r, &theme),
+                None => read(&roots, &target, r, &theme),
+            }).unwrap_or_else(|e| Err((e, None)));
             let _ = tx.send(Event::FileView(Box::new(Loaded { req, result })));
         });
     }
@@ -245,6 +259,11 @@ impl FileView {
             }
         }
         Outcome::None
+    }
+
+    /// The computer the file is on, when it isn't this one, and the session there.
+    pub fn away(&self) -> Option<&(std::sync::Arc<crate::panes::far::Computer>, String)> {
+        self.away.as_ref()
     }
 
     /// The file being shown, once it's known.
@@ -375,8 +394,10 @@ impl FileView {
             KeyCode::Char('0') => self.left = 0,
             KeyCode::Char('m') if self.can_render() => self.toggle_rendered(),
             KeyCode::Char('e') if media => return Outcome::System,
+            // a copy of a file elsewhere can be opened here, not edited there
+            KeyCode::Char('e') | KeyCode::Char('p') if self.away.is_some() => {}
             KeyCode::Char('e') if openable => return Outcome::Editor,
-            KeyCode::Enter if matches!(self.body, Body::Text(_)) => return Outcome::Editor,
+            KeyCode::Enter if matches!(self.body, Body::Text(_)) && self.away.is_none() => return Outcome::Editor,
             KeyCode::Enter | KeyCode::Char('o') if openable => return Outcome::System,
             KeyCode::Char('p') if openable => return Outcome::Reveal,
             KeyCode::Char('c') | KeyCode::Char('y') if openable => return Outcome::Copy,
@@ -446,6 +467,31 @@ pub fn read(roots: &ResolveRoots, target: &str, r: PreviewRequest, theme: &Theme
     if v["kind"] != "text" {
         return Err(("This file can't be shown as text.".into(), Some(path)));
     }
+    Ok(Payload::Text(doc(&v, path, resolved.relative, mention, theme)))
+}
+
+/// [`read`], from another computer: its Bro reads the file. A picture or a video comes over whole.
+fn read_away(on: &crate::panes::far::Computer, session: &str, roots: &ResolveRoots, target: &str, r: PreviewRequest, theme: &Theme) -> Result<Payload, (String, Option<PathBuf>)> {
+    use bro_bridge::link::escape;
+    let number = |name: &str, n: Option<usize>| n.map_or_else(String::new, |n| format!("&{name}={n}"));
+    let query = format!("file?stream=1&path={}&line={}{}{}", escape(target), r.line, number("start", r.start), number("limit", r.limit));
+    let v = on.link.call("GET", &crate::panes::far::path(session, &query), None).map_err(|e| (e.message, None))?;
+    let text = |key: &str| v[key].as_str().unwrap_or_default().to_string();
+    let path = PathBuf::from(text("path"));
+    // as its own computer writes it, in the session's folder or in full
+    let root = roots.cwd.to_string_lossy().replace('\\', "/");
+    let full = text("path").replace('\\', "/");
+    let named = full.strip_prefix(root.trim_end_matches('/')).and_then(|rest| rest.strip_prefix('/')).map_or_else(|| text("path"), str::to_string);
+    let mention = if named.contains(char::is_whitespace) { format!("@\"{named}\"") } else { format!("@{named}") };
+    if v["kind"] != "text" {
+        let copy = on.copy(session, &text("path")).map_err(|e| (e, None))?;
+        return Ok(Payload::Media(Media { relative: text("relativePath"), mention, mime: text("mimeType"), bytes: v["bytes"].as_u64().unwrap_or(0), path: copy }));
+    }
+    Ok(Payload::Text(doc(&v, path, text("relativePath"), mention, theme)))
+}
+
+/// A page of text as `file_preview::read_preview` gives it, highlighted.
+fn doc(v: &serde_json::Value, path: PathBuf, relative: String, mention: String, theme: &Theme) -> Doc {
     let content = v["content"].as_str().unwrap_or_default();
     let number = |k: &str| v[k].as_u64().unwrap_or(0) as usize;
     let language = v["language"].as_str().unwrap_or("plaintext").to_string();
@@ -459,7 +505,7 @@ pub fn read(roots: &ResolveRoots, target: &str, r: PreviewRequest, theme: &Theme
     };
     let start = number("startLine").max(1);
     let total = number("totalLines").max(start + lines.len().saturating_sub(1));
-    Ok(Payload::Text(Doc { relative: resolved.relative, mention, language, start, lines, preview, blocks, total, bytes: v["bytes"].as_u64().unwrap_or(0), path }))
+    Doc { relative, mention, language, start, lines, preview, blocks, total, bytes: v["bytes"].as_u64().unwrap_or(0), path }
 }
 
 /// `@src/app.rs` when it's under the session's cwd, else the absolute path; quoted when it has spaces.
@@ -766,6 +812,9 @@ pub fn draw(f: &mut Frame, area: Rect, v: &mut FileView, hover: Position, t: &Th
         Body::Media(_) => pairs.extend([("⏎", "open", Outcome::System), ("p", "open path", Outcome::Reveal), ("c", "copy path", Outcome::Copy), ("@", "mention", Outcome::Mention)]),
         Body::Failed { path: Some(_), .. } => pairs.extend([("⏎", "system app", Outcome::System), ("p", "open path", Outcome::Reveal), ("c", "copy path", Outcome::Copy)]),
         _ => {}
+    }
+    if v.away.is_some() {
+        pairs.retain(|(_, _, o)| !matches!(o, Outcome::Editor | Outcome::Reveal));
     }
     pairs.push(("esc", "close", Outcome::Close));
     let mut x = hint_row.x + 1;

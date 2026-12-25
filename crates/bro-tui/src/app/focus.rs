@@ -526,6 +526,11 @@ impl App {
             Some(Harness::Codex) => "codex",
             _ => return Arc::default(),
         };
+        // on another computer the files they come from are there: its Bro lists them
+        if let Some(far) = t.away() {
+            let waker = crate::pane::Waker::new(id, self.tx.clone());
+            return far.commands(move || waker.wake()).unwrap_or_else(|| Arc::new(builtin_commands(agent)));
+        }
         let cwd = t.meta.cwd.clone();
         let root = t.meta.project.root.clone();
         let key = format!("{agent} {}", cwd.display());
@@ -625,6 +630,11 @@ impl App {
         let Some(t) = self.panes.get(&id).and_then(|p| p.as_term_ref()) else { return (None, None) };
         let conv = t.insights().and_then(|s| s.conversation);
         let known = self.focus.drafts.get(&id).filter(|d| d.owner.as_deref() == Some(t.meta.sid.as_str())).map(|d| d.known.clone()).unwrap_or_default();
+        if let Some(far) = t.away() {
+            let c = far.controls().unwrap_or_default();
+            let model = conv.as_ref().and_then(|c| c.model.clone()).or(c.model).or(known.0).or_else(|| t.meta.model.clone());
+            return (model, conv.and_then(|c| c.effort.clone()).or(c.effort).or(known.1));
+        }
         let model = conv.as_ref().and_then(|c| c.model.clone())
             .or_else(|| {
                 if t.meta.harness != Some(Harness::Claude) { return None; }
@@ -675,6 +685,13 @@ impl App {
     /// The same snapshot supplies the choices, the level menu and the phone's refresh state.
     fn focus_catalog(&self, id: PaneId, refresh: bool) -> FocusCatalog {
         let Some(t) = self.panes.get(&id).and_then(|p| p.as_term_ref()) else { return FocusCatalog::default() };
+        if let Some(far) = t.away() {
+            if refresh {
+                let waker = crate::pane::Waker::new(id, self.tx.clone());
+                far.ask_controls(true, move || waker.wake());
+            }
+            return FocusCatalog { rows: far.controls().map(|c| c.models).filter(|m| !m.is_empty()), codex: None };
+        }
         let rows = match model_source(t, |p| self.svc.state().models.contains_key(p)) {
             Some(ModelSource::Claude) => Some(self.claude_models()),
             Some(ModelSource::Codex(home)) => {
@@ -744,7 +761,11 @@ impl App {
     }
 
     fn levels_for(&self, id: PaneId, catalog: &FocusCatalog, model: Option<&str>) -> Option<(Vec<Level>, Option<String>)> {
-        let harness = self.panes.get(&id)?.as_term_ref()?.meta.harness?;
+        let t = self.panes.get(&id)?.as_term_ref()?;
+        if let Some(far) = t.away() {
+            return far.controls().filter(|c| !c.levels.is_empty()).map(|c| (c.levels, c.default_level));
+        }
+        let harness = t.meta.harness?;
         let choices = catalog.rows.as_deref().map(Vec::as_slice).unwrap_or_default();
         let selected = model.and_then(|cur| choices.iter().find(|m| same_model(cur, m)));
         // Until the first turn, Codex's recommended model supplies the choices. Never
@@ -891,6 +912,27 @@ impl App {
             Some(c) if change_matches(&c, &said) => Change { sent: None, ..c },
             _ => Change { model: None, effort: None, was: said.clone(), sent: None },
         };
+        // another computer's Bro makes the change there, when the session can take it
+        if let Some(far) = t.away() {
+            let (tx, value) = (self.tx.clone(), row.id.clone());
+            let heard = move |refused: Option<String>| {
+                let word = refused.map(|why| crate::app::far::Word::Unchanged(id, why));
+                let _ = tx.send(word.map_or(Event::Tick, |w| Event::Far(Box::new(w))));
+            };
+            match kind {
+                MenuKind::Model => {
+                    far.choose("model", value, heard);
+                    change.model = Some(row.id);
+                }
+                MenuKind::Thinking => {
+                    far.choose("thinking", value, heard);
+                    change.effort = Some(row.id);
+                }
+            }
+            change.sent = Some(self.focus_items(id));
+            self.focus.draft(id).change = Some(change);
+            return;
+        }
         let command = match kind {
             MenuKind::Model => {
                 // a thinking level the new model doesn't have becomes its own starting one
@@ -940,7 +982,8 @@ impl App {
             self.focus.draft(id).change = None;
             return;
         }
-        if c.sent.is_some() || busy {
+        let away = self.panes.get(&id).and_then(|p| p.as_term_ref()).is_some_and(|t| t.away().is_some());
+        if c.sent.is_some() || busy || away {
             return;
         }
         let (Some(model), mut effort) = (c.model.clone().or(said.0.clone()), c.effort.clone().or(said.1.clone())) else {

@@ -64,6 +64,8 @@ pub enum Event {
     OrchestratorInbox(Box<crate::app::inbox_store::Update>),
     /// The session server went away, another window took it over, or a restart finished.
     Host(crate::services::host::HostEvent),
+    /// The computer this workspace is on said something (see [`crate::app::far`]).
+    Far(Box<crate::app::far::Word>),
 }
 
 /// Where a new pane goes.

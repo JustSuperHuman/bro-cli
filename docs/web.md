@@ -24,6 +24,10 @@ On the host itself, local access still opens automatically. To pair another devi
 - Choose **New session** to pick a folder and a profile from the host. A new shell opens in the terminal. Claude Code and Codex also have **Focus**, where you can read the conversation, answer questions, attach files and choose a model.
 - **Alt N** starts a session. **Alt B** jumps to the sidebar filter. **Alt 0** lists all sessions. **Alt T** tiles a project. **Ctrl F** or **Command F** searches the active pane.
 
+## From Bro on another computer
+
+The desktop app doesn't need this page. When you [switch to another computer](justconnect.md#switch-to-another-computer), its sessions open in the window you already have. The terminal interface has no window to show them in, so it opens the other computer here, in your browser.
+
 ## Build the embedded client
 
 The Rust build embeds the contents of `crates/bro-bridge/web`. The React and TypeScript source lives next to it in `web-client`. Keep both in the same change.

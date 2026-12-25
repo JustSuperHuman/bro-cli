@@ -2,7 +2,7 @@
 //! reference host; actions become [`crate::BridgeCommand`]s for bro.
 
 use crate::BridgeCommand;
-use crate::commands::{compose_input, compose_payload, launch_terminal};
+use crate::commands::{Unsent, compose_input, compose_payload, launch_terminal, wait_for_intake};
 use crate::rest::api_error;
 use crate::state::{AppState, COMMAND_INPUT, COMMAND_KILL, COMMAND_RESIZE};
 use axum::Json;
@@ -202,6 +202,20 @@ pub(crate) struct ComposeBody {
     pub expand_quips: bool,
     #[serde(default, rename = "guardPrompt")]
     pub guard_prompt: bool,
+    /// How long the client is prepared to wait for an agent that is still starting.
+    #[serde(default, rename = "waitMs")]
+    pub wait_ms: Option<u64>,
+}
+
+/// Clients that don't say give up on a request after 20 s; answer well inside that.
+fn intake_wait(wait_ms: Option<u64>) -> std::time::Duration {
+    std::time::Duration::from_millis(wait_ms.unwrap_or(12_000).min(90_000))
+}
+
+/// Nothing was typed: `unsent` tells the client it can safely put the draft back.
+fn unsent(why: &Unsent) -> Response {
+    let status = if *why == Unsent::Gone { StatusCode::NOT_FOUND } else { StatusCode::CONFLICT };
+    (status, Json(json!({ "message": why.message(), "unsent": true }))).into_response()
 }
 
 fn default_true() -> bool {
@@ -213,11 +227,14 @@ pub(crate) async fn compose(
     State(state): State<AppState>,
     Json(body): Json<ComposeBody>,
 ) -> Response {
+    if let Err(why) = wait_for_intake(&state, &id, intake_wait(body.wait_ms)).await {
+        return unsent(&why);
+    }
     let Some(context) = state.input_context(&id) else {
         return api_error(StatusCode::NOT_FOUND, UNKNOWN_SESSION);
     };
     if body.guard_prompt && !context["prompt"].is_null() {
-        return api_error(StatusCode::CONFLICT, "Answer the question first. Your draft is saved.");
+        return (StatusCode::CONFLICT, Json(json!({ "message": "Answer the question first.", "unsent": true }))).into_response();
     }
     // Slash commands need the agent's command parser, as on the desktop. Paste brackets turn them into messages.
     let command = matches!(context["agent"].as_str(), Some("claude" | "codex"))
@@ -258,6 +275,12 @@ pub(crate) async fn write(
     Json(body): Json<Value>,
 ) -> Response {
     let data = body.get("data").and_then(Value::as_str).unwrap_or_default();
+    // part of a message (a picture's path ahead of its text), not keys for whatever is on screen
+    if body.get("message").and_then(Value::as_bool) == Some(true)
+        && let Err(why) = wait_for_intake(&state, &id, intake_wait(body.get("waitMs").and_then(Value::as_u64))).await
+    {
+        return unsent(&why);
+    }
     match state.dispatch(&id, COMMAND_INPUT, data, 0, 0) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(message) => api_error(StatusCode::NOT_FOUND, message),

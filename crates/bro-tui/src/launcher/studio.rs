@@ -103,6 +103,8 @@ impl Launcher {
 
     /// Switch tabs (the Create Slop tab asks for its roster the first time).
     pub fn set_tab(&mut self, tab: SessionTab) {
+        // earlier sessions and media tools are the other computer's own: only new ones start from here
+        let tab = if self.away.is_some() { SessionTab::New } else { tab };
         self.studio.choosing_agent = false;
         if tab != SessionTab::Slop {
             self.studio.key = None;

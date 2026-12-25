@@ -4,7 +4,9 @@
 //! or panicking dependency degrades to an "unavailable" state. Results are published into [`State`] behind a
 //! lock and the UI is woken with `Event::Services`; the UI thread only ever reads snapshots.
 
+pub(crate) mod away;
 pub mod computers;
+pub mod visit;
 pub mod demo;
 pub mod firewall;
 pub mod guard;
@@ -156,6 +158,8 @@ pub struct State {
     pub jsh: bro_core::jsh::Snapshot,
     /// The computers on the Just Superhuman account, as last read (see [`computers`]).
     pub computers: computers::ComputersState,
+    /// The computers to switch to, and the one being worked in now (see [`visit`]).
+    pub visit: visit::VisitState,
     /// Create Slop: the roster and the media toolkit, once its tab has been opened (see [`studio`]).
     pub studio: studio::StudioState,
 }
@@ -203,6 +207,8 @@ struct Inner {
     task_projects: RwLock<TaskProjects>,
     /// The session server this window drives (see [`host`]).
     host: RwLock<Option<bro_host::Client>>,
+    /// The other computer this workspace is on (see [`away`]).
+    away: Option<away::Away>,
 }
 
 /// Where a new task starts and the folders its project chooser lists, as the app last reported them.
@@ -390,6 +396,10 @@ impl Services {
         *svc.inner.bridge.write()=Some(bridge);svc
     }
     fn with_state(state: State, tx: Sender<Event>, demo: bool, guest: bool) -> Services {
+        Services::build(state, tx, demo, guest, None)
+    }
+
+    fn build(state: State, tx: Sender<Event>, demo: bool, guest: bool, away: Option<away::Away>) -> Services {
         Services {
             inner: Arc::new(Inner {
                 state: RwLock::new(state),
@@ -415,6 +425,7 @@ impl Services {
                 task_workers: RwLock::new((0, HashMap::new())),
                 task_projects: RwLock::new(TaskProjects::default()),
                 host: RwLock::new(None),
+                away,
             }),
         }
     }
@@ -444,6 +455,7 @@ impl Services {
             firewall: Default::default(),
             jsh: Default::default(),
             computers: Default::default(),
+            visit: Default::default(),
             studio: Default::default(),
         }
     }
@@ -524,11 +536,18 @@ impl Services {
 
     /// Change settings for this run only, nothing written (scripted checks of the desktop app).
     pub fn set_settings_unsaved(&self, s: Settings) {
+        if self.is_away() {
+            self.home().set_settings_unsaved(s.clone());
+        }
         self.update(|st| st.settings = s);
     }
 
     /// Persist settings on a background thread (no-op in demo mode).
     pub fn save_settings(&self, s: Settings) {
+        if self.is_away() {
+            self.update(|st| st.settings = s.clone());
+            return self.home().save_settings(s);
+        }
         self.update(|st| st.settings = s.clone());
         // the phone's media rule changes at once, without restarting the bridge
         self.with_bridge("bridge::set_media_anywhere", |b| b.set_media_anywhere(!s.bridge.protect_media));
@@ -560,6 +579,9 @@ impl Services {
     pub fn project_for(&self, cwd: &Path) -> ProjectKey {
         if let Some(k) = self.inner.projects.lock().get(cwd) {
             return k.clone();
+        }
+        if let Some(k) = self.far_project_for(cwd) {
+            return k;
         }
         let k = if self.is_demo() { None } else { guard("projects::project_for", || bro_core::projects::project_for(cwd)).ok() };
         let k = k.unwrap_or_else(|| local_project_for(cwd));

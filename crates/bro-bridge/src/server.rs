@@ -39,7 +39,12 @@ async fn embedded_client(State(state): State<AppState>, uri: Uri) -> Response {
     if !state.config.web_interface {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let requested = uri.path().trim_start_matches('/');
+    client_asset(uri.path())
+}
+
+/// The web client's file at `path`, else its page (also what [`crate::visit`] shows another computer's Bro in).
+pub(crate) fn client_asset(path: &str) -> Response {
+    let requested = path.trim_start_matches('/');
     let exact = embedded_asset(requested);
     let Some(asset) = exact.or_else(|| embedded_asset("index.html")) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -129,6 +134,8 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/sessions/{id}/agent/attach", any(rest::unavailable))
         .route("/api/notifications", get(rest::notifications))
         .route("/api/notify", post(rest::notify))
+        .route("/api/push/phone", axum::routing::put(crate::push::remember).delete(crate::push::forget))
+        .route("/api/push/test", post(crate::push::test))
         .route(
             "/api/projects",
             get(rest::projects).post(rest::create_project),

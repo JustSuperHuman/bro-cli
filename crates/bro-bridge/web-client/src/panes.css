@@ -512,6 +512,12 @@
   background: #111317;
   overflow: hidden;
 }
+.pane > .terminal.over {
+  overflow: auto;
+}
+.pane > .terminal .xterm-viewport {
+  background-color: #111317 !important;
+}
 .pane > .terminal .xterm {
   height: 100%;
 }

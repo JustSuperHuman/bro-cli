@@ -173,6 +173,11 @@ fn iso_wall(t: SystemTime) -> Option<String> {
     iso(Some(ms))
 }
 
+/// A time as another computer's bridge writes it, in milliseconds.
+fn told_ms(at: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(at).ok().map(|d| d.timestamp_millis())
+}
+
 fn touch_kind(k: live::TouchKind) -> TouchKind {
     match k {
         live::TouchKind::Edit => TouchKind::Edit,
@@ -205,6 +210,9 @@ pub(crate) struct View {
 impl View {
     pub(crate) fn of(state: AttentionState, term: &Term, snap: Option<&Snapshot>) -> View {
         let facts = snap.and_then(|s| s.facts.as_deref());
+        if let Some(far) = term.away() {
+            return View::told(state, term, far);
+        }
         let limit = term.limit_warning();
         let browser = term.browser_waiting();
         let state = if limit.is_some() || browser.is_some() { AttentionState::Blocked } else { state };
@@ -212,6 +220,24 @@ impl View {
             .or_else(|| browser.map(|h| if h.reason.trim().is_empty() { "Browser needs your input".to_string() } else { format!("Browser · {}", h.reason.trim()) }))
             .or_else(|| reason_for(state, facts, term.prompt_title()));
         let recap = facts.and_then(|f| recap::choose(f, snap.and_then(|s| s.generated.as_ref())));
+        View { state, reason, recap, limit }
+    }
+
+    /// A session on another computer: what its Bro worked out, and a question on the screen it hasn't got to yet.
+    fn told(state: AttentionState, term: &Term, far: &crate::panes::far::Far) -> View {
+        let said = far.attention().filter(|a| a.state != AttentionState::Working && state != AttentionState::Working);
+        let limit = said.and_then(|a| a.limit.clone());
+        let state = if limit.is_some() { AttentionState::Blocked } else { state };
+        let reason = said.and_then(|a| a.reason.clone()).or_else(|| reason_for(state, None, term.prompt_title()));
+        let recap = far.said.recap.as_ref().map(|r| recap::Recap {
+            text: r.text.clone(),
+            at_ms: r.at.as_deref().and_then(told_ms),
+            source: match r.source {
+                RecapSource::Claude => recap::Source::Claude,
+                RecapSource::Generated => recap::Source::Generated,
+                RecapSource::LastMessage => recap::Source::LastMessage,
+            },
+        });
         View { state, reason, recap, limit }
     }
 
@@ -351,6 +377,10 @@ impl App {
                 track.finished_key = Some(finish);
                 track.notice = Some(bro_bridge::insights::AttentionNotice { event_id: uuid::Uuid::new_v4().to_string(), kind, unread: true, enabled: true });
             }
+            if let Some(far) = t.away() {
+                // its Bro keeps the notices (a phone reads the same ones)
+                track.notice = far.attention().and_then(|a| a.notice.clone());
+            }
             if let Some(notice) = &mut track.notice {
                 if seen { notice.unread = false; }
                 notice.enabled = self.svc.settings().insights.attention_indicators;
@@ -363,6 +393,12 @@ impl App {
                 track.state = state;
                 track.since = now;
                 track.since_wall = SystemTime::now();
+            }
+            // how long it has been so is the other computer's to say, not how long this window has watched
+            if let Some(since) = t.away().and_then(|f| f.attention()).filter(|a| a.state == state).and_then(|a| a.since.as_deref()).and_then(told_ms) {
+                let wall = SystemTime::UNIX_EPOCH + Duration::from_millis(since.max(0) as u64);
+                track.since = SystemTime::now().duration_since(wall).ok().and_then(|ago| now.checked_sub(ago)).unwrap_or(now);
+                track.since_wall = wall;
             }
             if seen {
                 track.last_seen = Some(now);
@@ -387,6 +423,7 @@ impl App {
             }
             // Claude's own /recap for a wait nobody has looked at
             if start.is_none()
+                && t.away().is_none()
                 && generate
                 && t.meta.harness == Some(bro_core::Harness::Claude)
                 && matches!(state, AttentionState::Done | AttentionState::Blocked)

@@ -237,6 +237,10 @@ impl Icons {
 
     /// What to draw for project `key` at `root` (the first ask looks it up).
     pub fn look(&mut self, key: &str, root: &Path) -> Look {
+        // its folder is on another computer: whatever this one has at that path isn't it
+        if key.starts_with(crate::services::away::KEY) {
+            return Look::Letter;
+        }
         let jobs = &self.jobs;
         let e = self.entries.entry(key.to_string()).or_insert_with(|| {
             let _ = jobs.send(Job::Look { key: key.to_string(), root: root.to_path_buf(), cached: true });
@@ -262,6 +266,9 @@ impl Icons {
 
     /// Look for pictures in the project that would make a good icon (a menu opening; the look is fresh each time).
     pub fn ask_offers(&mut self, key: &str, root: &Path) {
+        if key.starts_with(crate::services::away::KEY) {
+            return;
+        }
         let e = self.entries.entry(key.to_string()).or_default();
         e.root = root.to_path_buf();
         e.offers = None;

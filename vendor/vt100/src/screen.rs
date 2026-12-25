@@ -60,7 +60,7 @@ pub struct Screen {
     attrs: crate::attrs::Attrs,
     saved_attrs: crate::attrs::Attrs,
     // OSC 8 is independent of SGR styling. Targets travel with cells through grid edits.
-    hyperlink: Option<std::sync::Arc<str>>,
+    hyperlink: Option<std::sync::Arc<crate::cell::Extra>>,
 
     modes: u8,
     mouse_protocol_mode: MouseProtocolMode,
@@ -733,16 +733,32 @@ impl Screen {
     pub(crate) fn osc8(&mut self, uri: &[u8]) {
         self.hyperlink = std::str::from_utf8(uri).ok()
             .filter(|uri| !uri.is_empty() && uri.len() <= 8192 && !uri.chars().any(char::is_control))
-            .map(std::sync::Arc::from);
+            .map(|uri| crate::cell::Extra::link(std::sync::Arc::from(uri)));
     }
 
     pub(crate) fn text(&mut self, c: char) {
+        let ascii = (' '..='~').contains(&c);
+        let width = if ascii { Some(1) } else { c.width() };
+        // nearly everything: one column wide, not past the margin, and not over half of a wide character
+        if width == Some(1) {
+            let attrs = self.attrs;
+            let grid = if self.modes & MODE_ALTERNATE_SCREEN != 0 {
+                &mut self.alternate_grid
+            } else {
+                &mut self.grid
+            };
+            let col = grid.pos().col;
+            if grid.current_row_mut().put_narrow(col, c, attrs, &self.hyperlink)
+            {
+                grid.col_inc(1);
+                return;
+            }
+        }
+
         let pos = self.grid().pos();
         let size = self.grid().size();
         let attrs = self.attrs;
         let hyperlink = self.hyperlink.clone();
-
-        let width = c.width();
         if width.is_none() && (u32::from(c)) < 256 {
             // don't even try to draw control characters
             return;
@@ -752,6 +768,9 @@ impl Screen {
             .try_into()
             // width() can only return 0, 1, or 2
             .unwrap();
+        if width > size.cols {
+            return; // A wide character has no place on a screen one column wide.
+        }
 
         // it doesn't make any sense to wrap if the last column in a row
         // didn't already have contents. don't try to handle the case where a
@@ -924,8 +943,7 @@ impl Screen {
                 // called col_wrap() immediately before this, which ensures
                 // that self.grid().pos().col has a valid value.
                 .unwrap();
-            cell.set(c, attrs);
-            cell.set_hyperlink(hyperlink.clone());
+            cell.put(c, width > 1, attrs, hyperlink.clone());
             self.grid_mut().col_inc(1);
             if width > 1 {
                 let pos = self.grid().pos();
@@ -981,7 +999,7 @@ impl Screen {
                     // into account.
                     .unwrap();
                 next_cell.clear(crate::attrs::Attrs::default());
-                next_cell.set_hyperlink(hyperlink);
+                next_cell.set_extra(hyperlink);
                 next_cell.set_wide_continuation(true);
                 self.grid_mut().col_inc(1);
             }

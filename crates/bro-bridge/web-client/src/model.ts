@@ -247,6 +247,21 @@ export function note(item: Item) {
       return item.text;
   }
 }
+// Whether to keep sending the key the page was opened with. A computer reached directly or through a web sign-in
+// takes requests without one. A visited computer's answer can say either about how it was reached, but the key is
+// for the door on this side of it.
+/** The text size that shows a whole `cols`x`rows` terminal where `fits` of them have room at `base`. */
+export function textSize(
+  fits: { cols: number; rows: number },
+  size: { cols: number; rows: number },
+  base = 13,
+  least = 10,
+) {
+  const scale = Math.min(1, fits.cols / size.cols, fits.rows / size.rows);
+  return Math.max(least, Math.floor(base * scale * 4) / 4);
+}
+export const needsKey = (w: Pick<Workspace, "webAccount" | "local">, visiting: boolean) =>
+  visiting || !(w.webAccount || w.local);
 export function pairingToken(input: string) {
   try {
     const url = new URL(input);

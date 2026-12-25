@@ -196,7 +196,7 @@ impl App {
         self.dictation.generation += 1;
         let id = self.dictation.generation;
         let tx = self.tx.clone();
-        let demo = self.svc.is_demo();
+        let demo = self.svc.home().is_demo();
         let realtime = voice.dictation.realtime;
         let finish_recording: Box<dyn Fn() + Send> = if demo {
             Box::new(move || {
@@ -281,7 +281,7 @@ impl App {
                     self.dictation.cancel_all();
                     return self.toast(Kind::Info, "No speech detected.");
                 }
-                if take.settings.cleanup && !self.svc.is_demo() {
+                if take.settings.cleanup && !self.svc.home().is_demo() {
                     let [before, selected, after] = take.context();
                     let tx = self.tx.clone();
                     let key = take.key_env.clone();

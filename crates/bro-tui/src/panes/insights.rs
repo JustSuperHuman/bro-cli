@@ -53,7 +53,15 @@ struct Inner {
     snap: Mutex<Snapshot>,
     stop: AtomicBool,
     waker: Mutex<Option<Waker>>,
+    /// A session on another computer: someone is looking at it, and something about it just moved.
+    shown: AtomicBool,
+    nudged: AtomicBool,
 }
+
+/// How often a session on another computer is asked for more: while it's on screen, and while it isn't (it's asked
+/// at once when that computer says something about it moved).
+const FAR_SHOWN: Duration = Duration::from_millis(900);
+const FAR_HIDDEN: Duration = Duration::from_secs(30);
 
 /// A handle to one pane's transcript worker. Clones share it; [`Insights::stop`] ends the worker.
 #[derive(Clone)]
@@ -63,7 +71,7 @@ pub struct Insights {
 
 impl Insights {
     fn empty(waker: Option<Waker>) -> Insights {
-        Insights { inner: Arc::new(Inner { snap: Mutex::new(Snapshot::default()), stop: AtomicBool::new(false), waker: Mutex::new(waker) }) }
+        Insights { inner: Arc::new(Inner { snap: Mutex::new(Snapshot::default()), stop: AtomicBool::new(false), waker: Mutex::new(waker), shown: AtomicBool::new(false), nudged: AtomicBool::new(false) }) }
     }
 
     /// Start following the transcript of the pane described by `spec` on a worker thread.
@@ -72,6 +80,58 @@ impl Insights {
         let worker = me.clone();
         let _ = std::thread::Builder::new().name("bro-insights".into()).spawn(move || worker.run(spec));
         me
+    }
+
+    /// Follow the conversation of session `id` on another computer, as its Bro reads it out.
+    pub fn far(on: &Arc<super::far::Computer>, id: String, waker: Waker) -> Insights {
+        let me = Insights::empty(Some(waker));
+        let (worker, on) = (me.clone(), Arc::downgrade(on));
+        let _ = std::thread::Builder::new().name("bro-insights-far".into()).spawn(move || worker.run_far(&on, &id));
+        me
+    }
+
+    pub fn on_screen(&self, on: bool) {
+        self.inner.shown.store(on, Ordering::Relaxed);
+    }
+
+    pub fn nudge(&self) {
+        self.inner.nudged.store(true, Ordering::Relaxed);
+    }
+
+    fn run_far(&self, on: &std::sync::Weak<super::far::Computer>, id: &str) {
+        let mut talk = bro_bridge::link::Talk::default();
+        let mut asked: Option<Instant> = None;
+        while !self.inner.stop.load(Ordering::SeqCst) {
+            // (it isn't held between questions: the line ends when the window lets go of it)
+            let Some(on) = on.upgrade() else { return };
+            let link = &on.link;
+            let every = if self.inner.shown.load(Ordering::Relaxed) { FAR_SHOWN } else { FAR_HIDDEN };
+            let due = asked.is_none_or(|at| at.elapsed() >= every) || self.inner.nudged.load(Ordering::Relaxed);
+            if due && link.up() && !link.resting() {
+                self.inner.nudged.store(false, Ordering::Relaxed);
+                asked = Some(Instant::now());
+                if let Ok(said) = link.call("GET", &super::far::path(id, &talk.query()), None)
+                    && crate::services::guard("insights::far", || talk.take(&said)).unwrap_or(false)
+                {
+                    self.publish_far(talk.conversation());
+                }
+                if talk.behind() {
+                    asked = None;
+                }
+            }
+            drop(on);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn publish_far(&self, conversation: Option<Arc<Conversation>>) {
+        {
+            let mut s = self.inner.snap.lock();
+            s.subagents = conversation.as_ref().map(|c| Arc::new(c.subagents.iter().cloned().map(Arc::new).collect()));
+            s.conversation = conversation;
+            s.rev += 1;
+        }
+        self.wake();
     }
 
     /// A worker-less handle that only carries `team` (`bro --demo`'s lead).

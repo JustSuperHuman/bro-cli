@@ -29,6 +29,12 @@ pub struct Attrs {
 }
 
 impl Attrs {
+    pub const DEFAULT: Self = Self {
+        fgcolor: Color::Default,
+        bgcolor: Color::Default,
+        mode: 0,
+    };
+
     pub fn bold(&self) -> bool {
         self.mode & TEXT_MODE_BOLD != 0
     }

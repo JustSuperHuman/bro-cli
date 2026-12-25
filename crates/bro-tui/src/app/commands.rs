@@ -17,6 +17,11 @@ impl App {
     /// Run a keymap action.
     pub(crate) fn run_act(&mut self, a: Act) {
         self.sel = None;
+        if self.stays_home(a) {
+            let (what, here) = (a.title(), self.here().0);
+            self.toast(Kind::Info, format!("{what} only works on {here}"));
+            return;
+        }
         match a {
             Act::NewSession => self.open_launcher(None, Place::Tab),
             Act::QuickAgent => self.quick_agent(),
@@ -130,6 +135,7 @@ impl App {
             Act::Proxy => self.open_view("proxy"),
             Act::Bridge => self.open_view("bridge"),
             Act::Computers => self.open_view("computers"),
+            Act::SwitchComputer => self.open_switcher(),
             Act::Tasks => self.open_view("tasks"),
             Act::Help => self.overlay = Overlay::Help(Help::default()),
             Act::Rename => {
@@ -256,7 +262,7 @@ impl App {
             let title = self.panes.get(&id).map(|p| p.title()).unwrap_or_default();
             self.overlay = Overlay::Confirm(Confirm { text: format!("close {title}?"), detail: "the agent is still busy — it will be stopped".into(), action: ConfirmAction::Close(id) });
         } else {
-            self.close(id);
+            self.end_session(id);
         }
     }
 
@@ -378,6 +384,9 @@ impl App {
     }
 
     pub(crate) fn open_launcher(&mut self, cwd: Option<PathBuf>, place: Place) {
+        if self.nobody_there() {
+            return;
+        }
         self.svc.refresh_usage();
         self.svc.refresh_sessions();
         let cwd = cwd.or_else(|| self.preferred_dir());
@@ -387,6 +396,14 @@ impl App {
 
     pub(crate) fn session_launcher(&self, cwd: Option<PathBuf>, place: Place) -> Launcher {
         let permission = self.svc.state().settings.permission;
+        if let Some(on) = self.svc.computer() {
+            // (another computer's folders are named as it names them: nothing of this disk stands in for one)
+            let projects = self.launcher_projects();
+            let cwd = cwd.or_else(|| projects.first().cloned()).unwrap_or_default();
+            let tx = self.tx.clone();
+            return Launcher::new(launcher_data(self), Some(cwd), place).with_projects(projects).with_permission(permission)
+                .on_computer(on, std::sync::Arc::new(move || drop(tx.send(crate::pane::Event::Tick))));
+        }
         let launcher = Launcher::new(launcher_data(self), cwd, place).with_projects(self.launcher_projects()).with_permission(permission);
         let project = self.svc.project_for(&launcher.dir);
         launcher.with_continue(self.continue_entries(), Some((project.key, project.name)))
@@ -446,6 +463,9 @@ impl App {
             self.leave_sidebar();
             return;
         };
+        if self.nobody_there() {
+            return;
+        }
         self.svc.refresh_usage();
         let l = self.session_launcher(self.preferred_dir(), Place::Tab).with_harness(h);
         self.launch_or_choose(l);
@@ -465,6 +485,9 @@ impl App {
     /// A new agent in your home folder on the harness and login you launched last (the launcher, there, when
     /// that still needs a decision).
     pub(crate) fn quick_agent(&mut self) {
+        if self.nobody_there() {
+            return;
+        }
         self.follow_focus();
         self.svc.refresh_usage();
         let l = self.quick_agent_launcher();
@@ -482,7 +505,7 @@ impl App {
 
     /// The launcher in your home folder, on the harness of your last (non-orchestrator) launch, its latest login on top.
     pub(crate) fn quick_agent_launcher(&self) -> Launcher {
-        let l = self.session_launcher(Some(bro_core::util::home_dir()), Place::Tab);
+        let l = self.session_launcher(if self.is_away() { self.preferred_dir() } else { Some(bro_core::util::home_dir()) }, Place::Tab);
         // the orchestrator's own launches don't count as your last agent
         match l.data.recents.iter().find(|r| !r.orchestrator).map(|r| r.harness) {
             Some(h) => l.with_harness(h),
@@ -550,6 +573,9 @@ impl App {
 
     /// Launch from the launcher.
     pub(crate) fn launch_spec(&mut self, spec: bro_core::launch::LaunchSpec, place: Place) {
+        if self.is_away() {
+            return self.launch_there(&spec, place);
+        }
         if spec.orchestrator && self.guest {
             self.toast(Kind::Info, "the orchestrator runs in your other bro");
             return;
@@ -628,6 +654,14 @@ impl App {
         // the desktop app has a window of its own to dress
         if crate::fonts::GUI.load(std::sync::atomic::Ordering::Relaxed) {
             p = p.with_materials(self.svc.settings().material);
+        }
+        if self.is_away() {
+            p.items.retain(|i| match i.cmd {
+                Cmd::Act(a) => !self.stays_home(a),
+                // set up on the computer they're for
+                Cmd::Automation | Cmd::Browser | Cmd::ClaudePreset(_) | Cmd::Caveman(_) | Cmd::Showcase => false,
+                _ => true,
+            });
         }
         self.overlay = Overlay::Palette(Box::new(p));
     }

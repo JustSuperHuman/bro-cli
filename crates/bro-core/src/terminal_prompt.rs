@@ -255,6 +255,69 @@ fn complex(lines: &[&str]) -> bool {
 pub fn choice(rows: &[String]) -> Option<Choice> {
     let lines = lines(rows);
     let end = dialog_end(&lines);
+    numbered_choice(&lines, end).or_else(|| plain_choice(&lines, end))
+}
+
+/// Claude Code's dialogs without numbers ("❯ No, exit" over "Yes, I trust this folder"), which close with exactly
+/// "enter to confirm · esc to cancel". Options get their place as their key. Anything looser (a form, a list that
+/// scrolls or filters, a menu with other controls) stays in the terminal.
+fn plain_choice(lines: &[&str], end: usize) -> Option<Choice> {
+    let footer = end.checked_sub(1)?;
+    let hint = lines[footer].trim();
+    let mut controls = hint.split(['·', '|']).map(|part| part.trim().to_lowercase());
+    if controls.next().as_deref() != Some("enter to confirm") || controls.next().as_deref() != Some("esc to cancel") || controls.next().is_some() {
+        return None;
+    }
+    let start = end.saturating_sub(64);
+    let last = (start..footer).rev().find(|&i| !lines[i].trim().is_empty())?;
+    let first = (start..=last).rev().take_while(|&i| !lines[i].trim().is_empty()).last()?;
+    if complex(&lines[start..end]) {
+        return None;
+    }
+    let label = |i: usize| lines[i].trim_start().trim_start_matches(['❯', '›']).trim();
+    let column = |i: usize| lines[i].chars().take_while(|c| c.is_whitespace() || matches!(c, '❯' | '›')).count();
+    let focused = |i: usize| lines[i].trim_start().starts_with(['❯', '›']);
+    let col = column(first);
+    let mut options: Vec<Opt> = vec![];
+    for i in first..=last {
+        if label(i).is_empty() || label(i).starts_with(['↑', '↓', '…', '⌕']) || column(i) < col {
+            return None;
+        }
+        if column(i) == col {
+            options.push(Opt { key: (options.len() + 1).to_string(), label: label(i).to_string(), detail: None, focused: focused(i) });
+        } else {
+            let detail = &mut options.last_mut()?.detail;
+            *detail = Some(detail.take().map_or_else(|| label(i).to_string(), |d| format!("{d} {}", label(i))));
+        }
+    }
+    if !(2..=6).contains(&options.len()) || options.iter().filter(|o| o.focused).count() != 1 {
+        return None;
+    }
+    // The dialog runs from its rule (or the top of what's read) down to the options: its first line asks, the
+    // rest explains.
+    let top = (start..first).rev().find(|&i| is_rule(lines[i])).map_or(start, |i| i + 1);
+    let mut said = lines[top..first].iter().map(|l| l.trim()).filter(|l| !l.is_empty()).map(str::to_string);
+    let question = said.next()?;
+    let context: Vec<String> = said.collect();
+    let context = context[context.len().saturating_sub(6)..].to_vec();
+    Some(Choice { question, context, options, hint: Some(hint.to_string()) })
+}
+
+/// The option that accepts the folder in Claude Code's trust dialog (its place in `options`). Its wording, order,
+/// numbering and starting option have all changed between versions, so only what it says counts.
+pub fn claude_folder_trust(choice: &Choice) -> Option<usize> {
+    let [a, b] = choice.options.as_slice() else { return None };
+    let asks = std::iter::once(&choice.question).chain(&choice.context).any(|l| l.to_lowercase().contains("trust"));
+    let accepts = |o: &Opt| matches!(o.label.to_lowercase().as_str(), "yes, i trust this folder" | "yes, proceed");
+    let leaves = |o: &Opt| o.label.eq_ignore_ascii_case("no, exit");
+    match (asks, accepts(a) && leaves(b), leaves(a) && accepts(b)) {
+        (true, true, _) => Some(0),
+        (true, _, true) => Some(1),
+        _ => None,
+    }
+}
+
+fn numbered_choice(lines: &[&str], end: usize) -> Option<Choice> {
     let start = end.saturating_sub(64);
     let opts: Vec<usize> = (start..end)
         .filter(|&i| option_key(lines[i]).is_some())
@@ -575,6 +638,61 @@ mod tests {
                 "must use the native editor: {screen}"
             );
             assert!(waiting(&rows(screen)), "must stay visible: {screen}");
+        }
+    }
+
+    #[test]
+    fn claude_dialogs_without_numbers_are_choices() {
+        let screen = include_str!("../tests/fixtures/claude-folder-trust.txt");
+        let c = choice(&rows(screen)).unwrap();
+        assert_eq!(c.question, "Trust this folder?");
+        assert_eq!(c.options.iter().map(|o| (o.key.as_str(), o.label.as_str(), o.focused)).collect::<Vec<_>>(),
+            [("1", "No, exit", true), ("2", "Yes, I trust this folder", false)]);
+        assert!(c.context.iter().any(|l| l == "Files here can run code without asking."), "{:?}", c.context);
+        assert_eq!(c.response("2", false).as_deref(), Some("\x1b[B\r"));
+        assert!(waiting(&rows(screen)));
+        let moved = choice(&rows(&screen.replace("❯ No", "  No").replace("  Yes", "❯ Yes"))).unwrap();
+        assert!(c.same_request(&moved), "moving the cursor keeps the request");
+        assert!(moved.options[1].focused);
+        // Under a session's earlier output, and answered (the composer is back).
+        assert_eq!(choice(&rows(&format!("Earlier output\n\n{screen}"))).unwrap(), c);
+        assert!(choice(&rows(&format!("{screen}\n❯ \n? for shortcuts"))).is_none());
+    }
+
+    #[test]
+    fn a_plain_menu_needs_the_exact_footer_one_cursor_and_a_whole_list() {
+        let menu = |options: &str, footer: &str| format!("Pick one\n\n{options}\n\n{footer}");
+        let footer = "Enter to confirm · Esc to cancel";
+        let c = choice(&rows(&menu("❯ Keep it\n    as it is\n  Replace it", footer))).unwrap();
+        assert_eq!(c.options[0].detail.as_deref(), Some("as it is"));
+        assert_eq!(c.options[1].label, "Replace it");
+        for screen in [
+            menu("❯ Keep it\n  Replace it", "Enter to confirm · Tab to amend · Esc to cancel"),
+            menu("❯ Keep it\n  Replace it", "Enter to confirm"),
+            menu("  Keep it\n  Replace it", footer),
+            menu("❯ Keep it", footer),
+            menu("❯ Keep it\n  Replace it\n  ↓ 12 more below", footer),
+            menu("❯ [ ] Keep it\n  [x] Replace it", footer),
+            menu("❯ 1\n  2\n  3\n  4\n  5\n  6\n  7", footer),
+        ] {
+            assert!(choice(&rows(&screen)).is_none(), "{screen}");
+        }
+    }
+
+    #[test]
+    fn claudes_folder_trust_is_known_by_what_it_says_in_any_version() {
+        let trust = |screen: &str| choice(&rows(screen)).as_ref().and_then(claude_folder_trust);
+        let now = include_str!("../tests/fixtures/claude-folder-trust.txt");
+        assert_eq!(trust(now), Some(1));
+        assert_eq!(trust("Do you trust the files in this folder?\n\n❯ 1. Yes, I trust this folder\n  2. No, exit\n\nEnter to confirm · Esc to cancel"), Some(0));
+        assert_eq!(trust("Do you trust the files in this folder?\n\n❯ 1. Yes, proceed\n  2. No, exit\n\nEnter to confirm · Esc to exit"), Some(0));
+        for other in [
+            now.replace("Yes, I trust this folder", "Yes, I accept"),
+            now.replace("No, exit", "No, keep planning"),
+            "Bypass permissions?\n\n❯ No, exit\n  Yes, I accept\n\nenter to confirm · esc to cancel".to_string(),
+            "Run rm -rf?\n\n❯ 1. Yes, proceed\n  2. No, exit\n\nEnter to confirm · Esc to cancel".to_string(),
+        ] {
+            assert_eq!(trust(&other), None, "{other}");
         }
     }
 

@@ -45,11 +45,27 @@ impl App {
 
     /// A `file:` link in a terminal was clicked: preview it (links bro can't preview go to the OS as before).
     pub(crate) fn open_file_link(&mut self, pane: PaneId, uri: &str) {
+        // a session on another computer: its links are that computer's files, whatever this one has at the same path
+        if self.far_pane(pane) {
+            if let Some((path, line, column)) = crate::panes::links::far_target(uri) {
+                self.open_far_file(pane, path, line, column);
+            }
+            return;
+        }
         let (Some((path, line, column)), Some(roots)) = (crate::panes::links::parse_file_uri(uri), self.roots_for(pane)) else {
             let _ = self.tx.send(Event::OpenLink(uri.to_string()));
             return;
         };
         self.open_file_view(Some(pane), roots, path.to_string_lossy().into_owned(), line, column, Some(uri.to_string()));
+    }
+
+    /// A file on the computer `pane`'s session runs on.
+    pub(crate) fn open_far_file(&mut self, pane: PaneId, path: String, line: Option<u32>, column: Option<u32>) {
+        let Some(t) = self.panes.get(&pane).and_then(|p| p.as_term_ref()) else { return };
+        let Some(far) = t.away() else { return };
+        let (on, roots) = ((far.on.clone(), t.meta.sid.clone()), t.file_roots());
+        self.sel = None;
+        self.overlay = Overlay::File(Box::new(FileView::open_on(Some(on), Some(pane), roots, path, line, column, None, &self.theme, self.tx.clone())));
     }
 
     /// A view asked to show a file (a skill's SKILL.md): the preview, rooted at the file's folder.
@@ -103,6 +119,21 @@ impl App {
                     }
                     None => self.toast(Kind::Info, "that session has closed"),
                 }
+            }
+            Outcome::Editor | Outcome::Reveal if v.away().is_some() => {}
+            Outcome::System if v.away().is_some() && !matches!(v.body, crate::file_view::Body::Media(_)) => {
+                let (Some(p), Some((on, session))) = (path, v.away().cloned()) else { return };
+                self.overlay = Overlay::None;
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(match on.copy(&session, &p.to_string_lossy()) {
+                        Ok(copy) => match crate::panes::links::file_uri(&copy, None, None) {
+                            Some(uri) => Event::OpenLink(uri),
+                            None => return,
+                        },
+                        Err(why) => Event::Toast(Kind::Error, why),
+                    });
+                });
             }
             Outcome::Editor => {
                 if let Some(p) = path {

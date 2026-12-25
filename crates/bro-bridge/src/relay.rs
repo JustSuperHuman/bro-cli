@@ -198,7 +198,7 @@ fn tunnel_url(origin: &str, computer: &str) -> String {
     format!("{base}/api/justconnect/v1/computers/{computer}/relay")
 }
 
-fn tls() -> tokio_tungstenite::Connector {
+pub(crate) fn tls() -> tokio_tungstenite::Connector {
     // An explicit crypto provider: bro links rustls with both ring and aws-lc-rs, and rustls refuses to choose.
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

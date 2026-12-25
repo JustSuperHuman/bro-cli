@@ -7,11 +7,14 @@
 pub(crate) mod gui;
 
 use crate::fuzzy;
+use crate::panes::far::Computer;
 use crate::theme::Theme;
 use crate::ui::{self, fg, muted};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Frame, layout::Rect, text::Span};
+use parking_lot::Mutex;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
+use std::sync::Arc;
 
 /// Folder completions listed at most.
 const MAX_COMPLETIONS: usize = 60;
@@ -27,6 +30,73 @@ pub struct FolderPicker {
     pub hits: Vec<(Rect, usize)>,
     pub(crate) pending: Option<uuid::Uuid>,
     pub(crate) error: Option<String>,
+    /// The folders are another computer's: its Bro finds them.
+    away: Option<Finder>,
+}
+
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// Looks folders up on another computer, a question at a time: the newest one typed is the one that's asked next.
+struct Finder {
+    on: Arc<Computer>,
+    wake: Wake,
+    asked: Arc<Mutex<Asked>>,
+}
+
+#[derive(Default)]
+struct Asked {
+    /// typed since the last question went out
+    want: Option<String>,
+    asking: bool,
+    /// (what was typed, the folders for it)
+    got: Option<(String, Vec<PathBuf>)>,
+    /// its home folder, once it has said
+    home: Option<String>,
+}
+
+impl Finder {
+    fn ask(&self, typed: &str) {
+        let mut a = self.asked.lock();
+        a.want = Some(typed.to_string());
+        if std::mem::replace(&mut a.asking, true) {
+            return;
+        }
+        let (on, wake, asked) = (self.on.clone(), self.wake.clone(), self.asked.clone());
+        std::thread::spawn(move || {
+            loop {
+                let typed = {
+                    let mut a = asked.lock();
+                    match a.want.take() {
+                        Some(q) => q,
+                        None => {
+                            a.asking = false;
+                            return;
+                        }
+                    }
+                };
+                // (a line that's down answers nothing: what's listed already stays)
+                if let Ok(said) = on.link.call("GET", &format!("/api/folders?q={}", bro_bridge::link::escape(&typed)), None) {
+                    let mut a = asked.lock();
+                    a.home = said["home"].as_str().filter(|h| !h.is_empty()).map(str::to_string).or(a.home.take());
+                    a.got = Some((typed, folders(&said)));
+                }
+                wake();
+            }
+        });
+    }
+
+    /// `typed` as that computer would write it: "~/x" from its home, once it's known.
+    fn whole(&self, typed: &str) -> Option<PathBuf> {
+        let Some(rest) = typed.strip_prefix('~') else { return Some(PathBuf::from(typed)) };
+        let home = self.asked.lock().home.clone()?;
+        let sep = if home.contains('\\') { '\\' } else { '/' };
+        let rest = rest.trim_start_matches(['/', '\\']);
+        Some(PathBuf::from(if rest.is_empty() { home } else { format!("{}{sep}{rest}", home.trim_end_matches(['/', '\\'])) }))
+    }
+}
+
+fn folders(said: &serde_json::Value) -> Vec<PathBuf> {
+    said["folders"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str()).map(PathBuf::from).collect()
 }
 
 /// Why a row is listed.
@@ -49,9 +119,42 @@ pub enum Outcome {
 
 impl FolderPicker {
     pub fn new(dirs: Vec<PathBuf>) -> FolderPicker {
-        let mut p = FolderPicker { filter: String::new(), sel: 0, dirs, view: vec![], hits: vec![], pending: None, error: None };
+        let mut p = FolderPicker { filter: String::new(), sel: 0, dirs, view: vec![], hits: vec![], pending: None, error: None, away: None };
         p.refresh();
         p
+    }
+
+    /// Pick from the folders of the computer `on`.
+    pub fn on_computer(mut self, on: Arc<Computer>, wake: Wake) -> FolderPicker {
+        self.away = Some(Finder { on, wake, asked: Arc::default() });
+        self.refresh();
+        self
+    }
+
+    pub fn is_away(&self) -> bool {
+        self.away.is_some()
+    }
+
+    /// Before drawing: folders found on the other computer for what's typed now join the list.
+    pub fn settle(&mut self) {
+        let typed = unquote_path(self.filter.trim()).to_string();
+        let Some(finder) = &self.away else { return };
+        let Some((_, found)) = finder.asked.lock().got.take_if(|(q, _)| *q == typed) else { return };
+        let chosen = self.view.get(self.sel).map(|(p, _)| p.clone());
+        let whole = finder.whole(&typed);
+        let path = looks_like_path(&typed);
+        let mut view: Vec<(PathBuf, Kind)> = if path { whole.into_iter().map(|p| (p, Kind::Typed)).collect() } else { self.suggested(&typed) };
+        for p in found {
+            if !view.iter().any(|(have, _)| same_path(have, &p)) {
+                view.push((p, if path { Kind::Completion } else { Kind::Suggested }));
+            }
+        }
+        self.sel = chosen.and_then(|c| view.iter().position(|(p, _)| *p == c)).unwrap_or(0);
+        self.view = view;
+    }
+
+    fn suggested(&self, typed: &str) -> Vec<(PathBuf, Kind)> {
+        fuzzy::filter(typed, &self.dirs, |p| p.to_string_lossy().to_string()).into_iter().map(|i| (self.dirs[i].clone(), Kind::Suggested)).collect()
     }
 
     pub fn view(&self) -> &[(PathBuf, Kind)] {
@@ -63,6 +166,19 @@ impl FolderPicker {
         self.sel = 0;
         self.error = None;
         let f = unquote_path(self.filter.trim());
+        if let Some(finder) = &self.away {
+            finder.ask(f);
+            self.view = if looks_like_path(f) {
+                // until it answers: what's typed, and the folders listed already that it still fits
+                let whole = finder.whole(f);
+                let want = whole.as_ref().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+                let fits = self.view.drain(..).filter(|(p, k)| *k == Kind::Completion && whole.as_ref() != Some(p) && p.to_string_lossy().to_lowercase().starts_with(&want));
+                whole.clone().into_iter().map(|p| (p, Kind::Typed)).chain(fits).collect()
+            } else {
+                self.suggested(f)
+            };
+            return;
+        }
         self.view = if looks_like_path(f) {
             let (parent, partial) = split_typed(f);
             let mut v = vec![];
@@ -73,7 +189,7 @@ impl FolderPicker {
             v.extend(complete(&parent, &partial).into_iter().filter(|p| *p != typed).map(|p| (p, Kind::Completion)));
             v
         } else {
-            fuzzy::filter(f, &self.dirs, |p| p.to_string_lossy().to_string()).into_iter().map(|i| (self.dirs[i].clone(), Kind::Suggested)).collect()
+            self.suggested(f)
         };
     }
 
@@ -86,7 +202,7 @@ impl FolderPicker {
             None => None,
         };
         if let Some(p) = target {
-            let mut s = shorten_home(&p);
+            let mut s = if self.is_away() { p.to_string_lossy().into_owned() } else { shorten_home(&p) };
             if !s.ends_with(['/', '\\']) {
                 s.push(if s.contains('/') && !s.contains('\\') { '/' } else { MAIN_SEPARATOR });
             }
@@ -131,6 +247,10 @@ impl FolderPicker {
     fn open_selected(&mut self) -> Outcome {
         let Some((path, kind)) = self.view.get(self.sel) else { return Outcome::None };
         self.error = None;
+        // that computer says so if it isn't there when the session starts
+        if self.is_away() {
+            return Outcome::Open(path.clone());
+        }
         match std::fs::metadata(path) {
             Ok(meta) if meta.is_dir() => Outcome::Open(path.clone()),
             Ok(_) => {

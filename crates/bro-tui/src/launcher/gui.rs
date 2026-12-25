@@ -443,6 +443,10 @@ fn crumbs(ui: &mut Ui, r: Rect, parts: &[String], last: Color) {
 /// Under the address bar: New / Continue / Create Slop on the left, profiles on the right.
 /// The switch and Profiles; returns where their alt keys reach (for key tips).
 fn draw_tabs(l: &Launcher, ui: &mut Ui, r: Rect) -> Vec<(Rect, &'static str)> {
+    if let Some(away) = &l.away {
+        ui.label_in(r, &format!("New session on {}", away.on.name), Style::new(size::HEADING, weight::SEMIBOLD, ui.t.text), Align::Left);
+        return vec![];
+    }
     // Create Slop wears its own colour once chosen
     let slop = Seg { label: "Create Slop", icon: Some(I_SLOP), ink: Some(super::studio_gui::tone(ui.t)) };
     let segs = [Seg::new("New session").icon(I_PLUS), Seg::new("Continue").icon(I_HISTORY), slop];
@@ -599,7 +603,7 @@ fn draw_agents(l: &Launcher, ui: &mut Ui, r: Rect) -> f32 {
     let gap = 8.0;
     let mut x = r.x;
     let mut y = r.y;
-    for (i, h) in Harness::ALL.into_iter().enumerate() {
+    for (i, h) in Harness::ALL.into_iter().enumerate().filter(|(_, h)| l.offers(*h)) {
         let on = h == l.harness && !l.orchestrator;
         let installed = l.installed(h);
         let lw = ui.measure(h.label(), ls);
@@ -629,6 +633,9 @@ fn draw_agents(l: &Launcher, ui: &mut Ui, r: Rect) -> f32 {
         }
         ui.hit(tile, Action::Overlay(HARNESS + i));
         x += w + gap;
+    }
+    if l.away.is_some() {
+        return y + TILE_H - r.y;
     }
     // ★ orchestrator, a little apart
     let running = l.running_orchestrator().is_some();
@@ -1154,6 +1161,10 @@ fn main_action(s: &Shown, t: &Tokens) -> Main {
     let go = |label: String, fill: Color, ink: Color, target: usize| Main { label, fill, ink, go: true, target };
     if l.orchestrator && l.running_orchestrator().is_some() {
         return go("Go to the orchestrator".into(), t.gold, t.ink_on(t.gold), LAUNCH);
+    }
+    if !l.offers(l.harness) {
+        let name = l.away.as_ref().map(|a| a.on.name.as_str()).unwrap_or_default();
+        return Main { label: format!("No agents installed on {name}"), fill: t.control, ink: t.muted, go: false, target: LAUNCH };
     }
     // Enter installs first (the terminal UI's button says "Launch …" there while it installs)
     if !s.installed {
