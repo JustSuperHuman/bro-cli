@@ -72,7 +72,11 @@ codesign --force --sign - "$app/Contents/MacOS/bro-cli"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 ln -s /Applications "$work/image/Applications"
-hdiutil create -volname "Bro $version" -srcfolder "$work/image" -format UDZO -ov "dist/$name.dmg"
+# hdiutil's own guess at the size can be too small for the app ("No space left on device"): give it room, which
+# compresses away.
+size_mb=$(($(du -sm "$work/image" | cut -f1) + 64))
+df -h "$work" | tail -1
+hdiutil create -volname "Bro $version" -size "${size_mb}m" -srcfolder "$work/image" -format UDZO -ov "dist/$name.dmg"
 hdiutil verify "dist/$name.dmg"
 
 # Check the delivered image, including its signature and exact executable bytes.
