@@ -133,7 +133,14 @@ pub fn detect_with(screen: &vt100::Screen, files: &mut dyn FnMut(&FileLinkMatch)
             cells.push((start, text.len(), row, col, if cell.is_wide() { 2 } else { 1 }));
         }
         if !screen.row_wrapped(row) || row + 1 == rows {
-            for (start, end, uri) in web_urls(&text) {
+            // Ignore terminal padding only at the end of a complete, possibly wrapped line.
+            let line = text.trim_end_matches(' ');
+            if line.is_empty() {
+                text.clear();
+                cells.clear();
+                continue;
+            }
+            for (start, end, uri) in web_urls(line) {
                 let uri: Arc<str> = Arc::from(uri);
                 for &(a, b, r, c, width) in &cells {
                     if a < end && b > start {
@@ -144,7 +151,7 @@ pub fn detect_with(screen: &vt100::Screen, files: &mut dyn FnMut(&FileLinkMatch)
                     }
                 }
             }
-            for found in bro_bridge::file_links::find_file_links(&text) {
+            for found in bro_bridge::file_links::find_file_links(line) {
                 let covers: Vec<&(usize, usize, u16, u16, u16)> = cells.iter().filter(|(a, b, ..)| *a < found.end && *b > found.start).collect();
                 let taken = covers.iter().any(|&&(_, _, r, c, width)| (c..(c + width).min(cols)).any(|column| links.contains_key(&(r, column))));
                 if taken {

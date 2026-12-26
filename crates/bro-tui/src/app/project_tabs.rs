@@ -5,8 +5,8 @@
 //! of them on its own lists its project's. The scope is the one you picked until you go to a session outside it
 //! (a key, an ask in the sidebar), which brings its own project.
 //!
-//! A tab's first glyph is what its agent is doing (◐ working, ○ idle) in its project's colour; after the name, what
-//! wants you, each its own shape (● waiting on you, ✓ finished unseen). A tab is never narrower than [`TAB_MIN`]
+//! A tab leads with its agent, then the name and status (◐ working, ● waiting on you, ✓ finished unseen).
+//! A tab is never narrower than [`TAB_MIN`]
 //! nor its name cut below [`MIN_NAME`]: names shorten first, then the tabs that still don't fit scroll (arrows at
 //! either end page through them, the wheel too) or, with the stack setting, wrap onto more rows. The strip's right
 //! end holds the minimized sessions' switch and +, a new session. A tab under the mouse shows a × that closes its
@@ -14,7 +14,7 @@
 
 use super::{App, SideHit};
 use crate::alerts::Kind;
-use crate::pane::{Activity, PaneId, Place};
+use crate::pane::{PaneId, Place};
 use crate::sidebar::ProjectTab;
 use crate::theme::Theme;
 use crate::ui::{self, fg, muted};
@@ -54,17 +54,6 @@ pub(crate) enum StripTab {
     Orchestrator,
     /// one project's sessions (its key)
     Project(String),
-}
-
-impl StripTab {
-    /// The key the grid of this scope tiles by (see [`App::tile_ids`]).
-    pub(crate) fn tile_key(&self) -> Option<&str> {
-        match self {
-            StripTab::All => None,
-            StripTab::Orchestrator => Some(crate::panes::term::ORCHESTRATOR_KEY),
-            StripTab::Project(key) => Some(key),
-        }
-    }
 }
 
 /// A tab on the strip.
@@ -235,12 +224,13 @@ impl App {
 
     /// The sessions in the scope, in sidebar order (minimized ones too: they're still yours to go to).
     pub(crate) fn session_tabs(&self) -> Vec<SessionTabInfo> {
-        let live = self.live_infos();
-        let order = crate::sidebar::live_order(&live, &[], &self.open_infos());
-        order
-            .into_iter()
-            .filter_map(|id| {
-                let l = live.iter().find(|l| l.pane == id)?;
+        self.session_tabs_for(&self.sidebar_model())
+    }
+
+    pub(super) fn session_tabs_for(&self, model: &super::sessions::SidebarModel) -> Vec<SessionTabInfo> {
+        model.ordered()
+            .filter_map(|l| {
+                let id = l.pane;
                 let inside = match &self.scope {
                     StripTab::All => true,
                     StripTab::Orchestrator => l.orchestrator,
@@ -254,9 +244,9 @@ impl App {
                     project_name: l.project_name.clone(),
                     project_root: l.project_root.clone(),
                     global: l.orchestrator && l.project_key == crate::panes::term::ORCHESTRATOR_KEY,
-                    working: !asks && (l.activity == Some(Activity::Working) || l.background.0 + l.background.1 > 0),
+                    working: !asks && l.working(),
                     asks,
-                    done: l.done && !asks,
+                    done: l.done && !asks && !l.working() && !l.put_away,
                     minimized: self.minimized.contains(&id),
                 })
             })
@@ -293,7 +283,11 @@ impl App {
             return (vis.len() == 1 && self.orchestrator_panes().len() == 1).then_some(StripTab::Orchestrator);
         }
         let only_it = vis.iter().all(|id| key_of(id).is_some_and(|(_, k)| k == key));
-        let all_of_it = self.tile_ids(Some(&key)).iter().all(|id| vis.contains(id));
+        // A membership check needs neither the sidebar order nor the project's session history.
+        let all_of_it = self.panes.iter().all(|(id, p)| {
+            p.as_term_ref().is_none_or(|t| t.meta.project.key != key)
+                || !self.show_minimized && self.minimized.contains(id) || vis.contains(id)
+        });
         (only_it && all_of_it).then_some(StripTab::Project(key))
     }
 
@@ -351,16 +345,16 @@ impl App {
 
     /// The strip's heading, before All: the project the tabs list (its name as the phone gave it, and its key and
     /// folder for its icon), or the orchestrators. None for every session, which has no strip.
-    pub(crate) fn scope_heading(&self) -> Option<(String, Option<(String, PathBuf)>)> {
+    pub(super) fn scope_heading_for(&self, model: &super::sessions::SidebarModel) -> Option<(String, Option<(String, PathBuf)>)> {
         match &self.scope {
             StripTab::All => None,
             StripTab::Orchestrator => Some(("Orchestrators".into(), None)),
             StripTab::Project(key) => {
-                let (name, root) = match self.project_tabs().into_iter().find(|t| t.key == *key) {
-                    Some(t) => (t.name, t.root),
-                    None => self.open_infos().into_iter().find(|o| o.key == *key).map(|o| (o.name, o.root))?,
-                };
-                Some((name, Some((key.clone(), root))))
+                let (default, root) = model.open.iter().find(|o| o.key == *key).map(|o| (&o.name, &o.root))
+                    .or_else(|| model.ordered().find(|l| l.project_key == *key).map(|l| (&l.project_name, &l.project_root)))?;
+                let name = self.svc.state().bridge.projects.iter().find(|c| c.key == *key)
+                    .and_then(|c| c.name.clone()).unwrap_or_else(|| default.clone());
+                Some((name, Some((key.clone(), root.clone()))))
             }
         }
     }
@@ -567,23 +561,8 @@ impl App {
         }
     }
 
-    /// Rows the strip takes at `r`'s width (`r` is its first row): one, or when they stack as many as the session
-    /// tabs need, up to `max_rows`.
-    pub(super) fn strip_rows(&mut self, r: Rect, max_rows: u16) -> u16 {
-        if self.svc.settings().tab_overflow != TabOverflow::Stack {
-            return 1;
-        }
-        let tabs = self.session_tabs();
-        let ends = self.strip_ends(r, &tabs);
-        let (names, extra) = dims(&tabs);
-        match ends.start {
-            Some(start) => self.lay_tabs(&names, &extra, start, ends.end, r, None, max_rows as usize).rows,
-            None => 1,
-        }
-    }
-
     /// The strip's fixed parts in `r` (its first row): + and the minimized switch at the right end, All at the left.
-    fn strip_ends(&self, r: Rect, tabs: &[SessionTabInfo]) -> Ends {
+    fn strip_ends(&self, r: Rect, tabs: &[SessionTabInfo], model: &super::sessions::SidebarModel) -> Ends {
         let mut end = r.right();
         let mut plus = None;
         if r.width >= 40 {
@@ -607,7 +586,7 @@ impl App {
             None => r,
         };
         // what the tabs list first, then a rule
-        let heading = self.scope_heading().map(|(name, project)| {
+        let heading = self.scope_heading_for(model).map(|(name, project)| {
             let text = match &project {
                 Some(_) => format!(" {} ", ui::fit(&name, HEAD_NAME)),
                 None => format!(" ★ {name} "),
@@ -620,7 +599,8 @@ impl App {
         });
         let x0 = heading.as_ref().map_or(r.x, |(b, ..)| (b.right() + 3).min(end));
         let grid = (tabs.len() >= 2).then(|| {
-            let text = format!(" ▦ All {} ", self.tile_ids(self.scope.tile_key()).len());
+            let count = tabs.iter().filter(|tab| self.show_minimized || !tab.minimized).count();
+            let text = format!(" ▦ All {count} ");
             (Rect { x: x0, width: (ui::width(&text) as u16).min(end.saturating_sub(x0)), ..r }, text)
         });
         let start = match &grid {
@@ -632,19 +612,18 @@ impl App {
 
     /// Where the session tabs go, from column `start` of the strip's first row `r` to `end` (and the full width of
     /// the rows under it, when they stack), `anchor` (the tab the keys picked, else the one showing: its index and
-    /// tab) kept in view. Each tab is its name (`names` columns, cut to a shared cap) and `extra` around it. Names
+    /// tab) kept in view. Each tab is its name (`names` columns, cut to a shared cap) and room around it for the agent, status and close button. Names
     /// shorten first; then they scroll (the arrows page, keeping `strip_scroll` in tabs) or stack.
-    #[allow(clippy::too_many_arguments)]
-    fn lay_tabs(&mut self, names: &[usize], extra: &[usize], start: u16, end: u16, r: Rect, anchor: Option<(usize, SessionTab)>, max_rows: usize) -> Laid {
+    fn lay_tabs(&mut self, names: &[usize], start: u16, end: u16, r: Rect, anchor: Option<(usize, SessionTab)>, max_rows: usize) -> Laid {
         let n = names.len();
         let room = end.saturating_sub(start);
-        let widths = |cap: usize| (0..n).map(|i| tab_width(names[i], extra[i], cap)).collect::<Vec<u16>>();
+        let widths = |cap: usize| (0..n).map(|i| tab_width(names[i], cap)).collect::<Vec<u16>>();
         let longest = names.iter().copied().max().unwrap_or(0).clamp(MIN_NAME, MAX_NAME);
         let mut laid = Laid { cap: longest, tabs: vec![], arrows: vec![], rows: 1 };
         if n == 0 {
             return laid;
         }
-        if self.svc.settings().tab_overflow == TabOverflow::Stack {
+        if self.svc.state().settings.tab_overflow == TabOverflow::Stack {
             self.strip_scroll = StripScroll::default();
             // their own widths, wrapped; names shorten only once the rows run out
             let mut cap = longest;
@@ -671,30 +650,45 @@ impl App {
             return laid;
         }
         // scroll: the widest names that let every tab fit, else whole tabs from the first one scrolled to
-        let total = |cap: usize| widths(cap).iter().map(|w| w + 1).sum::<u16>();
+        let fits_all = |cap: usize| {
+            let mut used = 0usize;
+            (0..n).all(|i| {
+                used += usize::from(tab_width(names[i], cap)) + 1;
+                used <= usize::from(room)
+            })
+        };
         let mut cap = longest;
-        while cap > MIN_NAME && total(cap) > room {
+        while cap > MIN_NAME && !fits_all(cap) {
             cap -= 1;
         }
         laid.cap = cap;
         let w = widths(cap);
         let mut s = std::mem::take(&mut self.strip_scroll);
         let anchor_tab = anchor.map(|(_, tab)| tab);
-        let (first, hi) = if total(cap) <= room {
+        let (first, hi) = if fits_all(cap) {
             s = StripScroll { revealed: anchor_tab, ..Default::default() };
             (0, n)
         } else {
             // the tabs that fit from `lo`, with an arrow before them when some are past it and one after likewise
-            let fits = |lo: usize, hi: usize| w[lo..hi].iter().map(|w| w + 1).sum::<u16>() + if lo > 0 { MORE_W } else { 0 } + if hi < n { MORE_W } else { 0 } <= room;
-            let hi_from = |lo: usize| (lo + 1..=n).rev().find(|&hi| fits(lo, hi)).unwrap_or(lo + 1);
-            let max_first = (0..n).find(|&lo| hi_from(lo) == n).unwrap_or(n - 1);
+            let mut offsets = Vec::with_capacity(n + 1);
+            offsets.push(0usize);
+            for &width in &w {
+                offsets.push(offsets.last().unwrap() + usize::from(width) + 1);
+            }
+            let fits = |lo: usize, hi: usize| {
+                let arrows = usize::from(lo > 0) + usize::from(hi < n);
+                offsets[hi] - offsets[lo] + arrows * usize::from(MORE_W) <= usize::from(room)
+            };
+            // Adding a tab costs more than removing an arrow saves. Always allow one clipped tab.
+            let hi_from = |lo: usize| (lo + 2..=n).take_while(|&hi| fits(lo, hi)).last().unwrap_or(lo + 1);
+            let max_first = (0..n).find(|&lo| fits(lo, n)).unwrap_or(n - 1);
             let mut first = (s.offset.max(0.0) as usize).min(max_first);
             if anchor_tab != s.revealed {
                 if let Some((a, _)) = anchor {
                     if a < first {
                         first = a;
-                    } else if a >= hi_from(first) {
-                        first = (first..=a).find(|&lo| hi_from(lo) > a).unwrap_or(a);
+                    } else if a > first && !fits(first, a + 1) {
+                        first = (first + 1..a).find(|&lo| fits(lo, a + 1)).unwrap_or(a);
                     }
                 }
                 s.revealed = anchor_tab;
@@ -726,10 +720,10 @@ impl App {
     /// The strip at `r` (its height the rows it takes): the scope's All, a rule, then a tab per session; the
     /// new-session + and the minimized switch on the right of the first row. Names shorten before the tabs scroll
     /// (arrows at either end page through them) or, with the stack setting, wrap onto more rows.
-    pub(super) fn draw_session_tabs(&mut self, f: &mut Frame, r: Rect) {
+    pub(super) fn draw_session_tabs(&mut self, f: &mut Frame, r: Rect, max_rows: u16, model: &super::sessions::SidebarModel) -> u16 {
         let t = self.theme.clone();
         let time = self.start.elapsed().as_secs_f64();
-        let tabs = self.session_tabs();
+        let tabs = self.session_tabs_for(model);
         let items = self.strip_items(&tabs);
         if let Some(sel) = self.strip_sel {
             self.strip_sel = Some(sel.min(items.len().saturating_sub(1)));
@@ -739,7 +733,7 @@ impl App {
         let hover = self.hover;
         let focused = self.focused();
         let first_row = Rect { height: 1, ..r };
-        let ends = self.strip_ends(first_row, &tabs);
+        let ends = self.strip_ends(first_row, &tabs, model);
 
         // the right end: the minimized sessions' switch, then + (a new session)
         if let Some(b) = ends.plus {
@@ -781,15 +775,15 @@ impl App {
             ui::line(f, *b, vec![Span::styled(text.clone(), style)]);
             self.side_hits.push((*b, SideHit::Strip(StripHit::Grid)));
         }
-        let Some(start) = ends.start.filter(|_| !tabs.is_empty()) else { return };
+        let Some(start) = ends.start.filter(|_| !tabs.is_empty()) else { return 1 };
         if ends.grid.is_some() {
             ui::line(f, Rect { x: start - 3, width: 3, ..first_row }, vec![Span::styled(" │ ", fg(t.frame))]);
         }
 
         let anchor = selected.filter(|s| matches!(s, SessionTab::Session(_))).or_else(|| showing.filter(|s| matches!(s, SessionTab::Session(_))));
         let anchor = anchor.and_then(|a| tabs.iter().position(|tab| SessionTab::Session(tab.id) == a).map(|i| (i, a)));
-        let (names, extra) = dims(&tabs);
-        let laid = self.lay_tabs(&names, &extra, start, ends.end, first_row, anchor, r.height.max(1) as usize);
+        let names: Vec<_> = tabs.iter().map(|tab| ui::width(&tab.label)).collect();
+        let laid = self.lay_tabs(&names, start, ends.end, first_row, anchor, max_rows as usize);
         let cap = laid.cap;
         // what each tab looks like: (on, hot, picked)
         let looks: Vec<(bool, bool, bool)> = laid
@@ -800,26 +794,30 @@ impl App {
                 (showing == tab, b.contains(hover), selected == tab)
             })
             .collect();
+        let indicators = self.svc.state().settings.insights.attention_indicators;
         for (k, &(i, b)) in laid.tabs.iter().enumerate() {
             let tab = &tabs[i];
             let color = if tab.global { crate::theme::gold(&t) } else { self.project_color(&tab.project_key) };
             let (on, hot, picked) = looks[k];
-            let mut base = tab_style(color, on, hot, picked, &t);
+            let warm = indicators && tab.asks;
+            let mut base = tab_style(if warm { t.warning() } else { color }, on, hot || warm, picked, &t);
             if tab.minimized && !on {
                 base = base.add_modifier(Modifier::DIM);
             }
             let name_style = if on || focused == Some(tab.id) { base.add_modifier(Modifier::BOLD) } else { base };
-            let lead = if tab.working { Some(Activity::Working) } else { Some(Activity::Idle) };
+            let info = model.info(tab.id);
+            let lead = ui::harness_glyph(info.and_then(|l| l.harness));
             let mut spans = vec![
                 Span::styled(" ", base),
-                Span::styled(activity_glyph(lead, time), glyph_style(base, color, on)),
+                Span::styled(lead, glyph_style(base, color, on)),
                 Span::styled(" ", base),
                 Span::styled(ui::fit(&tab.label, cap), name_style),
             ];
-            spans.extend(badge(tab, base, on, &t));
+            let (glyph, _, tone) = info.and_then(|l| super::side_view::session_status(l, &t, time)).unwrap_or(("○", "idle", t.muted));
+            spans.push(Span::styled(format!(" {glyph}"), glyph_style(base, tone, on)));
             // a short name's tab is padded to the least width, before the ×
             let used: u16 = spans.iter().map(|s| ui::width(&s.content) as u16).sum::<u16>() + 3;
-            let full = tab_width(names[i], extra[i], cap);
+            let full = tab_width(names[i], cap);
             if full > used {
                 spans.push(Span::styled(" ".repeat((full - used) as usize), base));
             }
@@ -854,7 +852,7 @@ impl App {
         // past it wants you
         for (b, hit, range) in laid.arrows {
             let folded = &tabs[range];
-            let dot = folded.iter().any(|tab| tab.asks || tab.done);
+            let asks = folded.iter().any(|tab| tab.asks);
             let n = folded.len();
             let (lead, tail) = match hit {
                 StripHit::Scroll(false) => (format!(" ◂{n}"), " "),
@@ -862,8 +860,10 @@ impl App {
                 _ => (format!(" +{n}"), " "),
             };
             let mut spans = vec![Span::styled(lead, muted(&t))];
-            if dot {
-                spans.push(Span::styled("●", fg(t.danger)));
+            if asks {
+                spans.push(Span::styled("●", fg(t.warning())));
+            } else if folded.iter().any(|tab| tab.done) {
+                spans.push(Span::styled("✓", fg(t.good)));
             }
             spans.push(Span::styled(tail, muted(&t)));
             if b.width == 0 {
@@ -875,6 +875,7 @@ impl App {
             ui::line(f, b, spans);
             self.side_hits.push((b, SideHit::Strip(hit)));
         }
+        laid.rows
     }
 }
 
@@ -906,40 +907,14 @@ struct Laid {
     rows: u16,
 }
 
-/// Each tab's name width and the room around it: " ◐ name ● × ".
-fn dims(tabs: &[SessionTabInfo]) -> (Vec<usize>, Vec<usize>) {
-    tabs.iter().map(|tab| (ui::width(&tab.label), 3 + if tab.asks || tab.done { 2 } else { 0 } + 3)).unzip()
-}
-
-/// What a tab's agent is doing, as one glyph: a spinner while it works, else a ring.
-fn activity_glyph(a: Option<Activity>, time: f64) -> &'static str {
-    match a {
-        Some(Activity::Working) => ["◐", "◓", "◑", "◒"][(time * 6.0) as usize % 4],
-        _ => "○",
-    }
-}
-
 /// The lead glyph takes the project's color, except on the showing tab, whose text is all one ink.
 fn glyph_style(base: Style, color: Color, on: bool) -> Style {
     if on { base } else { base.fg(color).add_modifier(Modifier::BOLD) }
 }
 
-/// " ●" for a session waiting on you, " ✓" for one that finished unseen: shape says which, so they read without
-/// color too.
-fn badge(tab: &SessionTabInfo, base: Style, on: bool, t: &Theme) -> Option<Span<'static>> {
-    let tone = |c: Color| if on { base } else { base.fg(c).add_modifier(Modifier::BOLD) };
-    if tab.asks {
-        Some(Span::styled(" ●", tone(t.danger)))
-    } else if tab.done {
-        Some(Span::styled(" ✓", tone(t.good)))
-    } else {
-        None
-    }
-}
-
-/// A tab's width with its name (`name` columns) cut to `cap` and `extra` around it, never under [`TAB_MIN`].
-fn tab_width(name: usize, extra: usize, cap: usize) -> u16 {
-    ((name.min(cap) + extra) as u16).max(TAB_MIN)
+/// Always reserve the same width around the name (" ✻ name ● × ") as the status changes.
+fn tab_width(name: usize, cap: usize) -> u16 {
+    ((name.min(cap) + 8) as u16).max(TAB_MIN)
 }
 
 /// The showing tab is solid in its color; one under the mouse or picked with the keys takes a tint of it (an
@@ -1021,7 +996,7 @@ mod tests {
 
     #[test]
     fn a_tab_keeps_its_least_width_and_names_cut_to_the_cap() {
-        assert_eq!(tab_width(3, 6, MAX_NAME), TAB_MIN);
-        assert_eq!(tab_width(40, 8, 20), 28);
+        assert_eq!(tab_width(3, MAX_NAME), TAB_MIN);
+        assert_eq!(tab_width(40, 20), 28);
     }
 }

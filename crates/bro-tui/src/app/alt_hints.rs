@@ -45,7 +45,7 @@ impl App {
         self.keymap.chords_for(act).into_iter().find_map(|c| c.strip_prefix("alt+").map(str::to_string))
     }
 
-    pub(super) fn draw_alt_hints(&self, f: &mut Frame) {
+    pub(super) fn draw_alt_hints(&self, f: &mut Frame, order: &[PaneId]) {
         if !self.alt_hints() {
             return;
         }
@@ -53,7 +53,6 @@ impl App {
         let key = Style::default().fg(t.accent).add_modifier(Modifier::REVERSED | Modifier::BOLD);
         let label = Style::default().fg(t.accent).bg(t.bg);
         let focus = self.focused().filter(|_| !self.side_focus);
-        let order = crate::sidebar::live_order(&self.live_infos(), &self.past_infos(), &self.open_infos());
         let jump = |id: PaneId| order.iter().position(|p| *p == id).filter(|i| *i < 9).and_then(|i| self.alt_key(Act::Jump(i as u8 + 1)));
 
         // sessions: on the bottom edge, after the status already there, what alt does to this one

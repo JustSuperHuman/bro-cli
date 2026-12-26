@@ -82,19 +82,28 @@ impl App {
         self.side_hits.clear();
         self.follow_scope();
         self.drawn_tab = self.showing_tab();
+        let model = self.sidebar_model();
+        if self.session_list_open() {
+            self.refresh_session_list_from(&model);
+        }
+        if side_w == 0 && self.body.width >= 28 && self.body.height >= 10 {
+            self.draw_session_nav(f, Rect { height: 1, ..self.body }, model.live.len());
+            self.body.y += 1;
+            self.body.height -= 1;
+        }
         // the session tabs take the body's top row (a few, when crowded tabs stack), kept while anything is open so
         // the sessions don't resize as sessions come and go
         self.strip = Rect::default();
         if self.strip_on() && self.body.height >= 8 && self.body.width >= 24 {
-            let rows = self.strip_rows(Rect { height: 1, ..self.body }, (self.body.height / 6).clamp(1, 3));
+            let rows = self.draw_session_tabs(f, self.body, (self.body.height / 6).clamp(1, 3), &model);
             self.strip = Rect { height: rows, ..self.body };
             self.body = Rect { y: self.strip.y + rows, height: self.body.height - rows, ..self.body };
-            self.draw_session_tabs(f, self.strip);
         } else {
             self.strip_sel = None;
         }
+        self.draw_browser_handoff(f);
         if side_w > 0 {
-            self.draw_sidebar(f, self.side_area);
+            self.draw_sidebar(f, self.side_area, &model);
             let edge = Rect { x: self.body.x - 1, width: 1, ..area };
             let hot = self.side_drag || edge.contains(self.hover);
             if hot {
@@ -113,7 +122,7 @@ impl App {
         if self.tabs.is_empty() {
             self.draw_welcome(f, self.body);
         } else {
-            self.draw_panes(f);
+            self.draw_panes(f, &model);
             self.draw_tile_edges(f);
         }
         let time = self.start.elapsed().as_secs_f64();
@@ -123,7 +132,6 @@ impl App {
             crate::launcher::view::draw(f, self.body, l, &t, time);
         }
         // so does the list of every session
-        self.refresh_session_list();
         if let Some(v) = self.overlay.visible_session_list_mut() {
             crate::session_list::draw(f, self.body, v, &t, time);
         }
@@ -132,7 +140,7 @@ impl App {
         for (r, bd, skip) in self.backdrops(area) {
             crate::skin::backdrop(f.buffer_mut(), r, &t, time, bd, &skip);
         }
-        self.draw_alt_hints(f);
+        self.draw_alt_hints(f, &model.order);
         self.draw_toasts(f, area);
         self.draw_overlay(f, area);
         crate::skin::effects(f.buffer_mut(), area, &t);
@@ -145,7 +153,8 @@ impl App {
         use crate::skin::Backdrop;
         use bro_core::config::RainMode;
         let own = self.theme.skin.backdrop;
-        match self.svc.settings().rain {
+        let rain = self.svc.state().settings.rain;
+        match rain {
             RainMode::Off => vec![(area, own, vec![])],
             RainMode::Everywhere => vec![(area, Backdrop::Rain, vec![])],
             RainMode::Working => {
@@ -158,12 +167,12 @@ impl App {
 
     /// Shared borders (a setting): tiles side by side draw one line between them, not two.
     pub(super) fn shared_borders(&self) -> bool {
-        self.stacked() && !self.stack_zoom && self.svc.settings().shared_borders
+        self.stacked() && !self.stack_zoom && !self.full_width && self.svc.state().settings.shared_borders
     }
 
     /// Held tile edges carry a handle; the edge under the mouse, or being dragged, lights up with one.
     fn draw_tile_edges(&self, f: &mut Frame) {
-        if !self.stacked() || self.stack_zoom || self.grown || self.overlay.is_open() {
+        if !self.stacked() || self.stack_zoom || self.full_width || self.grown || self.overlay.is_open() {
             return;
         }
         use crate::priority::Lock;
@@ -223,7 +232,7 @@ impl App {
         self.inner.iter().filter(|(id, _)| self.panes.get(id).is_some_and(|p| p.is_terminal() && p.busy())).map(|(_, r)| *r).collect()
     }
 
-    fn draw_panes(&mut self, f: &mut Frame) {
+    fn draw_panes(&mut self, f: &mut Frame, model: &super::sessions::SidebarModel) {
         let t = self.theme.clone();
         let time = self.start.elapsed().as_secs_f64();
         let body = self.body_panes();
@@ -236,7 +245,8 @@ impl App {
         let mut regions: Vec<(Rect, bool)> = vec![];
         let mut group_tags: Vec<usize> = vec![];
         // the orchestrator's column on the right; the others tile beside it
-        let mut column = self.orchestrator_column(body);
+        let full = self.full_width && self.stacked() && !self.stack_zoom && self.stack.len() > 1;
+        let mut column = if full { None } else { self.orchestrator_column(body) };
         let mut body = match column {
             Some((_, c)) => Rect { width: body.width - c.width, ..body },
             None => body,
@@ -244,9 +254,21 @@ impl App {
         let tiled: Vec<crate::pane::PaneId> = self.stack.iter().copied().filter(|id| column.is_none_or(|(c, _)| c != *id)).collect();
         let (focus, zoomed) = if self.stacked() {
             let focus = self.focused().unwrap_or(0);
-            let by_project = if self.stack_zoom { vec![] } else { self.tile_groups() };
+            let by_project = if self.stack_zoom || full { vec![] } else { self.tile_groups() };
             rects = if self.stack_zoom {
                 if focus == 0 { vec![] } else { vec![(focus, body)] }
+            } else if full {
+                // Leave most rows for the live session. A long column follows the focused row.
+                let at = tiled.iter().position(|id| *id == focus).unwrap_or(0);
+                let collapsed = (body.height as usize / 3).min(tiled.len() - 1);
+                let start = at.saturating_sub(collapsed / 2).min(tiled.len() - 1 - collapsed);
+                let mut y = body.y;
+                tiled.iter().skip(start).take(collapsed + 1).map(|&id| {
+                    let height = if id == focus { body.height - collapsed as u16 } else { 1 };
+                    let r = Rect { y, height, ..body };
+                    y += height;
+                    (id, r)
+                }).collect()
             } else if by_project.len() >= 2 || by_project.first().is_some_and(|(_, _, ids)| ids.len() >= 2) {
                 // a lone session beside a big group keeps a working share, not a sliver
                 let floor = tiled.len().div_ceil(4);
@@ -279,7 +301,7 @@ impl App {
             (tab.focus, tab.zoom)
         };
         // Tile edges you dragged hold where you left them, the orchestrator's column's too; the rest flow around.
-        if self.stacked() && !zoomed && !self.locks.is_empty() {
+        if self.stacked() && !zoomed && !full && !self.locks.is_empty() {
             let all: Vec<_> = rects.iter().copied().chain(column).collect();
             if let Some(held) = crate::priority::lock(self.body_panes(), &all, &regions, &self.locks) {
                 let at = |id| held.panes.iter().find(|(p, _)| *p == id).map(|x| x.1).unwrap_or_default();
@@ -303,7 +325,7 @@ impl App {
         self.tile_regions = regions.clone();
         // A ctrl+clicked session grows to a working size inside this arrangement; its neighbours give way.
         let mut folded = vec![];
-        let grown = self.priority.filter(|_| !zoomed).and_then(|id| crate::priority::prioritize(body, &rects, &regions, id, crate::priority::want(body)));
+        let grown = self.priority.filter(|_| !zoomed && !full).and_then(|id| crate::priority::prioritize(body, &rects, &regions, id, crate::priority::want(body)));
         self.grown = grown.is_some();
         if let Some(g) = grown {
             for (tag, r) in g.frames {
@@ -332,7 +354,7 @@ impl App {
         }
         let grouped = !groups.is_empty();
         // inside a frame a tile goes by its sidebar number (alt+1..9)
-        let numbers: Vec<crate::pane::PaneId> = if grouped { crate::sidebar::live_order(&self.live_infos(), &self.past_infos(), &self.open_infos()) } else { vec![] };
+        let numbers = &model.order;
         let now = std::time::Instant::now();
         self.card_links.clear();
         self.flips.retain(|id, flip| self.panes.contains_key(id) && (flip.back || flip.turning(now)));
@@ -346,12 +368,29 @@ impl App {
         }
         let laid: Vec<Rect> = rects.iter().map(|(_, r)| *r).collect();
         let mut drawn = vec![];
+        let indicators = self.svc.state().settings.insights.attention_indicators;
         for (id, layout) in rects {
+            if full && id != focus {
+                if let Some(entry) = model.info(id).and_then(|l| self.session_entry(l, crate::util::now_ms())) {
+                    crate::session_list::summary(f, layout, &entry, time, &t, layout.contains(self.hover));
+                }
+                continue;
+            }
             let Some(p) = self.panes.get(&id) else { continue };
             let r = if shared { onto_neighbours(layout, &laid) } else { layout };
             drawn.push(r);
             let focused = id == focus && !self.side_focus && !self.overlay.is_open();
-            let (mut title, status) = p.header(&t, time);
+            let (mut title, mut status) = p.header(&t, time);
+            let session = model.info(id);
+            if let Some(info) = session
+                && let Some((icon, label, color)) = super::side_view::session_status(info, &t, time)
+            {
+                let clock = info.timer.filter(|_| crate::sidebar::needs_you(info))
+                    .map_or_else(String::new, |timer| format!(" {}", timer.clock(crate::util::now_ms())));
+                status.get_or_insert_with(Line::default).spans.push(Span::styled(
+                    format!(" {icon} {label}{clock} "), fg(color).add_modifier(Modifier::BOLD),
+                ));
+            }
             let in_frame = grouped && groups.iter().any(|(region, ..)| region.contains(layout.as_position()));
             if in_frame && let Some(term) = p.as_term_ref() {
                 title = term.group_title(numbers.iter().position(|n| *n == id).map(|i| i + 1).filter(|n| *n <= 9));
@@ -369,7 +408,11 @@ impl App {
             let folded = folded.contains(&id);
             let label: String = title.spans.iter().map(|s| s.content.as_ref()).collect();
             let project = p.as_term_ref().map(|p| &p.meta.project);
-            let color = project.map(|p| self.project_color(&p.key)).unwrap_or(t.accent);
+            let color = if indicators && session.is_some_and(crate::sidebar::needs_you) {
+                t.warning()
+            } else {
+                project.map(|p| self.project_color(&p.key)).unwrap_or(t.accent)
+            };
             let inner = if let Some(project) = project {
                 // inside a frame the group title already names the project
                 let label = if in_frame { "" } else { project.name.as_str() };
@@ -548,7 +591,8 @@ impl App {
         let mut y = area.y + 1;
         for toast in self.toasts.items.iter().rev() {
             let c = match toast.kind {
-                Kind::Error | Kind::NeedsYou => t.danger,
+                Kind::Error => t.danger,
+                Kind::NeedsYou => t.warning(),
                 Kind::AgentDone => t.good,
                 Kind::Usage => t.inline,
                 Kind::Bridge => t.shine,

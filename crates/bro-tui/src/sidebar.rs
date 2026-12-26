@@ -132,6 +132,12 @@ pub fn needs_you(l: &LiveInfo) -> bool {
     !l.put_away && (l.activity == Some(Activity::Blocked) || l.note.as_deref().is_some_and(|n| n.starts_with('⏸')))
 }
 
+impl LiveInfo {
+    pub fn working(&self) -> bool {
+        self.activity == Some(Activity::Working) || self.background.0 + self.background.1 > 0
+    }
+}
+
 /// What a session's tab calls it: the orchestrator; your name for it or its agent's title; else its login ·
 /// model; else its agent, or "shell".
 pub fn session_label(l: &LiveInfo) -> String {

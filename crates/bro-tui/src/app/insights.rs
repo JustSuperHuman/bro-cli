@@ -336,7 +336,11 @@ impl App {
     pub(crate) fn update_insights(&mut self) {
         let now = Instant::now() + self.recaps.skew;
         let focused = self.focused().filter(|_| self.term_focused && !self.side_focus && !self.overlay.is_open());
-        let generate = self.svc.settings().insights.generate_recaps;
+        let (generate, indicators) = {
+            let state = self.svc.state();
+            let settings = &state.settings.insights;
+            (settings.generate_recaps, settings.attention_indicators)
+        };
         let announced = self.svc.bridge_announcements();
         let ids: Vec<PaneId> = self.panes.keys().copied().collect();
         let mut start: Option<(RecapJob, Insights)> = None;
@@ -397,7 +401,7 @@ impl App {
             }
             if let Some(notice) = &mut track.notice {
                 if seen { notice.unread = false; }
-                notice.enabled = self.svc.settings().insights.attention_indicators;
+                notice.enabled = indicators;
             }
             if track.announced != announced {
                 track.announced = announced;

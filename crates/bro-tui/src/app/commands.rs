@@ -393,9 +393,24 @@ impl App {
         }
         self.svc.refresh_usage();
         self.svc.refresh_sessions();
-        let cwd = cwd.or_else(|| self.preferred_dir());
+        let cwd = cwd.or_else(|| {
+            let entry = self.overlay.visible_session_list()?.selected()?;
+            Some(self.panes.get(&entry.pane)?.as_term_ref()?.meta.project.root.clone())
+        }).or_else(|| self.preferred_dir());
         self.leave_sidebar();
-        self.overlay = Overlay::Launcher(Box::new(self.session_launcher(cwd, place)));
+        let mut launcher = self.session_launcher(cwd, place);
+        if let Overlay::Sessions(list) = std::mem::take(&mut self.overlay) {
+            launcher.return_list = Some(list);
+        }
+        self.overlay = Overlay::Launcher(Box::new(launcher));
+    }
+
+    pub(crate) fn close_launcher(&mut self) {
+        if let Overlay::Launcher(mut launcher) = std::mem::take(&mut self.overlay)
+            && let Some(list) = launcher.return_list.take()
+        {
+            self.return_to_list(list, None);
+        }
     }
 
     pub(crate) fn session_launcher(&self, cwd: Option<PathBuf>, place: Place) -> Launcher {

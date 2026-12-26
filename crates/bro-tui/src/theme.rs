@@ -723,6 +723,17 @@ impl Theme {
         !matches!(self.bg, Color::Reset)
     }
 
+    /// The desktop's amber for requests, respecting imported and terminal palettes.
+    pub fn warning(&self) -> Color {
+        match self.name.as_str() {
+            "mono" => self.accent,
+            "terminal" => Color::LightYellow,
+            _ if self.imported.is_some() => self.inline,
+            _ if self.is_light() => Color::Rgb(0xb4, 0x53, 0x09),
+            _ => Color::Rgb(0xff, 0xb8, 0x6c),
+        }
+    }
+
     /// The darkest surface: a painted dark theme's background, else a near-black that suits any dark terminal.
     pub fn deep(&self) -> Color {
         if self.painted() && !self.is_light() { self.bg } else { Color::Rgb(18, 18, 22) }

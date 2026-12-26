@@ -298,13 +298,7 @@ pub fn pressed(g: &mut Gui, p: Point, button: MouseButton) {
             }
         }
         Some(Action::Welcome(n)) if cb == CButton::Left => super::welcome::click(&mut g.app, n),
-        Some(Action::BrowserHandoff { tab_id, id, finish }) if cb == CButton::Left => {
-            if finish { g.app.svc.return_browser_handoff(tab_id, id); }
-            else { g.app.svc.open_browser_handoff(tab_id, &id); }
-        }
-        Some(Action::BrowserHandoffNext) if cb == CButton::Left => {
-            g.app.browser_handoffs.selected = g.app.browser_handoffs.selected.wrapping_add(1);
-        }
+        Some(Action::BrowserHandoff(action)) if cb == CButton::Left => g.app.browser_action(action),
         Some(Action::View(id, n)) if cb == CButton::Left => {
             focus(&mut g.app, id);
             super::views::click(&mut g.app, id, n, p, m, count);
@@ -425,6 +419,7 @@ fn side_click(g: &mut Gui, hit: SideHit, cb: CButton, m: KeyModifiers) {
         SideHit::Launcher => app.open_launcher(None, crate::pane::Place::Tab),
         SideHit::Continue => app.open_continue(),
         SideHit::TileAll => app.run_act(crate::keymap::Act::TileAll),
+        SideHit::SessionLayout => app.set_full_width(!app.full_width),
         SideHit::Minimized => app.toggle_minimized_visibility(),
         SideHit::Recent => app.toggle_recent(),
         SideHit::Scope(crate::app::project_tabs::StripTab::All) => app.open_session_list(),

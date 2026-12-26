@@ -189,7 +189,8 @@ impl App {
 
     /// Session `id`'s card and tab are washed in the colour of needing you (Settings → Session status indicators).
     pub(crate) fn asks_aloud(&self, id: PaneId) -> bool {
-        self.svc.settings().insights.attention_indicators && self.needs_you(id)
+        let enabled = self.svc.state().settings.insights.attention_indicators;
+        enabled && self.needs_you(id)
     }
 
     /// The clock on what session `id` asks, while it needs you.
@@ -227,6 +228,10 @@ impl App {
             return false;
         }
         let Some(term) = self.panes.get(&id).and_then(|p| p.as_term_ref()) else { return false };
+        if let Some(h) = term.browser_waiting().filter(|_| term.limit_warning().is_none()) {
+            self.browser_action(super::browser_handoff::HandoffAction::Dismiss(h.tab_id, h.id.clone()));
+            return true;
+        }
         let snap = term.insights();
         let view = self.pane_view(id).filter(|_| term.meta.harness.is_some());
         let ask = view.and_then(|v| Ask::of(term, &v, snap.as_ref().and_then(|s| s.facts.as_deref()))).unwrap_or_else(|| Ask::on_screen(term));

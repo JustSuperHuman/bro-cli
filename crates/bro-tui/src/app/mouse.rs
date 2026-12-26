@@ -52,7 +52,9 @@ impl App {
         }
         // the launcher fills the body like a view, so the sidebar beside it keeps working
         let beside_launcher = (matches!(&self.overlay, Overlay::Launcher(l) if l.project_picker.is_none()) || self.session_list_open())
-            && (self.side_drag || (self.side_area.width > 0 && self.side_area.contains(pos)) || self.strip.contains(pos));
+            && (self.side_drag || (self.side_area.width > 0 && self.side_area.contains(pos)) || self.strip.contains(pos)
+                || self.browser_handoffs.hits.iter().any(|(r, _)| r.contains(pos))
+                || self.side_hits.iter().any(|(r, _)| r.contains(pos)));
         if self.overlay.is_open() && !beside_launcher {
             let left = matches!(m.kind, MouseEventKind::Down(MouseButton::Left));
             if matches!(self.overlay, super::overlays::Overlay::Confirm(_)) {
@@ -87,7 +89,7 @@ impl App {
                 Overlay::Launcher(l) if left => {
                     match l.click(pos, m.modifiers) {
                         crate::launcher::Outcome::None => self.remember_launcher_permission(),
-                        crate::launcher::Outcome::Close => self.overlay = Overlay::None,
+                        crate::launcher::Outcome::Close => self.close_launcher(),
                         crate::launcher::Outcome::Profiles => {
                             self.overlay = Overlay::None;
                             self.open_view("profiles");
@@ -217,6 +219,12 @@ impl App {
             }
             return;
         }
+        if matches!(m.kind, MouseEventKind::Down(MouseButton::Left))
+            && let Some((_, action)) = self.browser_handoffs.hits.iter().find(|(r, _)| r.contains(pos)).cloned()
+        {
+            self.browser_action(action);
+            return;
+        }
         // the wheel over the session tabs scrolls them when they're more than fit, else switches them
         if self.strip.contains(pos) && matches!(m.kind, MouseEventKind::ScrollDown | MouseEventKind::ScrollUp) {
             if !self.overlay.is_open() {
@@ -281,6 +289,7 @@ impl App {
                         SideHit::Launcher => self.open_launcher(None, crate::pane::Place::Tab),
                         SideHit::Continue => self.open_continue(),
                         SideHit::TileAll => self.run_act(crate::keymap::Act::TileAll),
+                        SideHit::SessionLayout => self.set_full_width(!self.full_width),
                         SideHit::Minimized => self.toggle_minimized_visibility(),
                         SideHit::Recent => self.toggle_recent(),
                         SideHit::Scope(super::project_tabs::StripTab::All) => self.open_session_list(),
@@ -435,6 +444,26 @@ impl App {
             }
             return;
         }
+        // In Full width a summary only changes focus. Never forward the click to a hidden program.
+        if self.full_width && self.stacked() && !self.stack_zoom && self.body.contains(pos) {
+            let summary = self.outer.iter().find(|(_, r)| r.contains(pos)).map(|&(id, _)| id)
+                .filter(|&id| Some(id) != self.focused());
+            if let MouseEventKind::Down(MouseButton::Left) = m.kind && let Some(id) = summary {
+                self.go_session(id);
+                self.last_pane_click = None;
+                return;
+            }
+            if matches!(m.kind, MouseEventKind::ScrollDown | MouseEventKind::ScrollUp)
+                && (summary.is_some() || m.modifiers.contains(KeyModifiers::SHIFT))
+            {
+                if let Some(i) = self.stack.iter().position(|&id| Some(id) == self.focused()) {
+                    let next = if m.kind == MouseEventKind::ScrollDown { i + 1 } else { i.saturating_sub(1) };
+                    if let Some(&id) = self.stack.get(next) { self.go_session(id); }
+                }
+                return;
+            }
+            if summary.is_some() { return; }
+        }
         // the pane under the cursor
         let Some(&(id, _)) = self.outer.iter().find(|(_, r)| r.contains(pos)) else { return };
         let inner = self.inner.iter().find(|(i, _)| *i == id).map(|x| x.1).unwrap_or_default();
@@ -545,7 +574,7 @@ impl App {
                     if matches!(hit, SideHit::Continue) {
                         l.show_continue();
                     } else {
-                        l.tab = crate::launcher::SessionTab::New;
+                        l.set_tab(crate::launcher::SessionTab::New);
                         l.hits.clear();
                     }
                 }
@@ -553,10 +582,7 @@ impl App {
             }
             // (going to sessions leaves the launcher on its own)
             // every session: its list takes the launcher's place
-            SideHit::Sessions | SideHit::Scope(super::project_tabs::StripTab::All) => {
-                self.overlay = Overlay::None;
-                false
-            }
+            SideHit::Sessions | SideHit::Scope(super::project_tabs::StripTab::All) => false,
             SideHit::Scope(_) | SideHit::Strip(super::project_tabs::StripHit::Grid | super::project_tabs::StripHit::Session(_)) => false,
             SideHit::Fable | SideHit::UsageToggle | SideHit::Minimized | SideHit::Recent | SideHit::Dismiss(_) | SideHit::DismissAll | SideHit::Strip(super::project_tabs::StripHit::Minimized | super::project_tabs::StripHit::Scroll(_)) => false,
             _ => {
@@ -654,7 +680,7 @@ impl App {
 
     /// The tile edge at `pos` in the tiled view, when another tile is across it: (pane, axis, far side).
     pub(super) fn tile_edge(&self, pos: Position) -> Option<(crate::pane::PaneId, usize, bool)> {
-        if !self.stacked() || self.stack_zoom || self.grown {
+        if !self.stacked() || self.stack_zoom || self.full_width || self.grown {
             return None;
         }
         let &(id, r) = self.outer.iter().find(|(_, r)| r.contains(pos))?;

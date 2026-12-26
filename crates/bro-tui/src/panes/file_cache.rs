@@ -64,6 +64,7 @@ struct Entry {
 #[derive(Default)]
 struct Shared {
     entries: HashMap<String, Entry>,
+    revision: u64,
     queue: Vec<String>,
     busy: bool,
     /// Newest first.
@@ -145,6 +146,7 @@ impl FileCache {
 
     fn store(shared: &Mutex<Shared>, dirs: Vec<PathBuf>, results: Vec<(String, Option<PathBuf>)>) {
         let mut s = shared.lock();
+        s.revision = s.revision.wrapping_add(1);
         s.dirs = dirs;
         let now = Instant::now();
         for (path, file) in results {
@@ -169,6 +171,11 @@ impl FileCache {
 }
 
 impl Lookup<'_> {
+    /// Read under the same lock as the results so a fast worker can't race a saved frame.
+    pub(super) fn revision(&self) -> u64 {
+        self.shared.revision
+    }
+
     /// The link target for a confirmed file or folder (with the candidate's line/column), queueing unknown or stale ones.
     pub fn get(&mut self, m: &FileLinkMatch) -> Option<Arc<str>> {
         if self.shared.entries.len() >= MAX_ENTRIES && !self.shared.busy {

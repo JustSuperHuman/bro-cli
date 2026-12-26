@@ -112,10 +112,7 @@ impl App {
         self.history.at = i;
         match self.history.entries[i].clone() {
             Seen::NewSession => self.open_launcher(None, Place::Tab),
-            Seen::SessionList => {
-                self.overlay = Overlay::None;
-                self.open_session_list();
-            }
+            Seen::SessionList => self.open_session_list(),
             Seen::Grid(project, id) => {
                 if self.overlay.fills_body() {
                     self.overlay = Overlay::None;

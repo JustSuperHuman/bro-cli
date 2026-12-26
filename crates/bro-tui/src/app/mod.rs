@@ -56,6 +56,24 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+/// What moves by the clock (a working agent's spinner, a pulse, a caret) draws at most this often, and so does
+/// output from a session on screen that doesn't have the keyboard. The session that has it, and whatever you do,
+/// draw at once: with a dozen agents busy, the window would otherwise redraw at the display's full rate all the time.
+const AMBIENT: Duration = Duration::from_millis(33);
+/// Output from a session that isn't on screen (only its sidebar row can change) draws at most this often.
+const OFFSCREEN: Duration = Duration::from_millis(250);
+
+/// When a pane's output has to be on screen, the last frame having been drawn at `drawn_at`: None for at once (the
+/// session with the keyboard, or nothing drawn for a while), else [`AMBIENT`] after that frame ([`OFFSCREEN`] for a
+/// session not on screen).
+fn redraw_due(focused: bool, on_screen: bool, drawn_at: Instant, now: Instant) -> Option<Instant> {
+    if focused {
+        return None;
+    }
+    let at = drawn_at + if on_screen { AMBIENT } else { OFFSCREEN };
+    (at > now).then_some(at)
+}
+
 /// The background bro stops after this long with no session running (unless bro starts at sign-in).
 const BACKGROUND_IDLE: Duration = Duration::from_secs(10 * 60);
 
@@ -128,6 +146,7 @@ pub(crate) enum SideHit {
     Launcher,
     Continue,
     TileAll,
+    SessionLayout,
     Minimized,
     /// the window's sidebar's Recent heading: open or fold the projects with no session running
     Recent,
@@ -251,8 +270,7 @@ pub struct App {
     pub(crate) stack_focus: Option<PaneId>,
     /// Keep newly opened sessions in the all-sessions grid.
     tile_all: bool,
-    /// Desktop stack with just the focused session open for input.
-    #[cfg(feature = "gui")]
+    /// One column with just the focused session open for input.
     full_width: bool,
     /// Sessions kept out of the grid while minimized sessions are hidden.
     minimized: Vec<PaneId>,
@@ -426,7 +444,6 @@ impl App {
             stack: vec![],
             stack_focus: None,
             tile_all: false,
-            #[cfg(feature = "gui")]
             full_width: false,
             minimized: vec![],
             show_minimized: false,
@@ -535,8 +552,7 @@ impl App {
     }
 
     fn clear_stack(&mut self) {
-        #[cfg(feature = "gui")]
-        { self.full_width = false; }
+        self.full_width = false;
         self.stack.clear();
         self.stack_focus = None;
         self.stack_zoom = false;
@@ -548,13 +564,15 @@ impl App {
 
     /// Live sessions in sidebar order: all of them, or one project's.
     fn tile_ids(&self, project: Option<&str>) -> Vec<PaneId> {
-        let live = self.live_infos();
-        let ids = crate::sidebar::live_order(&live, &self.past_infos(), &self.open_infos());
-        let ids: Vec<PaneId> = match project {
-            Some(key) => ids.into_iter().filter(|id| live.iter().any(|l| l.pane == *id && if key == crate::panes::term::ORCHESTRATOR_KEY { l.orchestrator } else { l.project_key == key })).collect(),
-            None => ids,
-        };
-        if self.show_minimized { ids } else { ids.into_iter().filter(|id| !self.minimized.contains(id)).collect() }
+        self.sidebar_model().ordered()
+            .filter(|l| match project {
+                Some(crate::panes::term::ORCHESTRATOR_KEY) => l.orchestrator,
+                Some(key) => l.project_key == key,
+                None => true,
+            })
+            .filter(|l| self.show_minimized || !self.minimized.contains(&l.pane))
+            .map(|l| l.pane)
+            .collect()
     }
 
     /// Rebuild the grid after changing which minimized sessions are visible.
@@ -941,38 +959,56 @@ impl App {
         if let Some(font) = self.svc.settings().font {
             crate::fonts::apply(Some(&font), &self.tx);
         }
+        let mut drawn_at = Instant::now();
+        let mut redraw_at = drawn_at;
         loop {
             let started = Instant::now();
-            let mut render = Duration::ZERO;
-            term.draw(|f| {
-                let t = Instant::now();
-                self.draw(f);
-                crate::icons::place(f.buffer_mut());
-                render = t.elapsed();
-            })?;
-            crate::icons::flush(term)?;
-            crate::fonts::flush(term.backend_mut())?;
-            self.perf.drawn(render, started.elapsed());
+            if started >= redraw_at {
+                let mut render = Duration::ZERO;
+                term.draw(|f| {
+                    let t = Instant::now();
+                    self.draw(f);
+                    crate::icons::place(f.buffer_mut());
+                    render = t.elapsed();
+                })?;
+                crate::icons::flush(term)?;
+                crate::fonts::flush(term.backend_mut())?;
+                self.perf.drawn(render, started.elapsed());
+                drawn_at = Instant::now();
+                redraw_at = drawn_at + self.frame_wait();
+            }
             self.perf.finish();
-            let timeout = self.next_deadline();
+            let poll_at = Instant::now() + self.pane_poll_wait();
+            let timeout = redraw_at.min(poll_at).saturating_duration_since(Instant::now()).max(Duration::from_millis(4));
             let ev = match rx.recv_timeout(timeout) {
-                Ok(e) => e,
-                Err(RecvTimeoutError::Timeout) => Event::Tick,
+                Ok(e) => Some(e),
+                Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             self.perf.begin();
-            self.handle_timed(ev);
-            // coalesce a burst (a terminal spewing output) into one redraw
+            let before = self.display_state();
             let burst = Instant::now();
-            while let Ok(e) = rx.try_recv() {
-                self.handle_timed(e);
+            for e in ev.into_iter().chain(rx.try_iter()) {
+                redraw_at = redraw_at.min(self.tui_event(e, drawn_at));
                 if burst.elapsed() > Duration::from_millis(12) {
                     break;
+                }
+            }
+            // A continuous stream of output must not starve process checks or queued input.
+            if Instant::now() >= poll_at {
+                let mut pass = std::mem::take(&mut self.perf);
+                let changed = pass.event(Event::Tick, |_| self.poll_panes(true));
+                self.perf = pass;
+                if changed {
+                    redraw_at = Instant::now();
                 }
             }
             let t = Instant::now();
             self.after_events();
             self.perf.housekeeping(t.elapsed());
+            if before != self.display_state() {
+                redraw_at = Instant::now();
+            }
             if self.quit {
                 break;
             }
@@ -980,6 +1016,24 @@ impl App {
         let _ = crate::fonts::restore(term.backend_mut());
         self.shutdown();
         Ok(())
+    }
+
+    /// Handle output immediately. Only the paint can wait for other panes to catch up.
+    fn tui_event(&mut self, event: Event, drawn_at: Instant) -> Instant {
+        let now = Instant::now();
+        let due = match &event {
+            Event::Wake(wake) => {
+                let shown = self.inner.iter().any(|(id, _)| *id == wake.id);
+                redraw_due(self.focused() == Some(wake.id), shown, drawn_at, now)
+            }
+            _ => None,
+        };
+        self.handle_timed(event);
+        due.unwrap_or(now)
+    }
+
+    fn display_state(&self) -> impl PartialEq + use<> {
+        (self.toasts.items.last().map(|t| t.at), self.toasts.items.len(), self.saver.len(), self.panes.len())
     }
 
     /// The background bro's loop (`bro background`): this same workspace with no screen, handling everything a window
@@ -1093,8 +1147,17 @@ impl App {
 
     /// Sleep until the soonest thing that needs a redraw without an event.
     fn next_deadline(&self) -> Duration {
+        self.frame_wait().min(self.pane_poll_wait()).max(Duration::from_millis(4))
+    }
+
+    fn frame_wait(&self) -> Duration {
         let mut d = Duration::from_secs(30);
-        let spinning = self.panes.values().any(|p| p.activity() == Some(Activity::Working) || p.as_term_ref().is_some_and(|t| t.booting()))
+        // Session ages and question clocks still advance on a quiet terminal.
+        if !self.headless && !self.panes.is_empty() {
+            d = Duration::from_secs(1);
+        }
+        let spinning = self.panes.values().any(|p| p.activity() == Some(Activity::Working)
+            || p.as_term_ref().is_some_and(|t| t.booting() || t.background_work() != (0, 0)))
             || matches!(self.overlay, Overlay::Watchdog(_))
             || self.svc.state().watchdogs.values().any(|d| d.running.is_some());
         // the rainbow only plays on the welcome logo
@@ -1107,7 +1170,7 @@ impl App {
         }
         // digital rain keeps moving
         let own = self.theme.skin.backdrop;
-        let moving = match self.svc.settings().rain {
+        let moving = match self.svc.state().settings.rain {
             bro_core::config::RainMode::Off => own.animated(),
             // "working" rain always falls in the sidebar and around the sessions
             bro_core::config::RainMode::Everywhere | bro_core::config::RainMode::Working => true,
@@ -1132,7 +1195,7 @@ impl App {
         if let Some(t) = self.screensaver_wake() {
             d = d.min(t);
         }
-        d.min(self.pane_poll_wait()).max(Duration::from_millis(4))
+        d.max(Duration::from_millis(4))
     }
 
     /// Time until an actual pane poll is due, independent of visual timers.
@@ -1148,7 +1211,7 @@ impl App {
     }
 
     /// Terminal output and transcript changes have their own wakeups. A quiet
-    /// process poll only needs another GUI frame if it changed displayed state.
+    /// process poll only needs another frame if it changed displayed state.
     fn poll_panes(&mut self, observe: bool) -> bool {
         let mut changed = !self.resume_queue.waiting.is_empty() || self.resume_queue.starting.is_some();
         self.pump_resumes();

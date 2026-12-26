@@ -905,7 +905,7 @@ fn draw_footer(app: &mut App, ui: &mut Ui, r: Rect, usage: &[crate::app::side_vi
     }
     // the session counter, proxy and phone bridge (expanded usage only)
     if app.usage_expanded {
-        let tally = app.session_tally();
+        let tally = app.sidebar_model_at(Some(ui.now)).tally;
         let st = app.svc.state();
         let proxy = match &st.proxy.status {
             Avail::Ready(i) => {

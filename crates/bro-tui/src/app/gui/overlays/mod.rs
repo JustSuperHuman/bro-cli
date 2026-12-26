@@ -184,7 +184,7 @@ pub fn apply_launcher(app: &mut App, o: crate::launcher::Outcome) {
     use crate::launcher::Outcome;
     match o {
         Outcome::None => app.remember_launcher_permission(),
-        Outcome::Close => app.overlay = Overlay::None,
+        Outcome::Close => app.close_launcher(),
         Outcome::Profiles => {
             app.overlay = Overlay::None;
             app.open_view("profiles");

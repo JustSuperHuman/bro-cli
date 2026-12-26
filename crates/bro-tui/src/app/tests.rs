@@ -99,8 +99,6 @@ fn gemini_profile_key_input_never_renders_the_secret() {
     let mut a = app(false);
     a.open_view("profiles");
     key(&mut a, KeyCode::Char('g'), KeyModifiers::NONE);
-    for c in "new-key".chars() { key(&mut a, KeyCode::Char(c), KeyModifiers::NONE); }
-    key(&mut a, KeyCode::Enter, KeyModifiers::NONE);
     let id = a.focused().unwrap();
     a.panes.get_mut(&id).unwrap().paste("secret-gemini-credential", &mut crate::pane::Cx {
         id, svc: &a.svc, theme: &a.theme, tx: &a.tx, focused: true, actions: &mut vec![],
@@ -1382,7 +1380,7 @@ fn sidebar_with_three_projects() {
     for p in ["bro-cli-v2", "justgains", "terminal"] {
         assert!(s.contains(p), "project {p} missing\n{s}");
     }
-    assert!(s.contains("+ New  ↻ Continue"), "session actions
+    assert!(s.contains("+ New session") && s.contains("All sessions") && s.contains("↻ Continue"), "session actions
 {s}");
     assert!(s.contains("usage left"), "{s}");
     assert!(!s.contains("+ new  alt+n"), "no tab bar\n{s}");
@@ -1403,7 +1401,7 @@ fn sidebar_with_three_projects() {
 #[test]
 fn the_session_counter_adds_up_every_session_over_proxy_and_phone() {
     let mut a = app(true);
-    assert_eq!(a.session_tally(), super::side_view::Tally { total: 5, working: 1, blocked: 1, done: 1 });
+    assert_eq!(a.sidebar_model().tally, super::side_view::Tally { total: 5, working: 1, blocked: 1, done: 1 });
     let s = draw(&mut a);
     assert!(!s.contains("5 running"), "with proxy and phone: only while usage is expanded\n{s}");
     a.usage_expanded = true;
@@ -1531,6 +1529,93 @@ fn all_sessions_lists_every_session_opens_one_and_comes_back() {
     }
     draw(&mut a);
     assert!(!a.overlay.is_open(), "nothing left to list");
+}
+
+#[test]
+fn session_nav_new_session_uses_the_picked_project_and_back_preserves_the_list() {
+    use crate::launcher::Hit;
+    use crate::session_list::Filter;
+    let (mut a, rx) = usage_launch_app();
+    let all = |a: &App| a.side_hits.iter().find_map(|(r, h)| matches!(h, SideHit::Scope(super::project_tabs::StripTab::All)).then_some(*r)).unwrap();
+    let new = |a: &App| a.side_hits.iter().find_map(|(r, h)| matches!(h, SideHit::Launcher).then_some(*r)).unwrap();
+    let id = session_in(&a, "justgains");
+    let root = a.panes[&id].as_term_ref().unwrap().meta.project.root.clone();
+    let before = a.focused();
+    let screen = draw_buf(&mut a, 80, 24);
+    assert!(testkit::dump(&screen).contains("+ New session") && testkit::dump(&screen).contains("All sessions"));
+    let button = all(&a);
+    click_at(&mut a, button, MouseButton::Left);
+    key(&mut a, KeyCode::Tab, KeyModifiers::NONE);
+    for c in "gains".chars() { key(&mut a, KeyCode::Char(c), KeyModifiers::NONE); }
+    for width in [80, 60, 160] {
+        draw_buf(&mut a, width, 24);
+        let Overlay::Sessions(v) = &a.overlay else { panic!("list") };
+        assert_eq!((v.filter, v.query.as_str(), v.sel), (Filter::NeedsYou, "gains", Some(id)));
+        if width == 80 {
+            key(&mut a, KeyCode::Char('n'), KeyModifiers::ALT);
+        } else {
+            let r = new(&a);
+            click_at(&mut a, r, MouseButton::Left);
+        }
+        let frame = testkit::dump(&draw_buf(&mut a, width, 24));
+        let Overlay::Launcher(l) = &a.overlay else { panic!("launcher") };
+        assert_eq!(l.dir, root);
+        for label in ["Harness", "Providers", "Launch", "justgains"] { assert!(frame.contains(label), "{label} at {width}\n{frame}"); }
+        assert!(l.hits.iter().any(|(_, h)| *h == Hit::Project));
+        assert_eq!(l.hits.iter().filter(|(_, h)| matches!(h, Hit::Harness(_))).count(), bro_core::Harness::ALL.len());
+        assert!(l.hits.iter().any(|(_, h)| *h == Hit::Orchestrator));
+        if width == 80 {
+            key(&mut a, KeyCode::Esc, KeyModifiers::NONE);
+        } else if width == 60 {
+            let r = all(&a);
+            click_at(&mut a, r, MouseButton::Left);
+        } else {
+            key(&mut a, KeyCode::Char('0'), KeyModifiers::ALT);
+        }
+        assert_eq!(a.focused(), before);
+    }
+    let Overlay::Sessions(v) = &a.overlay else { panic!("back to list") };
+    assert_eq!((v.filter, v.query.as_str(), v.sel), (Filter::NeedsYou, "gains", Some(id)));
+    a.session_list_outcome(crate::session_list::Outcome::New);
+    crate::testkit::snapshot("new-session-narrow", 80, 24, |f| a.draw(f));
+    let Overlay::Launcher(l) = &a.overlay else { panic!() };
+    let button = l.hits.iter().find_map(|(r, h)| (*h == Hit::Launch && r.width > 20).then_some(*r)).unwrap();
+    click_at(&mut a, button, MouseButton::Left);
+    let launch = usage_launch_result(&rx);
+    assert_eq!(launch.spec.cwd, root);
+    assert_eq!(launch.place, Place::Tab);
+    let n = a.panes.len();
+    a.handle(Event::Launched(launch));
+    assert_eq!(a.panes.len(), n + 1);
+    assert!(!a.overlay.is_open());
+}
+
+#[test]
+fn session_nav_full_width_expands_the_selected_terminal_and_switches_back_to_tiles() {
+    let mut a = app(true);
+    a.open_session_list();
+    key(&mut a, KeyCode::End, KeyModifiers::NONE);
+    let selected = a.overlay.visible_session_list().unwrap().sel.unwrap();
+    key(&mut a, KeyCode::Char('f'), KeyModifiers::CONTROL);
+    assert!(a.full_width && a.tile_all && !a.overlay.is_open());
+    assert_eq!(a.focused(), Some(selected));
+    let screen = shot(&mut a, "all-sessions-full-width");
+    assert!(screen.contains("Grid") && screen.contains("justgains"), "{screen}");
+    assert_eq!(a.outer.len(), a.stack.len());
+    assert_eq!(a.inner.len(), 1);
+    assert_eq!(a.inner[0].0, selected);
+    assert!(a.outer.iter().all(|(id, r)| r.width == a.body.width && (*id == selected || r.height == 1)));
+    let (next, row) = *a.outer.iter().find(|(id, _)| *id != selected).unwrap();
+    click_at(&mut a, row, MouseButton::Left);
+    draw(&mut a);
+    assert_eq!(a.focused(), Some(next));
+    assert_eq!(a.inner[0].0, next);
+    let toggle = a.side_hits.iter().find_map(|(r, h)| matches!(h, SideHit::SessionLayout).then_some(*r)).unwrap();
+    click_at(&mut a, toggle, MouseButton::Left);
+    draw(&mut a);
+    assert!(!a.full_width && a.tile_all);
+    assert_eq!(a.focused(), Some(next));
+    assert_eq!(a.inner.len(), a.stack.len());
 }
 
 #[test]
@@ -1960,7 +2045,7 @@ fn sidebar_session_actions_stay_visible_and_clickable_after_scrolling() {
     draw_buf(&mut a, 140, 20);
     assert!(a.side_scroll > 0);
     assert_eq!(positions(&a), initial);
-    assert!(a.side_thumb.bottom() <= initial[0].1.y, "the scrollbar belongs to the project viewport");
+    assert!(a.side_thumb.y >= initial[0].1.bottom() && a.side_thumb.bottom() <= initial[1].1.y, "only the project viewport scrolls");
     crate::testkit::snapshot("sidebar-session-actions", 140, 20, |f| a.draw(f));
     let open = initial[0].1;
     a.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: open.x + 2, row: open.y, modifiers: KeyModifiers::NONE });
@@ -2030,6 +2115,95 @@ fn sidebar_wheel_works_over_the_gaps_between_projects() {
     a.mouse(MouseEvent { kind: MouseEventKind::ScrollDown, column: gap.x, row: gap.y, modifiers: KeyModifiers::NONE });
     draw_buf(&mut a, 120, 22);
     assert!(a.side_scroll > 0, "blank space in the sidebar must receive wheel events");
+}
+
+#[test]
+fn tui_background_output_can_wait_but_focused_output_and_input_paint_now() {
+    let mut a = app(true);
+    draw(&mut a);
+    let focused = a.focused().unwrap();
+    let other = *a.panes.keys().find(|id| !a.inner.iter().any(|(shown, _)| shown == *id)).unwrap();
+    let now = Instant::now();
+    assert!(a.tui_event(Event::Wake(focused.into()), now) <= Instant::now());
+    let next = Instant::now();
+    assert_eq!(a.tui_event(Event::Wake(other.into()), next), next + OFFSCREEN);
+    a.run_act(Act::TileAll);
+    draw(&mut a);
+    assert!(a.inner.iter().any(|(id, _)| *id == other));
+    assert_ne!(a.focused(), Some(other));
+    let next = Instant::now();
+    assert_eq!(a.tui_event(Event::Wake(other.into()), next), next + AMBIENT);
+    let input = Event::Input(crossterm::event::Event::Resize(100, 40));
+    assert!(a.tui_event(input, next) <= Instant::now());
+}
+
+#[test]
+fn tui_terminal_repaints_styles_links_and_themes_on_the_same_text() {
+    use ratatui::style::{Color, Modifier};
+    let mut a = app(true);
+    a.theme = crate::theme::get("paper");
+    let id = remote_pane(&mut a, "", Some(0));
+    draw(&mut a);
+    let area = a.inner.iter().find(|(pane, _)| *pane == id).unwrap().1;
+    let pos = (area.x, area.y);
+    let linked = |page| format!("\x1b[H\x1b]8;;https://example.org/{page}\x1b\\Read 漢字\x1b]8;;\x1b\\");
+    term_of(&mut a, id).feed(linked("one").as_bytes());
+    let first = draw_buf(&mut a, W, H);
+    let cached = draw_buf(&mut a, W, H);
+    assert_eq!(first[pos], cached[pos]);
+    assert_eq!(cached[(area.x + 5, area.y)].symbol(), "漢");
+    assert!(cached[pos].modifier.contains(Modifier::UNDERLINED));
+    assert_eq!(a.panes[&id].link_at(0, 0).as_deref(), Some("https://example.org/one"));
+    let mut tiny = ratatui::Terminal::new(ratatui::backend::TestBackend::new(1, 1)).unwrap();
+    tiny.draw(|f| {
+        a.with_pane(id, |pane, cx| pane.render(f, Rect::default(), cx)).unwrap();
+    }).unwrap();
+    assert_eq!(a.panes[&id].link_at(0, 0), None);
+    draw(&mut a);
+    assert_eq!(a.panes[&id].link_at(0, 0).as_deref(), Some("https://example.org/one"));
+    term_of(&mut a, id).feed(linked("two").as_bytes());
+    draw(&mut a);
+    assert_eq!(a.panes[&id].link_at(0, 0).as_deref(), Some("https://example.org/two"));
+    term_of(&mut a, id).feed(b"\x1b[H\x1b[1;31mRead\x1b[0m");
+    let styled = draw_buf(&mut a, W, H);
+    assert!(!styled[pos].modifier.contains(Modifier::UNDERLINED));
+    assert!(styled[pos].modifier.contains(Modifier::BOLD));
+    assert_eq!(a.panes[&id].link_at(0, 0), None);
+    a.theme.ansi = Some([Color::Rgb(5, 100, 80); 16]);
+    let themed = draw_buf(&mut a, W, H);
+    assert_eq!(themed[pos].fg, Color::Rgb(5, 100, 80));
+    term_of(&mut a, id).feed(b"\x1b[H\x1b[2K");
+    let blank = draw_buf(&mut a, W, H);
+    assert_eq!(blank[pos].symbol(), " ");
+    assert!(blank[pos].modifier.is_empty());
+    assert_eq!(blank[pos].bg, a.theme.bg);
+}
+
+#[test]
+fn tui_needs_you_and_dismissal_agree_on_the_sidebar_tab_and_session() {
+    use super::project_tabs::StripHit;
+    for theme in ["graphite", "paper"] {
+        let mut a = app(true);
+        a.theme = crate::theme::get(theme);
+        let id = session_in(&a, "justgains");
+        a.go_session(id);
+        a.notes.insert(id, "⏸ Ready to continue?".into());
+        let screen = draw_buf(&mut a, W, H);
+        let tab = strip_hit(&a, &StripHit::Session(id)).unwrap();
+        let panel = a.outer.iter().find(|(pane, _)| *pane == id).unwrap().1;
+        let tabs = a.tabs.len();
+        assert_eq!(screen[(tab.x, tab.y)].bg, a.theme.warning());
+        assert_eq!(screen[(panel.x, panel.y)].fg, a.theme.warning());
+        assert!(testkit::dump(&screen).contains("Dismiss all"));
+        let x = a.side_hits.iter().find_map(|(r, hit)| matches!(hit, SideHit::Dismiss(p) if *p == id).then_some(*r)).unwrap();
+        click_at(&mut a, x, MouseButton::Left);
+        let screen = draw_buf(&mut a, W, H);
+        assert_eq!(a.tabs.len(), tabs);
+        assert!(a.put_away(id));
+        assert_ne!(screen[(tab.x, tab.y)].bg, a.theme.warning());
+        assert_ne!(screen[(panel.x, panel.y)].fg, a.theme.warning());
+        assert!(testkit::dump(&screen).contains("○ waiting"));
+    }
 }
 
 #[test]
@@ -2337,6 +2511,68 @@ fn bridge_commands_drive_sessions() {
     let n = a.panes.len();
     a.bridge_command(bro_bridge::BridgeCommand::Kill { id: sid(&a, target) });
     assert_eq!(a.panes.len(), n - 1);
+}
+
+#[test]
+fn browser_handoff_dismissal_is_local_to_the_request_and_survives_refresh() {
+    use super::browser_handoff::HandoffAction;
+    let mut a = app(true);
+    let pane = a.focused().unwrap();
+    let owner = a.panes[&pane].as_term_ref().unwrap().meta.sid.clone();
+    let request = bro_bridge::BrowserHandoff {
+        id: "first".into(), tab_id: 42, title: "Channel content".into(), reason: "Optional step".into(),
+        phase: "requested".into(), session: Some(owner), viewer_available: true, returning: false,
+    };
+    let other = bro_bridge::BrowserHandoff { tab_id: 43, id: "second".into(), session: None, ..request.clone() };
+    let pending = vec![request.clone(), other.clone()];
+    a.set_browser_handoffs(pending.clone());
+    let s = draw(&mut a);
+    assert!(s.contains("Browser needs your input") && s.contains("Channel content · Optional step") && s.contains("Return control"), "{s}");
+    assert_eq!(a.browser_handoffs.hits.len(), 4);
+    let hit = |a: &App, action: HandoffAction| a.browser_handoffs.hits.iter().find(|(_, hit)| *hit == action).unwrap().0;
+    let next = hit(&a, HandoffAction::Next);
+    click_at(&mut a, next, MouseButton::Left);
+    draw(&mut a);
+    let dismiss = HandoffAction::Dismiss(43, "second".into());
+    let close = hit(&a, dismiss.clone());
+    click_at(&mut a, close, MouseButton::Left);
+    a.set_browser_handoffs(pending);
+    assert_eq!(a.browser_handoffs.visible, [request.clone()]);
+    assert!(a.panes[&pane].as_term_ref().unwrap().browser_waiting().is_some());
+    a.run_act(Act::Dismiss);
+    a.set_browser_handoffs(vec![request.clone(), other]);
+    assert!(a.panes[&pane].as_term_ref().unwrap().browser_handoff.is_none());
+    assert!(!draw(&mut a).contains("Browser needs your input"));
+    assert!(a.browser_handoffs.hits.is_empty());
+    let fresh = bro_bridge::BrowserHandoff { id: "new".into(), ..request.clone() };
+    a.set_browser_handoffs(vec![fresh.clone()]);
+    a.browser_action(HandoffAction::Dismiss(42, request.id));
+    assert_eq!(a.browser_handoffs.visible, [fresh]);
+    assert_eq!(a.panes[&pane].as_term_ref().unwrap().browser_waiting().unwrap().id, "new");
+    a.set_browser_handoffs(vec![]);
+    assert!(a.panes[&pane].as_term_ref().unwrap().browser_handoff.is_none());
+}
+
+#[test]
+fn browser_handoff_controls_fit_and_cannot_interrupt_a_viewer() {
+    use super::browser_handoff::HandoffAction;
+    let mut a = app(false);
+    a.sidebar = false;
+    for (phase, returning) in [("requested", false), ("requested", true), ("human", false), ("connecting", false)] {
+        a.set_browser_handoffs(vec![bro_bridge::BrowserHandoff {
+            id: "h".into(), tab_id: 1, title: "A very long title\nwith line breaks".into(), reason: "漢字".repeat(80),
+            phase: phase.into(), viewer_available: false, returning, session: None,
+        }]);
+        for (width, height) in [(20, 6), (24, 10), (35, 12), (90, 24)] {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            let hits = &a.browser_handoffs.hits;
+            if height < 9 { assert!(hits.is_empty()); continue; }
+            assert!(matches!(&hits[0].1, HandoffAction::Dismiss(1, id) if id == "h"));
+            assert_eq!(hits.len(), if phase == "requested" && !returning { 3 } else { 1 });
+            assert!(hits.iter().all(|(rect, _)| rect.right() <= width && rect.bottom() <= a.body.y));
+        }
+    }
 }
 
 #[test]
@@ -3452,17 +3688,17 @@ fn projects_close_from_their_x_with_a_confirm_when_sessions_run() {
 }
 
 #[test]
-fn new_session_strip_above_usage() {
+fn new_session_above_projects_and_quick_actions_above_usage() {
     let mut a = app(true);
     let s = shot(&mut a, "new-session-strip");
-    assert!(s.contains("+ New  ↻ Continue"), "{s}");
+    assert!(s.contains("+ New session") && s.contains("↻ Continue"), "{s}");
     let hit = |a: &App, want: SideHit| a.side_hits.iter().find(|(_, h)| format!("{h:?}") == format!("{want:?}")).map(|x| x.0).expect("strip button");
     let click = |a: &mut App, r: ratatui::layout::Rect| a.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: r.x + 1, row: r.y, modifiers: KeyModifiers::NONE });
     // the strip sits right above the usage block
     let usage = a.side_hits.iter().find(|(_, h)| matches!(h, SideHit::UsageToggle)).map(|x| x.0);
     let term = hit(&a, SideHit::Quick(None));
     if let Some(u) = usage {
-        assert_eq!(term.y + 2, u.y, "strip right above usage, a blank line between");
+        assert_eq!(term.y + 1, u.y, "quick actions right above usage");
     }
     // hovering an icon names it where the key hint was
     a.mouse(MouseEvent { kind: MouseEventKind::Moved, column: term.x + 2, row: term.y, modifiers: KeyModifiers::NONE });
@@ -4800,22 +5036,25 @@ fn the_orchestrator_stays_on_top_while_the_sidebar_scrolls() {
     a.side_sel = a.rows().len() - 1;
     let s = small(&mut a);
     assert!(a.side_scroll > 1, "the list overflows 22 rows and scrolls");
-    let top: Vec<&str> = s.lines().skip(1).take(2).collect();
-    assert!(top[0].contains("★ orchestrator"), "sticky on the first line\n{s}");
+    let nav_bottom = a.side_hits.iter().find_map(|(r, hit)| {
+        matches!(hit, SideHit::Scope(super::project_tabs::StripTab::All)).then_some(r.bottom())
+    }).expect("All sessions stays above the project list");
+    let top: Vec<&str> = s.lines().skip(nav_bottom as usize).take(2).collect();
+    assert!(top[0].contains("★ orchestrator"), "first session below the pinned navigation\n{s}");
     assert!(top[1].contains('╌'), "a hairline under it\n{s}");
     assert!(s.contains("dotfiles"), "the selection scrolled into view\n{s}");
     // its row still clicks through to it after scrolling
-    let row = s.lines().skip(1).next().unwrap();
-    let x = row.find("orchestrator").unwrap() as u16;
+    let x = top[0].find("orchestrator").unwrap() as u16;
     a.side_focus = false;
-    a.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: x.min(20), row: 1, modifiers: KeyModifiers::NONE });
+    a.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: x.min(20), row: nav_bottom, modifiers: KeyModifiers::NONE });
     assert_eq!(a.focused(), Some(boss));
+    assert!(!a.overlay.is_open());
     // the wheel can't scroll it away either
     for _ in 0..30 {
         a.mouse(MouseEvent { kind: MouseEventKind::ScrollUp, column: 5, row: 10, modifiers: KeyModifiers::NONE });
     }
     let s = small(&mut a);
-    assert!(s.lines().nth(1).unwrap().contains("★ orchestrator"), "{s}");
+    assert!(s.lines().nth(nav_bottom as usize).unwrap().contains("★ orchestrator"), "{s}");
 }
 
 /// One test owns `~/.bro/v2-orchestrator.json` (in the test BRO_DIR): tests run in parallel.
@@ -5446,7 +5685,9 @@ fn session_tabs_say_what_each_session_is_doing_by_shape() {
     let done = sessions.iter().find(|t| t.done).unwrap().id;
     let (text, strip) = tab_text(&mut a, "bro-cli-v2", working);
     assert!(strip.contains("bro-cli-v2") && strip.contains("▦ All 3"), "{strip}");
-    assert!(["◐", "◓", "◑", "◒"].iter().any(|g| text.starts_with(&format!(" {g}"))), "an agent at work: a spinner: {strip}");
+    let harness = a.panes[&working].as_term_ref().unwrap().meta.harness;
+    assert!(text.starts_with(&format!(" {} ", crate::ui::harness_glyph(harness))), "agent first: {strip}");
+    assert!(["◐", "◓", "◑", "◒"].iter().any(|g| text.trim_end().ends_with(g)), "working spinner after the name: {strip}");
     let (text, strip) = tab_text(&mut a, "bro-cli-v2", done);
     assert!(text.contains('✓') && !text.contains('●'), "finished unseen: a tick, not a dot: {strip}");
     let asks = session_in(&a, "justgains");
@@ -5455,7 +5696,7 @@ fn session_tabs_say_what_each_session_is_doing_by_shape() {
     assert!(!strip.contains("▦ All"), "one session needs no All: {strip}");
     let shell = session_in(&a, "terminal");
     let (text, strip) = tab_text(&mut a, "terminal", shell);
-    assert!(text.starts_with(" ○"), "nothing working: a ring: {strip}");
+    assert!(text.trim_end().ends_with('○'), "nothing working: a ring after the name: {strip}");
     // the sidebar's tile row gives way to the strip's All
     a.sidebar = true;
     a.show_tab(super::project_tabs::StripTab::Project(tab_key(&a, "bro-cli-v2")));

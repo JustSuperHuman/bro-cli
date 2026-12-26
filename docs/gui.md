@@ -77,7 +77,8 @@ until it is ready. This also handles launches made while the proxy is starting.
   Not going to answer? Click **×** on the card or on the session's **Needs you** tag, press Alt+Shift+A, or
   middle-click the card. **Dismiss all** clears the list. Dismissing answers nothing: the session goes on waiting,
   marked **Waiting** in grey, and comes back when it asks something new. Bro remembers what you dismissed after a
-  restart and clears it on your other screens. Projects lists the ones with sessions running; the rest wait folded under **Recent**, the
+  restart and clears it on your other screens. [Browser requests](browser-control.md) are an exception. Clicking **×**
+  hides that request in this window and leaves the browser open. Projects lists the ones with sessions running; the rest wait folded under **Recent**, the
   last used first, with a peek at their icons. Click Recent to open it (or press ↓ past the last project), and
   again to fold it. **+** beside Projects opens another folder; the search box finds projects by name, folded
   ones too, and questions by what they ask. When there are more tabs than fit, Settings → Appearance → Crowded session tabs

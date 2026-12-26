@@ -16,8 +16,16 @@ impl App {
     /// Show every running session as a list, the keys on the one you're on. Back from a session the list opened:
     /// the list as you left it. With none running, the new-session screen.
     pub(crate) fn open_session_list(&mut self) {
+        if let Overlay::Launcher(launcher) = &mut self.overlay
+            && let Some(list) = launcher.return_list.take()
+        {
+            self.return_to_list(list, None);
+            return;
+        }
         if !self.panes.values().any(|p| p.is_terminal()) {
-            self.open_launcher(None, Place::Tab);
+            if !matches!(self.overlay, Overlay::Launcher(_)) {
+                self.open_launcher(None, Place::Tab);
+            }
             return;
         }
         self.leave_sidebar();
@@ -49,7 +57,11 @@ impl App {
         if !self.session_list_open() {
             return;
         }
-        let entries = self.session_list_entries();
+        self.refresh_session_list_from(&self.sidebar_model());
+    }
+
+    pub(super) fn refresh_session_list_from(&mut self, model: &super::sessions::SidebarModel) {
+        let entries = self.entries_from(model);
         if entries.is_empty() {
             self.overlay = Overlay::None;
             return;
@@ -62,12 +74,12 @@ impl App {
     /// Every running session as the list reads it: the ones that need you first, then the ones working, the ones
     /// that finished unseen and the idle ones, each group in sidebar order.
     pub(crate) fn session_list_entries(&self) -> Vec<Entry> {
-        let live = self.live_infos();
-        let order = sidebar::live_order(&live, &[], &self.open_infos());
+        self.entries_from(&self.sidebar_model())
+    }
+
+    fn entries_from(&self, model: &super::sessions::SidebarModel) -> Vec<Entry> {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let mut out: Vec<Entry> = order.into_iter().filter_map(|id| {
-            self.session_entry(live.iter().find(|l| l.pane == id)?, now_ms)
-        }).collect();
+        let mut out: Vec<_> = model.ordered().filter_map(|l| self.session_entry(l, now_ms)).collect();
         out.sort_by_key(|e| e.state);
         out
     }
@@ -86,7 +98,7 @@ impl App {
             State::NeedsYou
         } else if l.activity == Some(Activity::Working) || behind {
             State::Working
-        } else if l.done {
+        } else if l.done && !l.put_away {
             State::Done
         } else {
             State::Idle
@@ -145,9 +157,12 @@ impl App {
                 }
             }
             Outcome::Open(id) => self.open_from_list(id),
-            #[cfg(feature = "gui")]
             Outcome::FullWidth => {
                 let selected = self.overlay.visible_session_list().and_then(|v| v.sel);
+                if self.overlay.visible_session_list().is_some_and(|v| v.entries.len() == 1) {
+                    if let Some(id) = selected { self.open_from_list(id); }
+                    return;
+                }
                 self.overlay = Overlay::None;
                 self.show_all_tiles();
                 if self.tile_all {
@@ -159,14 +174,12 @@ impl App {
             Outcome::Tiles => {
                 self.overlay = Overlay::None;
                 self.show_all_tiles();
-                #[cfg(feature = "gui")]
                 self.set_full_width(false);
             }
             Outcome::New => self.open_launcher(None, Place::Tab),
         }
     }
 
-    #[cfg(feature = "gui")]
     pub(super) fn set_full_width(&mut self, on: bool) {
         self.full_width = on;
         self.stack_zoom = false;
@@ -238,6 +251,7 @@ impl App {
         let stays = matches!(
             hit,
             SideHit::Sessions
+                | SideHit::Launcher
                 | SideHit::Scope(super::project_tabs::StripTab::All)
                 | SideHit::Fable
                 | SideHit::UsageToggle

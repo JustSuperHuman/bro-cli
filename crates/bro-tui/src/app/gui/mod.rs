@@ -67,12 +67,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
-/// What moves by the clock (a working agent's spinner, a pulse, a caret) draws at most this often, and so does
-/// output from a session on screen that doesn't have the keyboard. The session that has it, and whatever you do,
-/// draw at once: with a dozen agents busy, the window would otherwise redraw at the display's full rate all the time.
-const AMBIENT: Duration = Duration::from_millis(33);
-/// Output from a session that isn't on screen (only its sidebar row can change) draws at most this often.
-const OFFSCREEN: Duration = Duration::from_millis(250);
+use super::{AMBIENT, redraw_due};
+#[cfg(test)]
+use super::OFFSCREEN;
 
 /// Another workspace's sessions take this long to come in (seconds).
 const ARRIVE: f32 = 0.16;
@@ -1243,17 +1240,6 @@ impl Gui {
     }
 }
 
-/// When a pane's output has to be on screen, the last frame having been drawn at `drawn_at`: None for at once (the
-/// session with the keyboard, or nothing drawn for a while), else [`AMBIENT`] after that frame ([`OFFSCREEN`] for a
-/// session not on screen).
-fn redraw_due(focused: bool, on_screen: bool, drawn_at: Instant, now: Instant) -> Option<Instant> {
-    if focused {
-        return None;
-    }
-    let at = drawn_at + if on_screen { AMBIENT } else { OFFSCREEN };
-    (at > now).then_some(at)
-}
-
 #[cfg(test)]
 mod redraw_tests {
     use super::*;
@@ -1362,9 +1348,12 @@ fn draw_all(
     app.strip = if strip_r.h > 0.0 { ratatui::layout::Rect { x: 0, y: 0, width: 1, height: 1 } } else { ratatui::layout::Rect::default() };
     app.drawn_tab = app.showing_tab();
     let cell = ui.text.mono_metrics().map(|m| (m.cell_w / ui.scale, m.cell_h / ui.scale)).unwrap_or((8.4, 18.0));
-    let handoffs: Vec<_> = app.svc.browser_handoffs().into_iter().filter(|h| {
-        !h.session.as_deref().and_then(|sid| app.term_id(sid)).is_some_and(|pane| on_screen.contains(&pane) && app.focus_view(pane))
-    }).collect();
+    let handoffs: Vec<_> = app.browser_handoffs.visible.iter().filter(|h| {
+        !h.session.as_deref().and_then(|sid| app.term_id(sid)).is_some_and(|pane| {
+            on_screen.contains(&pane) && app.focus_view(pane)
+                && app.panes[&pane].as_term_ref().is_some_and(|t| t.browser_handoff.as_ref() == Some(*h))
+        })
+    }).cloned().collect();
     let handoff_area = if !handoffs.is_empty() && body.h > 200.0 {
         let height = if body.w < 760.0 { 156.0 } else { 112.0 };
         let area = Rect::new(body.x, body.y, body.w, height);
@@ -1445,7 +1434,7 @@ fn draw_all(
         }
     }
     // sessions
-    if let Some(area) = handoff_area { browser::draw_handoffs(app, ui, area, &handoffs); }
+    if let Some(area) = handoff_area { browser::draw_handoffs(app.browser_handoffs.selected, ui, area, &handoffs); }
     let mut painted = chrome::Painted::default();
     if app.tabs.is_empty() && away {
         visit::body(app, ui, body);
@@ -1610,7 +1599,7 @@ impl ApplicationHandler<UserEvent> for Gui {
             script::step(self);
         }
         // the terminal UI ticks when its wait runs out; here redraws wake the loop first, so tick on the clock
-        let before = (self.app.toasts.items.last().map(|t| t.at), self.app.toasts.items.len(), self.app.saver.len(), self.app.panes.len());
+        let before = self.app.display_state();
         if self.last_tick.elapsed() >= Duration::from_secs(30) || self.app.pane_poll_wait().is_zero() {
             self.tick();
         }
@@ -1621,7 +1610,7 @@ impl ApplicationHandler<UserEvent> for Gui {
             self.dirty = true;
         }
         self.after_events();
-        self.dirty |= before != (self.app.toasts.items.last().map(|t| t.at), self.app.toasts.items.len(), self.app.saver.len(), self.app.panes.len());
+        self.dirty |= before != self.app.display_state();
         if self.app.quit {
             el.exit();
             return;

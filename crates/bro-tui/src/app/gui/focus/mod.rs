@@ -4020,6 +4020,7 @@ mod tests {
 
     #[test]
     fn a_browser_handoff_card_opens_and_returns_its_page_and_stays_inside_its_band() {
+        use crate::app::browser_handoff::HandoffAction;
         crate::testkit::isolate();
         let (tx, _rx) = std::sync::mpsc::channel();
         let svc = crate::services::Services::offline(crate::services::fallback_settings(), tx.clone());
@@ -4031,7 +4032,7 @@ mod tests {
             id: "h1".into(), tab_id: 42, title: "GitHub · Sign in".into(), reason: "Sign in with your passkey, then press Done.".into(),
             phase: "requested".into(), viewer_available: true, returning: false, session: Some("s".into()),
         };
-        for (width, phase) in [(300.0, "requested"), (720.0, "requested"), (720.0, "human")] {
+        for (width, phase) in [(240.0, "requested"), (300.0, "requested"), (720.0, "requested"), (720.0, "human")] {
             handoff.phase = phase.into();
             let mut scene = bro_gfx::Scene::new();
             let mut anim = super::super::kit::Anims::default();
@@ -4047,16 +4048,40 @@ mod tests {
             let band = Rect::new(0.0, 0.0, width, h);
             super::super::browser::draw_focus_card(&mut ui, c.small, c.body, &handoff, band);
             let buttons: Vec<_> = hits.iter().filter_map(|hit| match &hit.action {
-                Action::BrowserHandoff { tab_id: 42, id, finish } if id == "h1" => Some((*finish, hit.rect)),
+                Action::BrowserHandoff(action) => Some((action.clone(), hit.rect)),
                 _ => None,
             }).collect();
-            if phase == "human" {
-                assert!(buttons.is_empty(), "with the page in your hands its own Done hands it back");
-                continue;
+            let mut expected = vec![];
+            if phase == "requested" {
+                expected.extend([HandoffAction::Open(42, "h1".into()), HandoffAction::Return(42, "h1".into())]);
             }
-            assert_eq!(buttons.iter().map(|(finish, _)| *finish).collect::<Vec<_>>(), [false, true], "{width}: Open, then Return");
+            expected.push(HandoffAction::Dismiss(42, "h1".into()));
+            assert_eq!(buttons.iter().map(|(action, _)| action.clone()).collect::<Vec<_>>(), expected);
             for (_, r) in buttons {
                 assert!(r.h >= 28.0 && r.x >= band.x && r.right() <= band.right() && r.y >= band.y && r.bottom() <= band.bottom(), "{width}: {r:?} in {band:?}");
+            }
+        }
+        handoff.phase = "requested".into();
+        let other = bro_bridge::BrowserHandoff { tab_id: 43, id: "h2".into(), ..handoff.clone() };
+        for width in [320.0, 750.0, 760.0, 1200.0] {
+            let mut scene = bro_gfx::Scene::new();
+            let mut anim = super::super::kit::Anims::default();
+            let mut hits = vec![];
+            text.begin_frame();
+            let area = Rect::new(0.0, 0.0, width, if width < 760.0 { 156.0 } else { 112.0 });
+            let mut ui = Ui {
+                scene: &mut scene, text: &mut text, t: &tokens, theme: &theme, scale: 1.0,
+                pointer: None, pressing: false, hits: &mut hits, top_layer: 0, anim: &mut anim,
+                now: Instant::now(), time: 0.0, ticking: false, screen: area,
+            };
+            super::super::browser::draw_handoffs(1, &mut ui, area, &[handoff.clone(), other.clone()]);
+            let buttons: Vec<_> = hits.iter().filter(|hit| matches!(hit.action, Action::BrowserHandoff(_))).collect();
+            assert_eq!(buttons.len(), 4);
+            assert!(buttons.iter().any(|hit| matches!(&hit.action, Action::BrowserHandoff(HandoffAction::Dismiss(43, id)) if id == "h2")));
+            for (index, hit) in buttons.iter().enumerate() {
+                let r = hit.rect;
+                assert!(r.x >= area.x && r.right() <= area.right() && r.y >= area.y && r.bottom() <= area.bottom());
+                assert!(buttons[..index].iter().all(|b| b.rect.intersect(&r).is_empty()), "overlap at {width}");
             }
         }
     }

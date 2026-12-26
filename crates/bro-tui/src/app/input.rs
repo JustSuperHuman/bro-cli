@@ -169,11 +169,17 @@ impl App {
     }
 
     fn overlay_key(&mut self, k: KeyEvent) {
+        if matches!(&self.overlay, Overlay::Launcher(l) if l.project_picker.is_none())
+            && self.keymap.direct(&k) == Some(crate::keymap::Act::ShowTab(0))
+        {
+            self.open_session_list();
+            return;
+        }
         match &mut self.overlay {
             Overlay::None => {}
             Overlay::Launcher(l) => match l.key(k) {
                 Outcome::None => self.remember_launcher_permission(),
-                Outcome::Close => self.overlay = Overlay::None,
+                Outcome::Close => self.close_launcher(),
                 Outcome::Profiles => {
                     self.overlay = Overlay::None;
                     self.open_view("profiles");
@@ -276,6 +282,7 @@ impl App {
                 self.session_list_outcome(v.close_selected());
             }
             Some(Act::ToggleSidebar) => self.run_act(Act::ToggleSidebar),
+            Some(Act::NewSession) => self.session_list_outcome(crate::session_list::Outcome::New),
             Some(Act::TileAll) => self.session_list_outcome(crate::session_list::Outcome::Tiles),
             Some(act) => {
                 self.overlay = Overlay::None;

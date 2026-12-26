@@ -11,6 +11,8 @@ use std::sync::{Arc, OnceLock};
 pub(crate) struct Parser {
     vt: vt100::Parser<Cb>,
     live: Option<Arc<LiveScreen>>,
+    /// Includes cursor, style and hyperlink changes that leave the plain text untouched.
+    pub(super) revision: u64,
 }
 
 impl Parser {
@@ -18,15 +20,18 @@ impl Parser {
         Self {
             vt: vt100::Parser::new_with_callbacks(24, 80, scrollback, Cb::default()),
             live: None,
+            revision: 0,
         }
     }
 
     pub(crate) fn process(&mut self, bytes: &[u8]) {
+        self.revision = self.revision.wrapping_add(1);
         self.live = None;
         self.vt.process(bytes);
     }
 
     pub(super) fn set_size(&mut self, rows: u16, cols: u16) {
+        self.revision = self.revision.wrapping_add(1);
         self.live = None;
         self.vt.screen_mut().set_size(rows, cols);
     }

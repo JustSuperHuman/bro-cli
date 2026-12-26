@@ -218,6 +218,8 @@ pub struct Launcher {
     pub projects: Vec<PathBuf>,
     pub project_picker: Option<FolderPicker>,
     pub tab: SessionTab,
+    /// Keep the search, filter and selected row when opening New session from All sessions.
+    pub(crate) return_list: Option<Box<crate::session_list::SessionList>>,
     pub continue_picker: ContinuePicker,
     pub permission: Permission,
     pub browser: BrowserMode,
@@ -282,6 +284,7 @@ impl Launcher {
             projects: vec![],
             project_picker: None,
             tab: SessionTab::New,
+            return_list: None,
             continue_picker: ContinuePicker::new(vec![], None),
             permission,
             browser,

@@ -101,6 +101,17 @@ impl Status {
 }
 
 impl Tally {
+    pub(super) fn add(&mut self, info: &crate::sidebar::LiveInfo) {
+        self.total += 1;
+        if crate::sidebar::needs_you(info) {
+            self.blocked += 1;
+        } else if info.working() {
+            self.working += 1;
+        } else if info.done && !info.put_away {
+            self.done += 1;
+        }
+    }
+
     /// The statuses there are, with how many, in the order the project tabs show them.
     pub(super) fn statuses(&self) -> impl Iterator<Item = (Status, usize)> {
         [(Status::Working, self.working), (Status::NeedsYou, self.blocked), (Status::Done, self.done)].into_iter().filter(|(_, n)| *n > 0)
@@ -117,8 +128,19 @@ impl Tally {
     }
 }
 
+/// The same status for a session's row and its terminal frame.
+pub(super) fn session_status(info: &crate::sidebar::LiveInfo, t: &Theme, time: f64) -> Option<(&'static str, &'static str, ratatui::style::Color)> {
+    if info.put_away {
+        return Some(("○", "waiting", t.muted));
+    }
+    if crate::sidebar::needs_you(info) {
+        return Some(("●", "needs you", ui::ask_color(info.timer, t)));
+    }
+    status_look(if info.working() { Some(Activity::Working) } else { info.activity }, info.done, t, time)
+}
+
 impl App {
-    pub(super) fn draw_sidebar(&mut self, f: &mut Frame, area: Rect) {
+    pub(super) fn draw_sidebar(&mut self, f: &mut Frame, area: Rect, model: &super::sessions::SidebarModel) {
         let t = self.theme.clone();
         let time = self.start.elapsed().as_secs_f64();
         let focused = self.side_focus && !self.overlay.is_open();
@@ -141,20 +163,16 @@ impl App {
         // footer first (fixed height), rows get the rest
         let usage = self.usage_lines();
         let foot_h = footer_height(usage.len() as u16, self.usage_expanded, inner.height);
-        // the one-row session strip sits above the footer, with a blank line under it when there's room
-        let strip_h = if inner.height >= foot_h + 10 {
-            2
-        } else if inner.height >= foot_h + 6 {
-            1
-        } else {
-            0
-        };
-        let sessions = self.panes.values().filter(|p| p.is_terminal()).count();
+        // Keep Continue and the quick launches above usage. The two main destinations stay at the top.
+        let strip_h = u16::from(inner.height >= foot_h + 6);
+        let sessions = model.live.len();
         // the project tabs have All and the minimized switch: no tile row then
         let tile_h = u16::from(self.strip.height == 0 && sessions >= 2 && inner.height >= foot_h + strip_h + 10);
         let list = Rect { height: inner.height.saturating_sub(foot_h + strip_h + tile_h), ..inner };
+        let nav = Rect { height: list.height.min(2), ..list };
+        self.draw_session_nav(f, nav, sessions);
         if foot_h > 0 {
-            self.draw_footer(f, Rect { y: inner.bottom() - foot_h, height: foot_h, ..inner }, &usage, &t);
+            self.draw_footer(f, Rect { y: inner.bottom() - foot_h, height: foot_h, ..inner }, &usage, &t, model.tally);
         }
         if strip_h > 0 {
             self.draw_strip(f, Rect { y: list.bottom() + tile_h, height: strip_h, ..inner }, &t);
@@ -180,11 +198,11 @@ impl App {
             }
         }
 
-        let rows = self.rows();
+        let rows = &model.rows;
         self.side_sel = self.side_sel.min(rows.len().saturating_sub(1));
         let focus_pane = self.focused();
         let cur_key = self.current_project().map(|r| self.svc.project_for(&r).key);
-        let mut y = list.y;
+        let mut y = nav.bottom();
         if (self.side_filtering || !self.side.filter.is_empty()) && y < list.bottom() {
             let cursor = if self.side_filtering { "▏" } else { "" };
             ui::line(f, Rect { y, height: 1, ..list }, vec![Span::styled("/ ", ui::bold_accent(&t)), Span::styled(format!("{}{cursor}", self.side.filter), ui::bold())]);
@@ -213,7 +231,7 @@ impl App {
             if y + h > list.bottom() {
                 return;
             }
-            self.draw_side_row(f, Rect { y, height: h, ..list }, 0, &projects[0], focused, focus_pane, cur_key.as_deref(), &t, time);
+            self.draw_side_row(f, Rect { y, height: h, ..list }, 0, &projects[0], focused, focus_pane, cur_key.as_deref(), &t, time, model);
             y += h;
             if y < list.bottom() {
                 let gold = crate::theme::gold(&t);
@@ -225,6 +243,17 @@ impl App {
             let tasks = Rect { y, height: 1, ..list };
             ui::line_lr(f, tasks, vec![Span::styled(" Tasks · outcomes", ui::bold_accent(&t))], vec![Span::styled(format!(" {} ", self.keymap.primary(crate::keymap::Act::Tasks)), muted(&t))]);
             self.side_hits.push((tasks, SideHit::Tasks));
+            y += 1;
+        }
+        if model.tally.blocked > 0 && !self.side_filtering && self.side.filter.is_empty()
+            && list.bottom().saturating_sub(y) >= 7 && list.width >= 26
+        {
+            let row = Rect { y, height: 1, ..list };
+            let close = Rect { x: row.right() - 13, width: 13, ..row };
+            let style = if close.contains(self.hover) { ui::bold_accent(&t) } else { muted(&t) };
+            ui::line_lr(f, row, vec![Span::styled(format!(" Needs you {}", model.tally.blocked), fg(t.warning()).add_modifier(Modifier::BOLD))],
+                vec![Span::styled(" Dismiss all ", style)]);
+            self.side_hits.push((close, SideHit::DismissAll));
             y += 1;
         }
         let room = list.bottom().saturating_sub(y);
@@ -279,14 +308,14 @@ impl App {
                 break;
             }
             y += gap;
-            self.draw_side_row(f, Rect { y, height: h, ..list }, offset, row, focused, focus_pane, cur_key.as_deref(), &t, time);
+            self.draw_side_row(f, Rect { y, height: h, ..list }, offset, row, focused, focus_pane, cur_key.as_deref(), &t, time, model);
             y += h;
         }
     }
 
     /// One sidebar row at `r` (row `i`): its selection / current highlight, the row itself, and its click targets.
     #[allow(clippy::too_many_arguments)]
-    fn draw_side_row(&mut self, f: &mut Frame, r: Rect, i: usize, row: &Row, focused: bool, focus_pane: Option<crate::layout::PaneId>, cur_key: Option<&str>, t: &Theme, time: f64) {
+    fn draw_side_row(&mut self, f: &mut Frame, r: Rect, i: usize, row: &Row, focused: bool, focus_pane: Option<crate::layout::PaneId>, cur_key: Option<&str>, t: &Theme, time: f64, model: &super::sessions::SidebarModel) {
         let selected = focused && i == self.side_sel;
         let current = matches!(row, Row::Live { info, .. } if focus_pane == Some(info.pane) && !self.side_focus);
         if selected {
@@ -298,7 +327,7 @@ impl App {
             };
             f.buffer_mut().set_style(r, Style::default().bg(crate::theme::project_tint(color, t)));
         }
-        self.draw_row(f, r, row, selected, focus_pane, cur_key, t, time);
+        self.draw_row(f, r, row, selected, focus_pane, cur_key, t, time, model);
         if let Row::Project { root, live, .. } = row {
             self.side_hits.push((Rect { x: r.right().saturating_sub(1), width: 1, height: 1, ..r }, SideHit::CloseProject(root.clone(), *live)));
         }
@@ -307,6 +336,13 @@ impl App {
         {
             // the × cell wins over the row (hits are searched in order)
             self.side_hits.push((Rect { x: r.right().saturating_sub(1), width: 1, height: 1, ..r }, SideHit::Close(info.pane)));
+            // The request's × sits under its status mark, away from the session close button.
+            if crate::sidebar::needs_you(info) && info.note.is_some() && r.height > 1 {
+                let close = Rect::new(r.x + 2, r.y + 1, 3, 1);
+                let style = if close.contains(self.hover) { fg(t.warning()).add_modifier(Modifier::REVERSED) } else { fg(t.warning()) };
+                ui::line(f, close, vec![Span::styled(" × ", style)]);
+                self.side_hits.push((close, SideHit::Dismiss(info.pane)));
+            }
             // so does its team, which opens the team board
             if info.team.is_some() {
                 let top = r.y + 1 + u16::from(info.note.is_some());
@@ -322,23 +358,31 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_row(&self, f: &mut Frame, r: Rect, row: &Row, selected: bool, focus_pane: Option<crate::layout::PaneId>, cur_key: Option<&str>, t: &Theme, time: f64) {
+    fn draw_row(&self, f: &mut Frame, r: Rect, row: &Row, selected: bool, focus_pane: Option<crate::layout::PaneId>, cur_key: Option<&str>, t: &Theme, time: f64, model: &super::sessions::SidebarModel) {
         let w = r.width as usize;
         match row {
-            Row::Project { key, name, root, live, attention, last_age, .. } => {
+            Row::Project { key, name, root, live, last_age, .. } => {
                 // the current project (where new sessions start) gets a bar down both lines
                 let current = cur_key == Some(key.as_str());
                 let color = self.project_color(key);
                 // ▦ while the grid shows only this project
                 let mark = if matches!(&self.drawn_tab, Some(super::project_tabs::StripTab::Project(k)) if k == key) { "▦" } else { " " };
                 let mut right = vec![];
-                if *attention {
-                    right.push(Span::styled("● ", fg(t.danger)));
-                }
                 if *live > 0 {
-                    right.push(Span::styled(format!("{live} live "), fg(t.shine)));
+                    let tally = model.tallies.get(key).copied().unwrap_or_default();
+                    if tally.working > 0 {
+                        let (spin, _, _) = status_look(Some(Activity::Working), false, t, time).unwrap();
+                        right.push(Span::styled(format!("{spin} "), fg(t.accent)));
+                    }
+                    right.push(Span::styled(format!("{live} "), fg(t.shine)));
+                    if tally.blocked > 0 {
+                        right.push(Span::styled(format!("●{} ", tally.blocked), fg(t.warning())));
+                    }
+                    if tally.done > 0 {
+                        right.push(Span::styled(format!("✓{} ", tally.done), fg(t.good)));
+                    }
                 } else if let Some(age) = last_age {
-                    right.push(Span::styled(format!("{} ", crate::util::short_dur(*age)), muted(t)));
+                    right.push(Span::styled(format!("{} ", crate::util::short_dur(*age + model.history_at.elapsed().as_secs())), muted(t)));
                 }
                 let name_style = fg(color).add_modifier(Modifier::BOLD);
                 let bar = |c: bool| Span::styled(if c { "▍" } else { "▏" }, fg(color));
@@ -363,7 +407,7 @@ impl App {
             Row::Live { info, n } => {
                 let brand = ui::harness_color(info.harness, t);
                 let color = self.project_color(&info.project_key);
-                let (dot, dot_c) = match status_look(info.activity, info.done, t, time) {
+                let (dot, dot_c) = match session_status(info, t, time) {
                     Some((g, _, c)) => (g, c),
                     None => ("•", t.muted),
                 };
@@ -415,16 +459,18 @@ impl App {
                 if !secondary.is_empty() {
                     left.push(Span::styled(format!("  {secondary}"), muted(t)));
                 }
-                let right = vec![Span::styled(format!(" {}", crate::util::short_dur(info.age_secs)), muted(t)), Span::styled(" ×", if selected { fg(t.danger) } else { fg(t.frame) })];
+                let age = self.panes.get(&info.pane).and_then(|p| p.as_term_ref()).map_or(0, |t| t.meta.started.elapsed().as_secs());
+                let right = vec![Span::styled(format!(" {}", crate::util::short_dur(age)), muted(t)), Span::styled(" ×", if selected { fg(t.danger) } else { fg(t.frame) })];
                 ui::line_lr(f, Rect { height: 1, ..r }, left, right);
                 // why it waits / what it did, under the name
                 if let Some(note) = info.note.as_deref().filter(|_| r.height > 1) {
                     // under the name, past the badge when there is one
                     let indent = if badged { 9 } else { 7 };
-                    let style = if note.starts_with('⏸') && !info.put_away { fg(crate::theme::mix(t.danger, t.muted, 0.45)) } else { muted(t) };
+                    let style = if crate::sidebar::needs_you(info) { fg(dot_c) } else { muted(t) };
                     // on the clock, the time it has left leads
                     let note = match info.timer.filter(|_| crate::sidebar::needs_you(info)) {
                         Some(timer) => format!("⏸ {} · {}", timer.clock(crate::util::now_ms()), note.trim_start_matches('⏸').trim()),
+                        None if info.put_away => "Waiting".into(),
                         None => note.to_string(),
                     };
                     let text = ui::fit(&note, w.saturating_sub(indent + 1));
@@ -440,8 +486,56 @@ impl App {
         }
     }
 
-    /// One quiet row: "+ New" and "↻ Continue" on the left, one-click claude / codex / terminal icons on the
-    /// right. Everything tints on hover; a hovered icon names itself in the gap between.
+    /// Two fixed rows in the sidebar, or one horizontal row when the sidebar is hidden.
+    pub(super) fn draw_session_nav(&mut self, f: &mut Frame, area: Rect, sessions: usize) {
+        use crate::keymap::Act;
+        use super::project_tabs::StripTab;
+        if area.is_empty() { return; }
+        let t = &self.theme;
+        let horizontal = area.height == 1;
+        let row = Rect { height: 1, ..area };
+        let new = Rect { width: if horizontal { (area.width / 2).min(26) } else { area.width }, ..row };
+        let all = if horizontal {
+            Rect { x: new.right() + 1, width: area.width.saturating_sub(new.width + 1).min(40), ..row }
+        } else {
+            Rect { y: area.y + 1, ..row }
+        };
+        let toggle = self.stacked() && self.stack.len() > 1 && !self.overlay.is_open() && !self.stack_zoom;
+        let mut button = |r: Rect, label: &str, action: Act, hit: SideHit, active: bool| {
+            let hot = r.contains(self.hover);
+            let mut style = if active {
+                ui::band_style(t.accent, true, t)
+            } else if hot {
+                ui::bold_accent(t).bg(current_tint(t))
+            } else {
+                fg(t.fg)
+            };
+            if hot { style = style.add_modifier(Modifier::UNDERLINED); }
+            let key = self.keymap.primary(action);
+            let shortcut = if ui::width(label) + ui::width(&key) + 2 <= r.width as usize {
+                vec![Span::styled(format!("{key} "), if active { style } else { muted(t) })]
+            } else { vec![] };
+            f.buffer_mut().set_style(r, style);
+            ui::line_lr(f, r, vec![Span::styled(label.to_owned(), style.add_modifier(Modifier::BOLD))], shortcut);
+            self.side_hits.push((r, hit));
+        };
+        let listing = self.overlay.visible_session_list().is_some();
+        button(new, if new.width >= 14 { " + New session" } else { "+ New session" },
+            Act::NewSession, SideHit::Launcher, !listing);
+        let switch = if self.full_width { " Grid " } else if all.width < 24 { " Full " } else { " Full width " };
+        let w = if toggle && all.width >= 12 + ui::width(switch) as u16 { ui::width(switch) as u16 } else { 0 };
+        let all = Rect { width: all.width - w, ..all };
+        let label = if all.width >= 18 { format!(" All sessions  {sessions}") } else { "All sessions".to_owned() };
+        button(all, &label, Act::ShowTab(0), SideHit::Scope(StripTab::All), listing);
+        if w > 0 {
+            let r = Rect { x: all.right(), width: w, ..all };
+            let style = if r.contains(self.hover) { ui::band_style(t.accent, true, t) } else { ui::bold_accent(t) };
+            ui::line(f, r, vec![Span::styled(switch, style)]);
+            self.side_hits.push((r, SideHit::SessionLayout));
+        }
+    }
+
+    /// Continue an earlier session or start a particular agent or terminal directly.
     fn draw_strip(&mut self, f: &mut Frame, r: Rect, t: &Theme) {
         use bro_core::Harness;
         const ICON: u16 = 3;
@@ -449,30 +543,15 @@ impl App {
         let hover_bg = current_tint(t);
         let agents: [(Option<Harness>, &str); 3] = [(Some(Harness::Claude), "Claude"), (Some(Harness::Codex), "Codex"), (None, "Terminal")];
         let icons_w = ICON * agents.len() as u16;
-        // narrow sidebars drop the icons first, then Continue's word
-        let continue_text = if row.width >= 15 { "↻ Continue" } else { "↻" };
-        let left_w = ui::width("+ New") as u16 + 2 + ui::width(continue_text) as u16;
-        let show_icons = row.width >= left_w + 2 + icons_w;
-
-        let mut x = row.x;
-        for (text, hit, base) in [("+ New", SideHit::Launcher, ui::bold_accent(t)), (continue_text, SideHit::Continue, ui::bold())] {
-            let w = (ui::width(text) as u16 + 1).min(row.right().saturating_sub(x));
-            if w == 0 {
-                break;
-            }
-            let b = Rect { x, width: w, ..row };
-            let hot = b.contains(self.hover);
-            if hot {
-                f.buffer_mut().set_style(b, Style::default().bg(hover_bg));
-            }
-            ui::line(f, b, vec![Span::styled(text, if hot { ui::bold_accent(t) } else { base })]);
-            self.side_hits.push((b, hit));
-            x += w + 1;
+        let x = row.x;
+        if !self.is_away() {
+            let b = Rect { width: 12.min(row.width), ..row };
+            let active = matches!(&self.overlay, super::Overlay::Launcher(l) if l.tab == crate::launcher::SessionTab::Continue);
+            let style = if active || b.contains(self.hover) { ui::bold_accent(t).bg(hover_bg) } else { ui::bold() };
+            ui::line(f, b, vec![Span::styled(" ↻ Continue", style)]);
+            self.side_hits.push((b, SideHit::Continue));
         }
-        if !show_icons {
-            return;
-        }
-
+        if row.width < 12 + icons_w { return; }
         let mut ix = row.right() - icons_w;
         let mut hovered = None;
         for (h, label) in agents {
@@ -490,25 +569,10 @@ impl App {
         if let Some(label) = hovered {
             let w = ui::width(label) as u16;
             let end = row.right() - icons_w;
-            if end > x + w {
+            if end > x + 11 + w {
                 ui::line(f, Rect { x: end - w - 1, width: w, ..row }, vec![Span::styled(label, muted(t))]);
             }
         }
-    }
-
-    /// Every running session, added up by the status its row shows (the session counter).
-    pub(super) fn session_tally(&self) -> Tally {
-        let mut n = Tally::default();
-        for (id, p) in self.panes.iter().filter(|(_, p)| p.is_terminal()) {
-            n.total += 1;
-            match p.activity() {
-                Some(Activity::Working) => n.working += 1,
-                Some(Activity::Blocked) if !self.put_away(*id) => n.blocked += 1,
-                Some(Activity::Idle) if self.done.contains(id) => n.done += 1,
-                _ => {}
-            }
-        }
-        n
     }
 
     /// The usage block's lines: the Claude and Codex totals (v1's Usage box), or one line per profile.
@@ -618,7 +682,7 @@ impl App {
         signed_in.iter().map(|p| login(p)).chain(others).collect()
     }
 
-    fn draw_footer(&mut self, f: &mut Frame, area: Rect, usage: &[UsageLine], t: &Theme) {
+    fn draw_footer(&mut self, f: &mut Frame, area: Rect, usage: &[UsageLine], t: &Theme, tally: Tally) {
         let mut y = area.y;
         let row = |y: u16| Rect { y, height: 1, ..area };
         let now = crate::util::now_secs();
@@ -725,7 +789,7 @@ impl App {
         let sr = row(area.bottom() - 3);
         let mut sessions = vec![label("term", "sessions"), Span::raw("  ")];
         let room = (sr.width as usize).saturating_sub(spans_width(&sessions));
-        sessions.extend(session_spans(self.session_tally(), room, t, self.start.elapsed().as_secs_f64()));
+        sessions.extend(session_spans(tally, room, t, self.start.elapsed().as_secs_f64()));
         ui::line(f, sr, sessions);
         let st = self.svc.state();
         let pr = row(area.bottom() - 2);
@@ -781,7 +845,7 @@ fn session_spans(n: Tally, room: usize, t: &Theme, time: f64) -> Vec<Span<'stati
     }
     let look = |s: Status| match s {
         Status::Working => (["◐", "◓", "◑", "◒"][(time * 6.0) as usize % 4], t.accent),
-        Status::NeedsYou => ("●", t.danger),
+        Status::NeedsYou => ("●", t.warning()),
         Status::Done => ("✓", t.good),
     };
     let count = |running: bool| {

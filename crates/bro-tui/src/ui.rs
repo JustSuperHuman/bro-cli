@@ -373,6 +373,14 @@ pub fn centered(screen: Rect, w: u16, h: u16) -> Rect {
 pub fn muted(t: &Theme) -> Style {
     Style::default().fg(t.muted)
 }
+
+pub fn ask_color(timer: Option<bro_bridge::QuestionTimer>, t: &Theme) -> Color {
+    match timer {
+        Some(timer) if timer.paused() => t.muted,
+        Some(timer) if timer.left_ms(crate::util::now_ms()) <= 5_000 => t.danger,
+        _ => t.warning(),
+    }
+}
 pub fn accent(t: &Theme) -> Style {
     Style::default().fg(t.accent)
 }

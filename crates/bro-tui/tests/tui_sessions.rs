@@ -233,6 +233,30 @@ fn a_shell_outlives_the_terminal_ui_and_comes_back_in_the_next_one() {
 
 #[test]
 #[ignore = "runs the real bro in a pseudo-terminal"]
+fn new_session_and_all_sessions_share_navigation_in_the_terminal() {
+    let home = Home::new();
+    let tui = Tui::launch(&home);
+    tui.wait_for("session navigation", |s| s.contains("New session") && s.contains("All sessions"));
+    tui.keys(b"\x1bt");
+    tui.wait_for("a shell in the workspace", |s| prompt(s) && s.contains("shell"));
+    tui.keys(b"\x1b0");
+    tui.wait_for("the list", |s| s.contains("type to search") && s.contains("Open session"));
+    tui.keys(b"shell");
+    tui.wait_for("filtered sessions", |s| s.contains("shell") && s.contains("Open session") && !s.contains("type to search"));
+    tui.keys(b"\x1bn");
+    tui.wait_for("the launcher", |s| s.contains("Harness") && s.contains("Providers"));
+    tui.keys(b"\x1b0");
+    tui.wait_for("the same search", |s| s.contains("Open session") && !s.contains("type to search"));
+    tui.keys(b"\r");
+    tui.wait_for("the original shell", |s| prompt(s) && s.contains("← All") && !s.contains("Open session"));
+    tui.keys(b"echo session-navigation-ok\r");
+    tui.wait_for("shell input", |s| s.contains("session-navigation-ok"));
+    assert_eq!(home.running(), 1);
+    tui.quit();
+}
+
+#[test]
+#[ignore = "runs the real bro in a pseudo-terminal"]
 fn a_second_window_watches_and_types_into_the_same_session() {
     let home = Home::new();
     let tui = Tui::launch(&home);

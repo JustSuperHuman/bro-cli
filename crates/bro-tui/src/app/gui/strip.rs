@@ -133,12 +133,12 @@ fn rows_allowed(window_h: f32) -> usize {
 
 /// What each tab says, in the order of [`App::strip_items`]: All counts the sessions its grid shows (minimized ones
 /// aside, as the terminal UI's).
-fn entries(app: &App) -> Vec<StripEntry> {
-    let tabs = app.session_tabs();
+fn entries(app: &App, model: &crate::app::sessions::SidebarModel) -> Vec<StripEntry> {
+    let tabs = app.session_tabs_for(model);
     let mixed = matches!(app.scope, StripTab::All | StripTab::Orchestrator);
     let mut v = Vec::with_capacity(tabs.len() + 1);
     if app.strip_items(&tabs).first() == Some(&SessionTab::Grid) {
-        let count = app.tile_ids(app.scope.tile_key()).len();
+        let count = tabs.iter().filter(|s| app.show_minimized || !s.minimized).count();
         v.push(StripEntry { tab: SessionTab::Grid, label: "All".into(), pane: None, project: None, count: Some(count), working: false, asks: false, done: false, minimized: false });
     }
     v.extend(tabs.into_iter().map(|s| StripEntry {
@@ -181,8 +181,9 @@ struct Plan {
 /// changes.
 fn plan(app: &mut App, ui: &mut Ui, r: Rect, max_rows: usize) -> Plan {
     let t = ui.t;
-    let entries = entries(app);
-    let stack = app.svc.settings().tab_overflow == TabOverflow::Stack;
+    let model = app.sidebar_model_at(Some(ui.now));
+    let entries = entries(app, &model);
+    let stack = app.svc.state().settings.tab_overflow == TabOverflow::Stack;
     // tabs glide to their places (a resize, a mode change or another scope snaps them instead)
     let snap = flow_begin("strip", ui.now, key_of((r.right().round() as i32, stack, &app.scope, super::layout::resizing())));
     let tab_key = |tab: &SessionTab| key_of(format!("{tab:?}"));
@@ -211,7 +212,7 @@ fn plan(app: &mut App, ui: &mut Ui, r: Rect, max_rows: usize) -> Plan {
         br
     });
     // what the tabs list, first: the project's icon and name (the orchestrators' mark), then a rule
-    let head = app.scope_heading().map(|(name, project)| {
+    let head = app.scope_heading_for(&model).map(|(name, project)| {
         let w = 8.0 + HEAD_ICON + 8.0 + ui.measure(&name, Style::new(size::BODY, weight::SEMIBOLD, t.text)).min(HEAD_NAME) + 12.0;
         let hr = Rect::new(x, top, w, ROW);
         x += w + HEAD_GAP;

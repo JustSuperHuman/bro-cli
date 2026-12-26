@@ -250,6 +250,27 @@ struct Saved {
     agent_session: Option<String>,
 }
 
+/// The last terminal image, before selection, hover, boot animation and other overlays.
+struct CachedFrame {
+    cells: ratatui::buffer::Buffer,
+    cursor: Option<(u16, u16)>,
+    blank_start: bool,
+    expires: Option<Instant>,
+    key: Viewport,
+}
+
+#[derive(PartialEq)]
+struct Viewport {
+    screen: u64,
+    files: u64,
+    scroll: usize,
+    base: (u16, u16),
+    fg: Color,
+    bg: Color,
+    ansi: Option<[Color; 16]>,
+    light: bool,
+}
+
 /// The terminal pane.
 pub struct Term {
     pub meta: Meta,
@@ -262,9 +283,8 @@ pub struct Term {
     far: Option<super::far::Far>,
     parser: Arc<Mutex<Parser>>,
     program_state: Arc<Mutex<ProgramState>>,
-    /// The last painted viewport, used while the output worker owns the parser.
-    frame_cache: Option<ratatui::buffer::Buffer>,
-    cached_cursor: Option<(u16, u16)>,
+    /// Reused on quiet frames and while the output worker owns the parser.
+    frame_cache: Option<CachedFrame>,
     writer: Arc<Mutex<Option<super::writer::Writer>>>,
     exited: Arc<AtomicBool>,
     /// Cancels background work tied to this pane, including an in-progress recap.
@@ -413,7 +433,6 @@ impl Term {
             parser: Arc::new(Mutex::new(parser)),
             program_state: Arc::new(Mutex::new(program_state)),
             frame_cache: None,
-            cached_cursor: None,
             writer: Arc::new(Mutex::new(None)),
             exited: Arc::new(AtomicBool::new(false)),
             closed: Arc::new(AtomicBool::new(false)),
@@ -1632,6 +1651,28 @@ impl Term {
         }
     }
 
+    fn paint_cached(&self, f: &mut Frame, area: Rect, cx: &Cx) {
+        let Some(cache) = &self.frame_cache else { return };
+        let buf = f.buffer_mut();
+        let width = usize::from(area.width.min(cache.cells.area.width));
+        for row in 0..area.height.min(cache.cells.area.height) {
+            let to = buf.index_of(area.x, area.y + row);
+            let from = usize::from(row) * usize::from(cache.cells.area.width);
+            buf.content[to..to + width].clone_from_slice(&cache.cells.content[from..from + width]);
+        }
+        if cx.focused && self.scroll == 0
+            && let Some((row, col)) = cache.cursor.filter(|(r, c)| *r < area.height && *c < area.width)
+        {
+            f.set_cursor_position(Position { x: area.x + col, y: area.y + row });
+        }
+        if cache.blank_start && self.scroll == 0 {
+            let age = self.meta.started.elapsed();
+            if age > Duration::from_millis(300) && age < BOOTING {
+                self.render_booting(f, area, cx.theme, age);
+            }
+        }
+    }
+
     /// The program is running (spawned and not yet reaped).
     pub fn started(&self) -> bool {
         self.live.is_some() || self.scene.as_ref().is_some_and(|s| s.drawn.is_some())
@@ -2052,9 +2093,9 @@ fn prompt_question(tail_newest_first: &[&String]) -> Option<String> {
 /// Status glyph + word + colour for an activity.
 pub fn status_look(a: Option<Activity>, done: bool, t: &Theme, time: f64) -> Option<(&'static str, &'static str, Color)> {
     Some(match a? {
-        Activity::Blocked => ("●", "needs you", t.danger),
+        Activity::Blocked => ("●", "needs you", t.warning()),
         Activity::Working => (["◐", "◓", "◑", "◒"][(time * 6.0) as usize % 4], "working", t.accent),
-        Activity::Idle if done => ("●", "done", t.good),
+        Activity::Idle if done => ("✓", "done", t.good),
         Activity::Idle => ("○", "idle", t.muted),
     })
 }
@@ -2104,9 +2145,7 @@ impl Pane for Term {
             };
             right.push(Span::styled(format!(" {text} "), Style::default().fg(c)));
         }
-        if let Some((g, word, c)) = status_look(self.activity(), false, t, time) {
-            right.push(Span::styled(format!(" {g} {word} "), Style::default().fg(c).add_modifier(Modifier::BOLD)));
-        }
+        // The workspace adds the same status it showed on this session's tab and sidebar row.
         (Line::from(spans), (!right.is_empty()).then(|| Line::from(right)))
     }
     fn is_terminal(&self) -> bool {
@@ -2217,13 +2256,13 @@ impl Pane for Term {
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, cx: &mut Cx) {
-        if area.width == 0 || area.height == 0 {
+        if area.is_empty() || self.queued.is_some() {
+            // Link targets and the underlined cells must be invalidated together.
             self.links.clear();
-            return;
-        }
-        if let Some(q) = self.queued {
-            self.links.clear();
-            self.render_queued(q, f, area, cx.theme);
+            self.frame_cache = None;
+            if !area.is_empty() && let Some(q) = self.queued {
+                self.render_queued(q, f, area, cx.theme);
+            }
             return;
         }
         self.ensure_started(area.height, area.width, cx.waker());
@@ -2242,21 +2281,23 @@ impl Pane for Term {
         // the content: right after growing, the rows below it are still blank until the program
         // redraws). Scrolling up first reveals the screen rows above, then the scrollback.
         let Some(mut p) = self.parser.try_lock() else {
-            if let Some(cache) = &self.frame_cache {
-                let buf = f.buffer_mut();
-                for row in 0..area.height.min(cache.area.height) {
-                    for col in 0..area.width.min(cache.area.width) {
-                        buf[(area.x + col, area.y + row)] = cache[(col, row)].clone();
-                    }
-                }
-                if cx.focused && self.scroll == 0
-                    && let Some((row, col)) = self.cached_cursor.filter(|(r, c)| *r < area.height && *c < area.width)
-                {
-                    f.set_cursor_position(Position { x: area.x + col, y: area.y + row });
-                }
-            }
+            self.paint_cached(f, area, cx);
             return;
         };
+        let local = Rect { x: 0, y: 0, ..area };
+        let mut files = self.files.lookup();
+        let mut key = Viewport {
+            screen: p.revision, files: files.revision(), scroll: self.scroll, base: self.base,
+            fg: cx.theme.fg, bg: cx.theme.bg, ansi: cx.theme.ansi, light: cx.theme.is_light(),
+        };
+        if self.frame_cache.as_ref().is_some_and(|cache| {
+            cache.cells.area == local && cache.key == key && cache.expires.is_none_or(|at| Instant::now() < at)
+        }) {
+            drop(files);
+            drop(p);
+            self.paint_cached(f, area, cx);
+            return;
+        }
         let hidden = if self.size.0 > self.base.0 && self.size.0 > area.height {
             p.set_scrollback(0);
             let s = p.screen();
@@ -2272,16 +2313,25 @@ impl Pane for Term {
             self.scroll = hidden + p.screen().scrollback(); // clamped to what exists
         }
         self.view_top = (hidden - self.scroll.min(hidden)) as u16;
+        key.scroll = self.scroll;
         let top = self.view_top;
         let screen = p.screen();
-        let mut files = self.files.lookup();
         self.links = super::links::detect_with(screen, &mut |m| files.get(m));
+        let expires = files.expires;
         files.finish(Some(cx.waker()));
-        let buf = f.buffer_mut();
+        let mut cells = self.frame_cache.take().filter(|cache| cache.cells.area == local)
+            .map_or_else(|| ratatui::buffer::Buffer::empty(local), |cache| cache.cells);
+        let mut blank = ratatui::buffer::Cell::default();
+        if cx.theme.painted() {
+            blank.set_fg(cx.theme.fg).set_bg(cx.theme.bg);
+        }
+        let empty = vt100::Cell::default();
         for row in 0..area.height {
             for col in 0..area.width {
+                let bc = &mut cells[(col, row)];
+                bc.clone_from(&blank);
                 let Some(cell) = screen.cell(top + row, col) else { continue };
-                if cell.is_wide_continuation() {
+                if cell.is_wide_continuation() || *cell == empty {
                     continue;
                 }
                 let mut m = Modifier::empty();
@@ -2294,7 +2344,7 @@ impl Pane for Term {
                 if cell.italic() {
                     m |= Modifier::ITALIC;
                 }
-                if cell.underline() || self.links.contains_key(&(top + row, col)) {
+                if cell.underline() || !self.links.is_empty() && self.links.contains_key(&(top + row, col)) {
                     m |= Modifier::UNDERLINED;
                 }
                 if cell.inverse() {
@@ -2302,40 +2352,20 @@ impl Pane for Term {
                 }
                 let style = Style::default().fg(themed(cell.fgcolor(), true, cx.theme)).bg(themed(cell.bgcolor(), false, cx.theme)).add_modifier(m);
                 let s = cell.contents();
-                if let Some(bc) = buf.cell_mut(Position { x: area.x + col, y: area.y + row }) {
-                    bc.set_symbol(if s.is_empty() { " " } else { s });
-                    bc.set_style(style);
+                if !s.is_empty() {
+                    bc.set_symbol(s);
                 }
+                bc.set_style(style);
             }
         }
         // nothing on screen moments after it started: it's still on its way up
-        let age = self.meta.started.elapsed();
-        let booting = self.live.is_some() && self.scroll == 0 && age < BOOTING && age > Duration::from_millis(300) && screen.contents().trim().is_empty();
-        self.cached_cursor = None;
-        if !screen.hide_cursor() && self.scroll == 0 && self.live.is_some() {
-            let (r, c) = screen.cursor_position();
-            if r >= top && r - top < area.height && c < area.width {
-                self.cached_cursor = Some((r - top, c));
-                if cx.focused {
-                    f.set_cursor_position(Position { x: area.x + c, y: area.y + r - top });
-                }
-            }
-        }
+        let blank_start = self.live.is_some() && self.scroll == 0 && self.meta.started.elapsed() < BOOTING && screen.contents().trim().is_empty();
+        let (r, c) = screen.cursor_position();
+        let cursor = (!screen.hide_cursor() && self.scroll == 0 && self.live.is_some() && r >= top && r - top < area.height && c < area.width)
+            .then(|| (r - top, c));
         drop(p);
-        if booting {
-            self.render_booting(f, area, cx.theme, age);
-        }
-        let local = Rect { x: 0, y: 0, ..area };
-        if self.frame_cache.as_ref().is_none_or(|cache| cache.area != local) {
-            self.frame_cache = Some(ratatui::buffer::Buffer::empty(local));
-        }
-        let cache = self.frame_cache.as_mut().unwrap();
-        let buf = f.buffer_mut();
-        for row in 0..area.height {
-            for col in 0..area.width {
-                cache[(col, row)] = buf[(area.x + col, area.y + row)].clone();
-            }
-        }
+        self.frame_cache = Some(CachedFrame { cells, cursor, blank_start, expires, key });
+        self.paint_cached(f, area, cx);
     }
 
     fn link_at(&self, row: u16, col: u16) -> Option<String> {

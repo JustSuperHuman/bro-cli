@@ -66,12 +66,25 @@ pub(super) struct SidebarCache {
 
 pub(crate) struct SidebarModel {
     pub live: Vec<LiveInfo>,
-    open: Vec<sidebar::OpenInfo>,
+    pub(super) open: Vec<sidebar::OpenInfo>,
+    positions: std::collections::HashMap<PaneId, usize>,
+    pub(super) tally: super::side_view::Tally,
+    pub(super) tallies: std::collections::HashMap<String, super::side_view::Tally>,
     state: sidebar::SideState,
     pub rows: Vec<Row>,
     pub order: Vec<PaneId>,
     pub history_at: Instant,
     pub recent: (Vec<sidebar::OpenInfo>, sidebar::Recent),
+}
+
+impl SidebarModel {
+    pub(super) fn info(&self, id: PaneId) -> Option<&LiveInfo> {
+        self.positions.get(&id).map(|&i| &self.live[i])
+    }
+
+    pub(super) fn ordered(&self) -> impl Iterator<Item = &LiveInfo> {
+        self.order.iter().map(|id| &self.live[self.positions[id]])
+    }
 }
 
 impl App {
@@ -367,11 +380,11 @@ impl App {
         Some(self.open(Box::new(term), Place::Tab))
     }
 
-    /// Sign in to Gemini with a Google account (`bro gemini login` in a tab: it opens the browser and waits).
+    /// Connect a Google AI plan: the profiles page takes it from here (over SSH, with no browser to open,
+    /// `bro gemini login` in a tab shows its link).
     pub(crate) fn sign_in_gemini(&mut self) -> Option<PaneId> {
-        if self.svc.is_demo() {
-            self.toast(Kind::Info, "the demo doesn't sign in to anything");
-            return None;
+        if !crate::over_ssh() || self.svc.is_demo() {
+            return Some(self.open(Box::new(crate::views::profiles::ProfilesView::google()), Place::Tab));
         }
         let cwd = self.focused_cwd().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
         let term = crate::views::quick_install::bro_term(&self.svc, cwd, "sign in · gemini", &["gemini", "login", "--wait"]);
@@ -917,8 +930,16 @@ impl App {
         {
             return model.clone();
         }
+        let mut tally = super::side_view::Tally::default();
+        let mut tallies = std::collections::HashMap::<_, super::side_view::Tally>::new();
+        for info in &live {
+            tally.add(info);
+            tallies.entry(info.project_key.clone()).or_default().add(info);
+        }
         let model = std::sync::Arc::new(SidebarModel {
+            tally, tallies,
             history_at: cache.history_at.expect("initialized with history"),
+            positions: live.iter().enumerate().map(|(i, info)| (info.pane, i)).collect(),
             rows: sidebar::build(&live, &cache.history, &open, &self.side),
             order: sidebar::live_order(&live, &[], &open),
             recent: sidebar::recent(&live, &cache.history, &open, &self.side),

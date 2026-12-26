@@ -39,12 +39,12 @@ const SETTINGS_H: u16 = 4;
 
 fn draw_inner(f: &mut Frame, r: Rect, l: &mut Launcher, t: &Theme, _time: f64, hits: &mut Vec<(Rect, Hit)>) {
     ui::clear(f, r, t);
-    let heading = match l.tab {
+    let page_title = match l.tab {
         SessionTab::Continue => "Continue a session",
         SessionTab::Slop => "Create Slop",
         SessionTab::New => "New session",
     };
-    let title = Line::from(vec![Span::raw(" "), Span::styled(heading, ui::bold_accent(t)), Span::raw(" ")]);
+    let title = Line::from(vec![Span::raw(" "), Span::styled(page_title, ui::bold_accent(t)), Span::raw(" ")]);
     let inner = ui::frame_ex(f, r, title, None, None, true, t);
     // the corner: profiles, and a close button (esc does the same)
     let close = Rect { x: r.right().saturating_sub(5), y: r.y, width: 3, height: 1 };
@@ -63,7 +63,11 @@ fn draw_inner(f: &mut Frame, r: Rect, l: &mut Launcher, t: &Theme, _time: f64, h
 
     // the New / Continue switch, and the project the session starts in
     let switch_end = draw_mode_switch(f, row(y), l, t, hits);
-    let chip = Rect { x: switch_end + 2, width: inner.right().saturating_sub(switch_end + 2), ..row(y) };
+    // In narrow windows the project gets a separate line so its picker stays reachable.
+    let stacked = inner.right().saturating_sub(switch_end) < if l.orchestrator { 62 } else { 36 };
+    let chip = if stacked { row(y + 1) } else {
+        Rect { x: switch_end + 2, width: inner.right().saturating_sub(switch_end + 2), ..row(y) }
+    };
     draw_project_chip(f, chip, l, t, hits);
     y += 2;
     if l.tab == SessionTab::Continue {
@@ -82,7 +86,10 @@ fn draw_inner(f: &mut Frame, r: Rect, l: &mut Launcher, t: &Theme, _time: f64, h
         return;
     }
 
-    // the agents, and on the orchestrator tab the harness it runs on
+    if inner.height >= 15 {
+        if stacked { y += 1; }
+        heading(f, row(y - 1), "Harness", t);
+    }
     draw_agents(f, row(y), l, t, hits);
     y += 1;
     if l.orchestrator {
@@ -91,10 +98,15 @@ fn draw_inner(f: &mut Frame, r: Rect, l: &mut Launcher, t: &Theme, _time: f64, h
     }
     if !l.installed(l.harness) {
         let text = format!("{} isn't installed yet · enter or click here to install it", l.harness.label());
-        hits.push((Rect { width: ui::width(&text) as u16 + 2, ..row(y) }, Hit::Install));
+        hits.push((Rect { width: (ui::width(&text) as u16 + 2).min(inner.width), ..row(y) }, Hit::Install));
         ui::line(f, row(y), vec![Span::styled("↓ ", fg(t.danger)), Span::styled(text, fg(t.danger))]);
     }
-    y += 2;
+    if inner.height >= 15 {
+        heading(f, row(y + 1), "Providers", t);
+        y += 2;
+    } else {
+        y += 1;
+    }
 
     // the list, and the launch panel beside it (or the switches under it when there's no room)
     let hints_y = inner.bottom().saturating_sub(1);
@@ -132,7 +144,7 @@ fn draw_inner(f: &mut Frame, r: Rect, l: &mut Launcher, t: &Theme, _time: f64, h
             hints.push(("tab", "list ⇄ models"));
         }
         hints.push(("alt+p", "project"));
-        hints.push(("esc", if l.focus == Focus::List { "close" } else { "back" }));
+        hints.push(("esc", if l.focus == Focus::List && l.return_list.is_none() { "close" } else { "back" }));
         ui::line(f, row(hints_y), ui::hints(&hints, t));
         hits.push((Rect { x: inner.x, y: hints_y, width: 3 + ui::width(enter) as u16, height: 1 }, Hit::Launch));
     }
@@ -197,15 +209,17 @@ fn draw_project_chip(f: &mut Frame, mut r: Rect, l: &Launcher, t: &Theme, hits: 
     let name = if l.orchestrator && l.no_project { "Choose project".into() } else { l.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| l.dir.to_string_lossy().into_owned()) };
     let ground = tint(t.shine, t);
     let icon = format!(" {} ", ui::icon("folder"));
-    let action = "  change alt+p ";
-    let fixed = ui::width(&icon) + ui::width(&name) + ui::width(action) + 1;
+    let action = if r.width >= 28 { "  change " } else { " " };
+    let fixed = ui::width(&icon) + ui::width(action) + 6;
+    let name = ui::fit(&name, (r.width as usize).saturating_sub(fixed));
+    let fixed = fixed + ui::width(&name);
     let room = (r.width as usize).saturating_sub(fixed + 2);
     let path = if room >= 20 { crate::util::short_path(&l.dir, room.min(48)) } else { String::new() };
     let mut spans = vec![Span::styled(icon, fg(t.shine).bg(ground)), Span::styled(name, fg(t.fg).bg(ground).add_modifier(Modifier::BOLD))];
     if !path.is_empty() {
         spans.push(Span::styled(format!("  {path}"), fg(t.muted).bg(ground)));
     }
-    spans.push(Span::styled("  change ", fg(t.muted).bg(ground)));
+    spans.push(Span::styled(action, fg(t.muted).bg(ground)));
     spans.push(Span::styled("alt+p ", key_style(t).bg(ground)));
     let w = spans.iter().map(|s| ui::width(&s.content) as u16).sum::<u16>().min(r.width);
     let at = Rect { x: r.right() - w, width: w, ..r };
@@ -216,10 +230,18 @@ fn draw_project_chip(f: &mut Frame, mut r: Rect, l: &Launcher, t: &Theme, hits: 
 /// The agents as chips: the chosen one filled in its brand color, the rest tinted, uninstalled ones dim.
 fn draw_agents(f: &mut Frame, r: Rect, l: &Launcher, t: &Theme, hits: &mut Vec<(Rect, Hit)>) {
     let mut x = r.x;
+    let compact = r.width < 80;
+    let tiny = r.width < 54;
     for h in Harness::ALL {
         let on = h == l.harness && !l.orchestrator;
         let brand = ui::harness_color(Some(h), t);
-        let text = format!("  {} {}  ", ui::harness_glyph(Some(h)), h.label());
+        let text = if tiny {
+            format!(" {} ", if r.width < 41 && h.label() == "antigravity" { "agy" } else { h.label() })
+        } else if compact {
+            format!(" {} ", h.label())
+        } else {
+            format!("  {} {}  ", ui::harness_glyph(Some(h)), h.label())
+        };
         let style = if on {
             Style::default().fg(Color::Black).bg(brand).add_modifier(Modifier::BOLD)
         } else if l.installed(h) {
@@ -234,11 +256,12 @@ fn draw_agents(f: &mut Frame, r: Rect, l: &Launcher, t: &Theme, hits: &mut Vec<(
         let at = Rect { x, width: w, ..r };
         ui::line(f, at, vec![Span::styled(text, style)]);
         hits.push((at, Hit::Harness(h)));
-        x += w + 1;
+        x += w + u16::from(!compact);
     }
     // ★ orchestrator, set a little apart in gold
     let gold = theme::gold(t);
-    let text = if l.running_orchestrator().is_some() { "  ★ orchestrator ● " } else { "  ★ orchestrator  " };
+    let text = if tiny { " ★ " } else if compact { " ★ orchestrator " }
+        else if l.running_orchestrator().is_some() { "  ★ orchestrator ● " } else { "  ★ orchestrator  " };
     let style = if l.orchestrator {
         Style::default().fg(Color::Black).bg(gold).add_modifier(Modifier::BOLD)
     } else {
@@ -578,16 +601,8 @@ fn draw_stacked(f: &mut Frame, body: Rect, l: &Launcher, t: &Theme, hits: &mut V
     }
     ui::rule(f, row(y), "", t);
     y += 1;
-    let summary = match l.spec() {
-        Some(s) => {
-            let brand = ui::harness_color(Some(s.harness), t);
-            vec![Span::styled("→ ", muted(t)), Span::styled(crate::services::launch::label_for(&s), Style::default().fg(brand).add_modifier(Modifier::BOLD))]
-        }
-        None if needs => vec![Span::styled("→ pick a model", fg(t.shine))],
-        None => vec![Span::styled("→ pick a provider", muted(t))],
-    };
     if y < body.bottom() {
-        ui::line(f, row(y), summary);
+        draw_button(f, row(y), l, t, hits);
         y += 1;
     }
     if y >= body.bottom() {

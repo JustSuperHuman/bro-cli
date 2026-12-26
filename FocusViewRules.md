@@ -138,6 +138,7 @@ Desktop: `mood_of`, `thinking`, `doing`, `header_status` in `gui/focus/mod.rs`, 
 - `compose` holds a message while an agent a phone or web client started is still coming up (`waitMs`, 12 s unless the client says). It never types into a startup or folder question: it answers 409 with `unsent: true`, and the phone keeps the message with **Send again**. `input-context.starting` says the agent isn't ready yet.
 - The phone offers the terminal when an agent is waiting on something that has no card.
 
+- On desktop, **×** hides a browser request in the current window, both in Focus View and in the workspace banner. Match the tab and request IDs so a new request on the same tab appears again. Leave the tab, viewer and agent alone. **Return control** and **Done** still tell the agent you finished.
 - The phone’s **Browser needs you** banner opens the pending request for that chat and keeps the original browser tab through reconnects. **Return control** lets you finish from the banner without opening a viewer. Bro checks the tab and request IDs before dismissing it. An active viewer on another screen keeps control.
 
 ## Model and thinking

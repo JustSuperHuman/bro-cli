@@ -80,13 +80,12 @@ pub(crate) struct Entry {
 
 impl Entry {
     fn matches(&self, query: &str) -> bool {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
+        if query.is_empty() {
             return true;
         }
         let summary = self.summary.as_ref().map(|(_, s)| s.as_str()).unwrap_or_default();
         let hay = format!("{} {} {} {} {} {} {} {}", self.title, self.project_name, self.who, self.state.label(), summary, self.prompt.as_deref().unwrap_or_default(), self.cwd, self.branch.as_deref().unwrap_or_default()).to_lowercase();
-        q.split_whitespace().all(|word| hay.contains(word))
+        query.split_whitespace().all(|word| hay.contains(word))
     }
 }
 
@@ -136,8 +135,7 @@ pub(crate) enum Outcome {
     CloseSession(PaneId),
     /// every session tiled
     Tiles,
-    /// Desktop list with the selected session open inline.
-    #[cfg(feature = "gui")]
+    /// One column with the selected session open inline.
     FullWidth,
     /// the new-session screen
     New,
@@ -151,6 +149,8 @@ enum Hit {
     Filter(Filter),
     Close,
     Tiles,
+    FullWidth,
+    Open(PaneId),
     New,
 }
 
@@ -173,6 +173,11 @@ pub(crate) struct SessionList {
     painted: Vec<PaneId>,
 }
 
+fn filtered<'a>(entries: &'a [Entry], filter: Filter, query: &str) -> Vec<&'a Entry> {
+    let query = query.trim().to_lowercase();
+    entries.iter().filter(|e| filter.takes(e.state) && e.matches(&query)).collect()
+}
+
 impl SessionList {
     /// The list with the keys on `sel` (the session you're on).
     pub fn new(sel: Option<PaneId>) -> SessionList {
@@ -191,7 +196,7 @@ impl SessionList {
 
     /// The sessions the filter and the search leave.
     pub fn view(&self) -> Vec<&Entry> {
-        self.entries.iter().filter(|e| self.filter.takes(e.state) && e.matches(&self.query)).collect()
+        filtered(&self.entries, self.filter, &self.query)
     }
 
     /// How many sessions `filter` holds (whatever the search says).
@@ -233,7 +238,7 @@ impl SessionList {
         if view.is_empty() {
             return;
         }
-        let at = self.index().unwrap_or(0) as i32;
+        let at = view.iter().position(|e| self.sel == Some(e.pane)).unwrap_or(0) as i32;
         let to = (at + d).clamp(0, view.len() as i32 - 1) as usize;
         self.sel = Some(view[to].pane);
     }
@@ -305,6 +310,7 @@ impl SessionList {
             KeyCode::Tab | KeyCode::Right => self.cycle_filter(1),
             KeyCode::BackTab | KeyCode::Left => self.cycle_filter(-1),
             KeyCode::Char('t') if ctrl => return Outcome::Tiles,
+            KeyCode::Char('f') if ctrl => return Outcome::FullWidth,
             KeyCode::Char('u') if ctrl => {
                 self.query.clear();
                 self.settle();
@@ -337,8 +343,10 @@ impl SessionList {
                 Some(Hit::Filter(f)) => self.set_filter(f),
                 Some(Hit::Close) => return Outcome::Close,
                 Some(Hit::Tiles) => return Outcome::Tiles,
+                Some(Hit::FullWidth) => return Outcome::FullWidth,
+                Some(Hit::Open(id)) if self.sel == Some(id) => return self.open(),
                 Some(Hit::New) => return Outcome::New,
-                None => {}
+                Some(Hit::Open(_)) | None => {}
             },
             _ => {}
         }
@@ -374,11 +382,68 @@ pub(crate) fn empty_words(v: &SessionList) -> &'static str {
 /// A state's mark and colour in the terminal: each its own shape, so they read without colour too.
 fn state_mark(state: State, time: f64, t: &Theme) -> (&'static str, Color) {
     match state {
-        State::NeedsYou => ("●", t.danger),
+        State::NeedsYou => ("●", t.warning()),
         State::Working => (["◐", "◓", "◑", "◒"][(time * 6.0) as usize % 4], t.accent),
         State::Done => ("✓", t.good),
         State::Idle => ("○", t.muted),
     }
+}
+
+fn status(e: &Entry, time: f64, t: &Theme, width: usize) -> Vec<Span<'static>> {
+    let (mark, mut color) = state_mark(e.state, time, t);
+    if e.state == State::NeedsYou { color = ui::ask_color(e.timer, t); }
+    let mut spans = vec![Span::styled(format!("{mark} "), fg(color).add_modifier(Modifier::BOLD))];
+    if width >= 34 {
+        let label = e.timer.map_or_else(|| e.state.label().to_owned(), |v| format!("Asks {}", v.clock(crate::util::now_ms())));
+        spans.push(Span::styled(ui::pad(&label, 10), fg(color)));
+    }
+    spans
+}
+
+/// A wide list shows the selected session without taking input away from search.
+fn preview(f: &mut Frame, r: Rect, e: &Entry, time: f64, t: &Theme) -> Rect {
+    use ratatui::widgets::{Paragraph, Wrap};
+    let row = |i| Rect { y: r.y + i, height: 1, ..r };
+    ui::line(f, row(0), vec![Span::styled(ui::fit(&e.title, r.width as usize), ui::bold())]);
+    ui::line_lr(f, row(1), status(e, time, t, 40), vec![Span::styled(ago(e.updated_secs), muted(t))]);
+    let project = crate::theme::project_color(&e.project_key, t);
+    ui::line(f, row(3), vec![Span::styled(e.project_name.clone(), fg(project).add_modifier(Modifier::BOLD))]);
+    ui::line(f, row(4), vec![Span::styled(ui::fit(&e.who, r.width as usize), fg(t.fg))]);
+    ui::line(f, row(5), vec![Span::styled(ui::fit(&e.cwd, r.width as usize), muted(t))]);
+    let mut y = r.y + 6;
+    let open = Rect { y: r.bottom() - 1, height: 1, ..r };
+    let mut line = |text: String| {
+        if y + 1 < open.y {
+            ui::line(f, Rect { y, height: 1, ..r }, vec![Span::styled(ui::fit(&text, r.width as usize), muted(t))]);
+            y += 1;
+        }
+    };
+    if let Some(branch) = &e.branch { line(format!("Branch  {branch}")); }
+    line(format!("Opened {}", ago(e.open_secs)));
+    if e.background != (0, 0) { line(crate::sidebar::background_words(e.background.0, e.background.1)); }
+    if e.teammates > 0 { line(format!("Teammates  {}", e.teammates)); }
+    let summary = e.summary.as_ref().map(|(heading, text)| (*heading, text)).or_else(|| e.prompt.as_ref().map(|text| ("You asked", text)));
+    if let Some((heading, body)) = summary && y + 2 < open.y
+    {
+        let ink = if e.state == State::NeedsYou { ui::ask_color(e.timer, t) } else { t.fg };
+        ui::line(f, Rect { y: y + 1, height: 1, ..r }, vec![Span::styled(heading, fg(ink).add_modifier(Modifier::BOLD))]);
+        let text = Rect { y: y + 2, height: open.y - y - 2, ..r };
+        f.render_widget(Paragraph::new(body.as_str()).style(fg(ink)).wrap(Wrap { trim: true }), text);
+    }
+    let style = ui::band_style(t.accent, true, t).add_modifier(Modifier::BOLD);
+    f.buffer_mut().set_style(open, style);
+    ui::line_lr(f, open, vec![Span::styled(" Open session", style)], vec![Span::styled("Enter ", style)]);
+    open
+}
+
+/// A collapsed row in Full width. Only its expanded neighbour owns a live terminal viewport.
+pub(crate) fn summary(f: &mut Frame, r: Rect, e: &Entry, time: f64, t: &Theme, hot: bool) {
+    let project = crate::theme::project_color(&e.project_key, t);
+    if hot { f.buffer_mut().set_style(r, Style::default().bg(crate::theme::project_tint(project, t))); }
+    let mut left = vec![Span::styled(" › ", ui::accent(t)), Span::styled(e.project_name.clone(), fg(project)),
+        Span::styled(format!("  {}", e.title), ui::bold())];
+    if let Some((_, text)) = &e.summary { left.push(Span::styled(format!("  {text}"), muted(t))); }
+    ui::line_lr(f, r, left, status(e, time, t, r.width as usize));
 }
 
 /// Rows a session takes: its name and state, then where it runs and what it's about.
@@ -399,62 +464,85 @@ pub fn draw(f: &mut Frame, area: Rect, v: &mut SessionList, t: &Theme, time: f64
     if inner.height < 5 || inner.width < 20 {
         return;
     }
-    let inner = ui::hint_line(f, inner, &[("⏎", "open"), ("↑↓", "move"), ("del", "close session"), ("tab", "filter"), ("type", "search"), ("^t", "tile all"), ("esc", "back")], t);
+    let inner = ui::hint_line(f, inner, &[("⏎", "open"), ("↑↓", "move"), ("tab", "filter"), ("^f", "full width"), ("^t", "tile all"), ("del", "close session"), ("esc", "back")], t);
     let row = |y: u16| Rect { y, height: 1, ..inner };
 
-    // how many run, and the filters with how many each holds
+    // Reserve a toolbar so a long filter label never hides New session or the layout controls.
+    let many = v.entries.len() > 1;
+    let tight = inner.width < 44;
+    let actions = [
+        (Hit::New, if tight { "+ New" } else { "+ New session" }),
+        (Hit::Tiles, if tight { "Tile" } else { "Tile all" }),
+        (Hit::FullWidth, if tight { "Full" } else { "Full width" }),
+    ];
+    let mut end = inner.right();
+    for (hit, label) in actions.into_iter().take(if many { 3 } else { 1 }) {
+        let w = ui::width(label) as u16 + 2;
+        if end < inner.x + w { break; }
+        let r = Rect { x: end - w, width: w, ..row(inner.y) };
+        let style = if hit == Hit::New { ui::band_style(t.accent, true, t) } else { ui::bold_accent(t) };
+        ui::line(f, r, vec![Span::styled(format!(" {label} "), style)]);
+        v.hits.push((r, hit));
+        end = r.x.saturating_sub(1);
+    }
+    let inline = end.saturating_sub(inner.x) >= 24;
     let mut x = inner.x;
-    for filter in Filter::EVERY {
-        let text = format!(" {} {} ", filter.label(), v.count(filter));
-        let w = ui::width(&text) as u16;
-        if x + w > inner.right() {
-            break;
-        }
+    let counts = Filter::EVERY.map(|filter| v.count(filter).to_string());
+    let digits: usize = counts.iter().map(String::len).sum();
+    let names: usize = Filter::EVERY.iter().map(|filter| ui::width(filter.label())).sum();
+    let compact = (inner.width as usize) < names + digits + 10;
+    let padded = inner.width as usize >= (if compact { 7 } else { names }) + digits + 15;
+    for ((filter, short), count) in Filter::EVERY.into_iter().zip(["All", "●", "◐", "✓", "○"]).zip(counts) {
         let on = v.filter == filter;
+        let label = if compact { short } else { filter.label() };
+        let text = if padded { format!(" {label} {count} ") } else if compact { format!("{label}{count} ") } else { format!("{label} {count} ") };
+        let w = ui::width(&text) as u16;
+        if x + w > inner.right() { break; }
         let style = if on {
             ui::band_style(t.accent, true, t).add_modifier(Modifier::BOLD)
-        } else if filter == Filter::NeedsYou && v.count(filter) > 0 {
-            fg(t.danger)
+        } else if filter == Filter::NeedsYou && count != "0" {
+            fg(t.warning())
         } else {
             muted(t)
         };
-        let r = Rect { x, y: inner.y, width: w, height: 1 };
+        let r = Rect { x, y: inner.y + 1, width: w, ..row(inner.y) };
         ui::line(f, r, vec![Span::styled(text, style)]);
         v.hits.push((r, Hit::Filter(filter)));
-        x += w + 1;
+        x += w;
     }
-    // on the right: every session tiled, and a new one
-    let mut end = inner.right();
-    for (text, hit) in [(" + new ", Hit::New), (" ▦ tile all ", Hit::Tiles)] {
-        let w = ui::width(text) as u16;
-        if end < x + w + 2 {
-            break;
-        }
-        end -= w;
-        let r = Rect { x: end, y: inner.y, width: w, height: 1 };
-        ui::line(f, r, vec![Span::styled(text, ui::accent(t))]);
-        v.hits.push((r, hit));
-        end -= 1;
-    }
-
     // the search
     let search = if v.query.is_empty() {
         vec![Span::styled(format!("{}type to search", ui::lead("search")), muted(t))]
     } else {
         vec![Span::styled(ui::lead("search"), ui::accent(t)), Span::styled(v.query.clone(), ui::bold()), Span::styled("▏", ui::accent(t))]
     };
-    ui::line(f, row(inner.y + 1), search);
+    let search_area = if inline {
+        Rect { width: end - inner.x, ..row(inner.y) }
+    } else { row(inner.y + 2) };
+    ui::line(f, search_area, search);
 
-    let list = Rect { y: inner.y + 3, height: inner.height.saturating_sub(3), ..inner };
+    let mut list = Rect { y: inner.y + 3, height: inner.height.saturating_sub(3), ..inner };
+    if list.is_empty() { return; }
     let fits = (list.height / ROW_H).max(1) as usize;
     v.set_rows(fits);
-    let view: Vec<Entry> = v.view().into_iter().cloned().collect();
+    // Keep only references to the entries we display, including the selected one in the preview.
+    let view = filtered(&v.entries, v.filter, &v.query);
     if view.is_empty() {
         ui::line(f, row(list.y), vec![Span::styled(format!("  {}", empty_words(v)), muted(t))]);
         return;
     }
     // keep the keys' row in view
-    let at = v.index().unwrap_or(0);
+    let at = view.iter().position(|e| v.sel == Some(e.pane)).unwrap_or(0);
+    if list.width >= 90 && list.height >= 10 {
+        let width = (list.width * 2 / 5).min(58);
+        let panel = Rect { x: list.right() - width, width, ..list };
+        list.width -= width + 3;
+        for y in list.y..list.bottom() {
+            ui::line(f, Rect::new(panel.x - 2, y, 1, 1), vec![Span::styled("│", fg(t.frame))]);
+        }
+        let open = preview(f, panel, view[at], time, t);
+        v.hits.push((open, Hit::Open(view[at].pane)));
+    }
     if at < v.top {
         v.top = at;
     } else if at >= v.top + fits {
@@ -474,17 +562,14 @@ pub fn draw(f: &mut Frame, area: Rect, v: &mut SessionList, t: &Theme, time: f64
         v.hits.push((end, Hit::CloseSession(e.pane)));
         v.hits.push((r, Hit::Row(e.pane)));
         // its state and when it last did anything, at the right
-        let (mark, color) = state_mark(e.state, time, t);
-        let updated = ago(e.updated_secs);
-        let right = vec![
-            Span::styled(format!("{mark} "), fg(color).add_modifier(Modifier::BOLD)),
-            Span::styled(ui::pad(&e.timer.map_or_else(|| e.state.label().to_string(), |t| format!("Asks {}", t.clock(crate::util::now_ms()))), 10), fg(color)),
-            Span::styled(format!("{updated:>8} "), muted(t)),
-        ];
+        let mut right = status(e, time, t, width);
+        if width >= 48 {
+            right.push(Span::styled(format!("{:>8} ", ago(e.updated_secs)), muted(t)));
+        }
         let right_w: usize = right.iter().map(|s| ui::width(&s.content)).sum();
         let brand = if e.orchestrator { crate::theme::gold(t) } else { ui::harness_color(e.harness, t) };
         let glyph = if e.orchestrator { "★" } else { ui::harness_glyph(e.harness) };
-        let name_w = width.saturating_sub(right_w + 9);
+        let name_w = width.saturating_sub(right_w + 7);
         let mut name = if on { ui::bold() } else { fg(t.fg) };
         if e.current {
             name = name.add_modifier(Modifier::UNDERLINED);
@@ -501,13 +586,17 @@ pub fn draw(f: &mut Frame, area: Rect, v: &mut SessionList, t: &Theme, time: f64
         }
         // where it runs, then what its state is about
         let project = if e.orchestrator { crate::theme::gold(t) } else { crate::theme::project_color(&e.project_key, t) };
-        let mut under = vec![Span::raw("    "), Span::styled(e.project_name.clone(), fg(project)), Span::styled(format!(" · {}", e.who), muted(t))];
+        let mut under = vec![Span::raw("    "), Span::styled(e.project_name.clone(), fg(project))];
+        // On a split page the preview already names the provider. Give the row to the pending question.
+        if e.summary.is_none() || width >= 72 {
+            under.push(Span::styled(format!(" · {}", e.who), muted(t)));
+        }
         if let Some((_, text)) = &e.summary {
             let used: usize = under.iter().map(|s| ui::width(&s.content)).sum();
             let room = width.saturating_sub(used + 4);
             if room >= 12 {
                 under.push(Span::styled(" · ", muted(t)));
-                let style = if e.state == State::NeedsYou { fg(t.danger) } else { muted(t) };
+                let style = if e.state == State::NeedsYou { fg(ui::ask_color(e.timer, t)) } else { muted(t) };
                 under.push(Span::styled(ui::fit(text, room), style));
             }
         }
@@ -646,6 +735,31 @@ pub(crate) mod tests {
         let rest: Vec<Entry> = v.entries.iter().filter(|e| e.pane != 4).cloned().collect();
         v.set_entries(rest);
         assert_eq!(v.sel, Some(1));
+    }
+
+    #[test]
+    fn terminal_toolbar_and_preview_open_only_the_session_that_was_painted() {
+        let mut v = list();
+        let t = crate::theme::get("paper");
+        let click = |r: Rect| MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: r.x + 1, row: r.y, modifiers: KeyModifiers::NONE };
+        for width in [32, 46, 50, 80, 110] {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+            term.draw(|f| draw(f, f.area(), &mut v, &t, 0.0)).unwrap();
+            for (target, outcome) in [(Hit::New, Outcome::New), (Hit::Tiles, Outcome::Tiles), (Hit::FullWidth, Outcome::FullWidth)] {
+                let r = v.hits.iter().find_map(|(r, hit)| (*hit == target).then_some(*r)).unwrap();
+                assert!(r.right() <= width);
+                assert_eq!(v.mouse(click(r)), outcome);
+            }
+            assert_eq!(v.hits.iter().filter(|(_, hit)| matches!(hit, Hit::Filter(_))).count(), Filter::EVERY.len());
+            if width == 110 {
+                let s = crate::testkit::dump(term.backend().buffer());
+                assert!(s.contains("Open session") && s.contains("~/code") && s.contains("main") && s.contains("fix the installer"));
+                let r = v.hits.iter().find_map(|(r, hit)| matches!(hit, Hit::Open(3)).then_some(*r)).unwrap();
+                assert_eq!(v.mouse(click(r)), Outcome::Open(3));
+                v.move_by(1);
+                assert_eq!(v.mouse(click(r)), Outcome::None);
+            }
+        }
     }
 
     #[test]
