@@ -287,9 +287,19 @@ fn safe_component(name: &str) -> bool {
 /// Command that performs an interactive login for this profile inside a PTY
 /// (claude with CLAUDE_CONFIG_DIR then `/login`; `codex login` with CODEX_HOME).
 pub fn login_command(profile: &Profile) -> crate::launch::CommandSpec {
+    login_with(profile, &[])
+}
+
+/// Command that signs this profile in through the browser with no terminal ([`crate::sign_in`]):
+/// `claude auth login` with CLAUDE_CONFIG_DIR, `codex login` with CODEX_HOME.
+pub fn sign_in_command(profile: &Profile) -> crate::launch::CommandSpec {
+    login_with(profile, &["auth", "login"])
+}
+
+fn login_with(profile: &Profile, claude_args: &[&str]) -> crate::launch::CommandSpec {
     let cwd = crate::util::home_dir();
     if profile.is_claude() {
-        let (program, args) = crate::launch::program_and_args("claude", Vec::new());
+        let (program, args) = crate::launch::program_and_args("claude", claude_args.iter().map(|a| a.to_string()).collect());
         let mut spec = crate::launch::CommandSpec {
             program,
             args,
@@ -314,6 +324,59 @@ pub fn login_command(profile: &Profile) -> crate::launch::CommandSpec {
             env: vec![("CODEX_HOME".into(), profile.dir.to_string_lossy().into_owned())],
             ..Default::default()
         }
+    }
+}
+
+/// What typed or pasted text is as a profile name: spaces and the like become dashes, anything else a name can't
+/// hold is left out ("Acme Dental" → "Acme-Dental").
+pub fn tidy_name(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        let c = match c {
+            c if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') => c,
+            c if c.is_whitespace() || matches!(c, '@' | '/' | '+' | ':' | ',') => '-',
+            _ => continue,
+        };
+        if out.len() < 40 && !(c == '-' && (out.is_empty() || out.ends_with('-'))) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A free name for one more profile of this kind: "account-2" beside the computer's own login.
+pub fn suggest_name(kind: ProfileKind, all: &[Profile]) -> String {
+    let family = |p: &&Profile| match kind {
+        ProfileKind::ClaudeLocal | ProfileKind::ClaudeAccount => p.is_claude(),
+        ProfileKind::CodexLocal | ProfileKind::CodexProfile => p.is_codex(),
+        ProfileKind::GeminiApi | ProfileKind::GeminiSubscription => p.is_gemini_api(),
+    };
+    let taken: Vec<&str> = all.iter().filter(family).map(|p| p.name.as_str()).collect();
+    (taken.len().max(1) + 1..).map(|n| format!("account-{n}")).find(|n| !taken.iter().any(|t| t.eq_ignore_ascii_case(n))).unwrap_or_default()
+}
+
+/// Another profile signed in as the same account: the two share one usage limit.
+pub fn same_account<'a>(all: &'a [Profile], p: &Profile) -> Option<&'a Profile> {
+    let identity = p.identity.as_deref()?;
+    all.iter().find(|o| o.id != p.id && o.authenticated && o.is_claude() == p.is_claude() && o.identity.as_deref() == Some(identity))
+}
+
+/// Claude Code greets a new account folder with a theme picker and security notes. Signing in from bro skips
+/// them: mark them done, with the theme this computer's own Claude uses. Anything already there stays.
+pub fn skip_first_run(dir: &Path) {
+    let file = dir.join(".claude.json");
+    let mut config = crate::util::read_json(&file).filter(|c| c.is_object()).unwrap_or_else(|| serde_json::json!({}));
+    if config.get("hasCompletedOnboarding").is_some() {
+        return;
+    }
+    config["hasCompletedOnboarding"] = true.into();
+    if config.get("theme").is_none()
+        && let Some(theme) = crate::util::read_json(&crate::util::home_dir().join(".claude.json")).and_then(|c| c.get("theme").cloned())
+    {
+        config["theme"] = theme;
+    }
+    if let Ok(text) = serde_json::to_vec_pretty(&config) {
+        let _ = crate::util::atomic_write(&file, &text);
     }
 }
 
@@ -399,11 +462,51 @@ mod tests {
     }
 
     #[test]
+    fn typed_names_become_usable_ones() {
+        assert_eq!(tidy_name("Acme Dental"), "Acme-Dental");
+        assert_eq!(tidy_name("  ana@example.com "), "ana-example.com-");
+        assert_eq!(tidy_name("naïve (2)!"), "nave-2");
+        assert_eq!(tidy_name(&"x".repeat(60)).len(), 40);
+    }
+
+    #[test]
+    fn suggests_a_free_name_and_spots_the_same_account() {
+        let _sb = sandbox();
+        let p = |kind, name: &str, identity: Option<&str>| Profile { identity: identity.map(Into::into), authenticated: identity.is_some(), ..describe(kind, name, "/none".into()) };
+        let all = [
+            p(ProfileKind::ClaudeLocal, "local", Some("u1:o1")),
+            p(ProfileKind::ClaudeAccount, "Account-3", None),
+            p(ProfileKind::CodexLocal, "local", Some("u1:o1")),
+        ];
+        assert_eq!(suggest_name(ProfileKind::ClaudeAccount, &all), "account-4", "account-3 is taken");
+        assert_eq!(suggest_name(ProfileKind::CodexProfile, &all), "account-2");
+        assert_eq!(suggest_name(ProfileKind::GeminiApi, &all), "account-2");
+        let new = p(ProfileKind::ClaudeAccount, "work", Some("u1:o1"));
+        assert_eq!(same_account(&all, &new).map(|p| p.id.as_str()), Some("claude:local"));
+        assert!(same_account(&all, &p(ProfileKind::ClaudeAccount, "work", Some("u2:o1"))).is_none());
+        assert!(same_account(&all, &p(ProfileKind::ClaudeAccount, "work", None)).is_none());
+        assert!(same_account(&all, &all[0]).is_none(), "never itself");
+    }
+
+    #[test]
+    fn a_new_account_starts_at_the_prompt() {
+        let sb = sandbox();
+        write(&sb.home().join(".claude.json"), r#"{"theme":"light"}"#);
+        let dir = paths::claude_accounts_dir().join("w");
+        write(&dir.join(".claude.json"), r#"{"oauthAccount":{"emailAddress":"a@x"}}"#);
+        skip_first_run(&dir);
+        let config = crate::util::read_json(&dir.join(".claude.json")).unwrap();
+        assert_eq!((config["hasCompletedOnboarding"].as_bool(), config["theme"].as_str(), config["oauthAccount"]["emailAddress"].as_str()), (Some(true), Some("light"), Some("a@x")));
+    }
+
+    #[test]
     fn login_commands() {
         let _sb = sandbox();
         let acct = describe(ProfileKind::ClaudeAccount, "w", paths::claude_accounts_dir().join("w"));
         let spec = login_command(&acct);
         assert!(spec.env.iter().any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v.ends_with('w')));
+        let quick = sign_in_command(&acct);
+        assert!(quick.args.ends_with(&["auth".to_string(), "login".to_string()]) && quick.env == spec.env && quick.env_remove == spec.env_remove);
         let local = describe(ProfileKind::ClaudeLocal, "local", paths::claude_local_dir());
         assert!(login_command(&local).env_remove.contains(&"CLAUDE_CONFIG_DIR".to_string()));
         let cx = describe(ProfileKind::CodexProfile, "s", paths::codex_profiles_dir().join("s"));

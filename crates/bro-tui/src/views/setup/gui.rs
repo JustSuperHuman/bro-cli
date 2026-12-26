@@ -159,7 +159,7 @@ pub(crate) fn draw(v: &mut SetupView, ui: &mut Ui, area: Rect, cx: &mut Cx) -> b
     // ---- 2 · sign in
     let explain = "A profile is one login bro launches agents with. This machine's own logins (~/.claude, ~/.codex) are used as they are. Add more Claude accounts or Codex profiles to see every meter in the sidebar and move a session to another login when one runs out.";
     let note2 = ui.para(explain, Style::new(size::SMALL, weight::REGULAR, t.muted), inner_w, Some(12));
-    let foot2 = ui.para("Each new profile opens its agent's login in a tab; it shows up here once signed in.", Style::new(size::SMALL, weight::REGULAR, t.faint), inner_w, Some(4));
+    let foot2 = ui.para("Your browser opens on the sign-in; the account shows up here once you're in.", Style::new(size::SMALL, weight::REGULAR, t.faint), inner_w, Some(4));
     let listed = match &profiles {
         None => 26.0,
         Some(ps) => ps.len().min(SHOWN) as f32 * LOGIN_H + if ps.len() > SHOWN { MORE_H } else { 0.0 },
@@ -393,7 +393,7 @@ fn login_row(v: &SetupView, ui: &mut Ui, r: Rect, p: &Profile) {
     let detail = match () {
         _ if p.authenticated => p.email.clone().unwrap_or_else(|| "signed in".into()),
         _ if v.installed(h) == Some(false) => format!("needs {} first · enter installs it", agent_install::display_name(h)),
-        _ => "not signed in · enter opens its login".to_string(),
+        _ => "not signed in · enter signs in".to_string(),
     };
     let mut right = r.right() - 12.0;
     if p.is_local() && r.w >= 360.0 {

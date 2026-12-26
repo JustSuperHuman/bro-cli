@@ -69,6 +69,10 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // Claude Code opened "the browser" on its sign-in page: that's this bro, which passes the link on
+    if bro_core::sign_in::relay(&args) {
+        return ExitCode::SUCCESS;
+    }
     // bro-app opened us in the Just Terminal fork: its font switching (OSC 50) is available
     if let Some(i) = args.iter().position(|a| a == "--app-window") {
         args.remove(i);

@@ -7,7 +7,7 @@
 #[cfg(feature = "gui")]
 pub(crate) mod gui;
 
-use super::profiles::{ProfilesView, open_login};
+use super::profiles::ProfilesView;
 use crate::alerts::Kind;
 use crate::keymap::Act;
 use crate::pane::{Action, Cx, Pane, Place};
@@ -101,7 +101,7 @@ impl SetupView {
                 let p = cx.svc.state().profiles.ready().and_then(|ps| ps.iter().find(|p| p.id == id).cloned());
                 match p {
                     Some(p) if self.installed(harness_of(&p)) == Some(false) => self.install(harness_of(&p), cx),
-                    Some(p) => open_login(&p, cx),
+                    Some(p) => cx.act(Action::Open(Box::new(ProfilesView::signing_in(p)), Place::Tab)),
                     None => cx.toast(Kind::Info, format!("{id} is gone: look again with r")),
                 }
             }
@@ -243,7 +243,7 @@ impl Pane for SetupView {
                     let (mark, mark_style, detail) = match () {
                         _ if p.authenticated => ("●", fg(t.good), p.email.clone().unwrap_or_else(|| "signed in".into())),
                         _ if self.installed(h) == Some(false) => ("○", muted(t), format!("needs {} first · enter installs it", agent_install::display_name(h))),
-                        _ => ("○", muted(t), "not signed in · enter opens its login".to_string()),
+                        _ => ("○", muted(t), "not signed in · enter signs in".to_string()),
                     };
                     let kind = if p.is_local() { "  machine login" } else { "" };
                     push_row(&mut rows, &mut lines, Row::Login(p.id.clone()), vec![
@@ -260,7 +260,7 @@ impl Pane for SetupView {
         }
         push_row(&mut rows, &mut lines, Row::Add(ProfileKind::ClaudeAccount), vec![Span::styled("+ Add a Claude account", ui::accent(t))]);
         push_row(&mut rows, &mut lines, Row::Add(ProfileKind::CodexProfile), vec![Span::styled("+ Add a Codex profile", ui::accent(t))]);
-        lines.push((None, note("Each new profile opens its agent's login in a tab; it shows up here once signed in.", t)));
+        lines.push((None, note("Your browser opens on the sign-in; the account shows up here once you're in.", t)));
         lines.push((None, vec![]));
 
         // 3 · go

@@ -372,4 +372,6 @@ behind such a shot, frosted as Acrylic frosts it, with the window's corners and 
 Every demo project has an icon. Their folders aren't on disk, so each gets a symbol drawn the way bro draws one
 for a project with no picture: white line art on a tile in the project's colour (`app/gui/demo_icons.rs`). A real
 folder opened in the demo with no picture of its own shows a folder. `BRO_DEMO_UNKEYED=deepseek,zai` leaves those
-providers without a key, for the New session page's Other providers.
+providers without a key, for the New session page's Other providers. Adding an account in the demo's Profiles opens
+no browser and signs nobody in; `BRO_DEMO_SIGN_IN=wait|code|same|failed` picks where it ends (unset: signed in). A
+development build outside the demo opens sign-in pages with `BRO_DEV_BROWSER` when that names a program.

@@ -36,12 +36,23 @@ opens on what that harness ran last, with its model already picked. Typing picks
 
 ## Profiles
 
-Choose **Manage profiles** in the new-session picker, or press **Alt+O**, to add
-Claude or Codex profiles. Choose **+ Claude** or **+ Codex**, enter a name, then
-**Create + log in**. Bro opens that profile's login tab; in Claude, run `/login`.
-Select a profile and choose **Remove** to delete its local login, settings and
-saved sessions after confirmation. Bro protects the machine's default logins
-(`claude:local` and `codex:local`) from removal.
+Press **Alt+O**, or choose **Profiles** in the new-session picker, to see every account Bro can use.
+
+To add one, pick **Claude**, **ChatGPT** (it runs Codex), **Google AI** or **Gemini** (an API key) at the top.
+Type a name or leave the one offered, and press Enter. Your browser opens on the sign-in; when you finish there,
+the page shows whose account came back, and Enter starts a session on it. If Claude Code or Codex isn't installed
+yet, Bro installs it first.
+
+Adding a second account, the browser is often still signed in to the first. Choose **Copy link** while Bro waits
+and open it in a private window. If the same account comes back anyway, Bro says which profile already uses it and
+offers to sign in again. Cancelling a sign-in, or one that fails, leaves no profile behind.
+
+Select an account to start a session on it (Enter), sign in again (`l`) or remove it (`d`). Removing deletes its
+local login, settings and saved sessions after confirmation. Bro never removes the computer's own sign-ins
+(`claude:local` and `codex:local`).
+
+When a sign-in fails, **Use a terminal** opens the agent's own login in a tab, for an API billing account or a
+network that needs it. Over SSH that's what opens straight away.
 
 ## Just Superhuman
 

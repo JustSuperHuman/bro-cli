@@ -15,6 +15,7 @@ pub mod justimagine;
 pub mod justpaste;
 pub mod justtools;
 pub mod justwatch;
+pub mod sign_in;
 pub mod skills;
 pub mod studio;
 pub mod updates;

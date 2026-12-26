@@ -7,7 +7,8 @@ Bro detects `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and Gemini keys in `~/.bro/confi
 usage panel and as `gemini:local` in Profiles. The subscription provider remains separate.
 
 Choose **Gemini** on the Usage page or press **g** in Profiles to add a named API key profile.
-Give the profile a name, then paste its key. The field masks the key. Leaving it blank uses the
+Paste its key, and give it a name if you like (Tab moves between the two); **Get a key** opens the page where
+Google makes one. The field masks the key. Leaving it blank uses the
 detected key through a reference, so Bro does not copy an environment key to disk. Bro checks access
 by listing models before saving; the check does not generate content. Named profiles can update
 their key with **e** in Profiles.
@@ -24,7 +25,7 @@ percentages from those counts. **AI Studio** opens Google's account usage page f
 ## Google AI subscription
 
 Connected subscriptions appear as `gemini-sub:local` in Profiles, the usage panel, and the launcher.
-Choose **Google** on the Usage or Profiles page to connect through Bro's existing Google sign-in.
+Choose **Google** on the Usage page or **Google AI** in Profiles to connect through Bro's existing Google sign-in.
 The subscription card reads live quota from Google for each Gemini model and shows its reset time.
 Thinking levels share a row when Google reports the same remaining quota and reset for every level.
 Different limits stay separate. A missing reading is shown as unavailable.
