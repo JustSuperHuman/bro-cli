@@ -62,8 +62,10 @@ until it is ready. This also handles launches made while the proxy is starting.
   show that session on its own. **All** tiles the project's sessions, and a second click goes back to the one you
   were on. **All sessions** (Alt+0) puts sessions waiting for you first. Each row shows the project icon,
   session name, recent activity and status. Type to search by project, session, branch, folder or prompt.
-  Tab cycles through **All**, **Needs you**, **Working**, **Done** and **Idle**. In a wide window, select a
-  row to see its details beside the list.
+  Tab cycles through **All**, **Needs you**, **Working**, **Done** and **Idle**. The time filter by the title
+  (**4h**, **8h**, **24h**, **48h**, **1w**, **All**, or ← and →) keeps the sessions used in that time, as on the
+  phone. The last row counts the older ones and shows them all again. In a wide window, select a row to see its
+  details beside the list.
   Click **×** on a row or middle-click it to close that session. Delete and Ctrl+W close the selected row.
   Bro asks before stopping active work and keeps your search and filter in place.
   Press Enter, double-click a row or choose **Open session** to open it. The back arrow by the tabs and
@@ -83,13 +85,18 @@ until it is ready. This also handles launches made while the proxy is starting.
   again to fold it. **+** beside Projects opens another folder; the search box finds projects by name, folded
   ones too, and questions by what they ask. When there are more tabs than fit, Settings → Appearance → Crowded session tabs
   picks between one row that scrolls and up to three stacked rows.
-- **Working with several sessions.** Open **All sessions** (Alt+0) and choose **Full width** to see every
-  session in one column. Click a row to open its conversation and reply box or its terminal. The other rows
-  show recent activity. Switch rows at any time. Each session keeps its draft.
-  **Tile all** (Ctrl+T in the list, Alt+Shift+T anywhere) opens the grid. Click the list icon at the right
-  of the session tabs to switch to full width. Click the grid icon to switch back. When the tabs are hidden,
-  look for the icon in the title row. Sessions from the same project and agent stay together, with a line
-  between groups.
+- **Working with several sessions.** **All sessions** (Alt+0) has three views. **List** is the rows to search.
+  **Grid** is the sessions themselves, side by side. **Full width** puts them in one column: click a row to open
+  its conversation and reply box or its terminal, while the other rows show recent activity. Each session keeps
+  its draft. Bro opens All sessions in the view you last picked, and choosing All sessions again from the grid
+  goes to the list. Ctrl+T in the list and Alt+Shift+T anywhere open the grid.
+  The time filter applies to all three. In Grid and Full width, a session leaves when it was last used too long
+  ago and comes back when it's used again. A working session counts as used now. For an agent it's the last
+  message that counts, for a shell its last output. Opening a session counts too, and restarting Bro doesn't.
+  Going to an older session brings it into the grid, and the one you're in stays. Bro remembers the time you
+  picked.
+  A project's grid shows all of its sessions. Its full width switch is the icon at the right of the session
+  tabs. Sessions from the same project and agent stay together, with a line between groups.
   When the grid gets crowded, Bro moves panels onto more rows. Scroll over a header, a gap or another
   session to see those rows. The wheel inside your active conversation or terminal still scrolls its history.
   Shift+scroll over any panel or drag the scrollbar on the right to move the whole workspace.

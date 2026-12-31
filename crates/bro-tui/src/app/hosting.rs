@@ -63,7 +63,7 @@ impl App {
                 continue;
             }
             routes.extend(term.saved_route().cloned());
-            let id = self.open(Box::new(term), Place::Tab);
+            let id = self.open_again(Box::new(term));
             // hidden ones too: their status, prompts and auto-resume need their output
             self.start_now(id);
             back += 1;
@@ -88,6 +88,14 @@ impl App {
                 }
             }
         }
+    }
+
+    /// A tab for a session that was here before this bro started. You didn't just open it: how lately it was used
+    /// is up to its messages, or every restart would make all of them recent.
+    fn open_again(&mut self, p: Box<dyn crate::pane::Pane>) -> PaneId {
+        let id = self.open(p, Place::Tab);
+        self.touched.remove(&id);
+        id
     }
 
     /// Proxied sessions reach their model through this bro's proxy now.
@@ -126,7 +134,7 @@ impl App {
             let Some(mut t) = Term::from_saved(info, self.svc.clone()) else { continue };
             let Some(back) = self.comeback(&t) else { continue };
             t.reloading = true;
-            let id = self.open(Box::new(t), Place::Tab);
+            let id = self.open_again(Box::new(t));
             self.run_comeback(id, back);
             n += 1;
         }
@@ -245,10 +253,13 @@ impl App {
 
     /// A tab for `p` behind the one you're in.
     pub(crate) fn open_quietly(&mut self, p: Box<dyn crate::pane::Pane>) -> PaneId {
-        let had = self.focused().is_some();
+        // (every session's grid can be there with none in it: the time filter leaves none)
+        let had = self.focused().is_some() || self.tile_all;
         let here = self.cur;
         let tiles = (self.stack.clone(), self.stack_focus, self.stack_zoom, self.tile_all, self.tile_project.clone());
         let id = self.new_tab(p);
+        // (you didn't open it: the time filter goes by its messages)
+        self.touched.remove(&id);
         if had {
             self.cur = here.min(self.tabs.len().saturating_sub(1));
             self.restore_background_tiles(tiles);

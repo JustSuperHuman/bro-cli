@@ -192,6 +192,7 @@ impl App {
                 self.side_hits.push((min_hit, SideHit::Minimized));
             } else {
                 let style = if row.contains(self.hover) { ui::bold_accent(&t) } else { muted(&t) };
+                let sessions = sessions - self.older_sessions().len().min(sessions);
                 ui::line_lr(f, row, vec![Span::styled(format!("▦ tile all · {sessions}"), style)],
                     vec![Span::styled(format!("{} ", self.keymap.primary(crate::keymap::Act::TileAll)), muted(&t))]);
                 self.side_hits.push((row, SideHit::TileAll));
@@ -500,7 +501,7 @@ impl App {
         } else {
             Rect { y: area.y + 1, ..row }
         };
-        let toggle = self.stacked() && self.stack.len() > 1 && !self.overlay.is_open() && !self.stack_zoom;
+        let toggle = self.stacked() && self.stack.len() > 1 && !self.overlay.is_open() && !self.stack_zoom && !self.live_bar_switches();
         let mut button = |r: Rect, label: &str, action: Act, hit: SideHit, active: bool| {
             let hot = r.contains(self.hover);
             let mut style = if active {

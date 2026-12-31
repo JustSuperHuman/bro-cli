@@ -114,7 +114,9 @@ Desktop: `mood_of`, `thinking`, `doing`, `header_status` in `gui/focus/mod.rs`, 
 
 ## Desktop pane sizing
 
-- The layout icon sits at the right end of the session tabs or in the title row when the tabs are hidden. It shows the layout a click will open.
+- In a project's grid, the layout icon sits at the right end of the session tabs or in the title row when the tabs are hidden. It shows the layout a click will open.
+- **All sessions** has a bar over its sessions with the time filter (4h, 8h, 24h, 48h, 1w, All), how many of them it shows, and the **List**, **Grid** and **Full width** switch. The bar shares the title row when there's room and takes a row of its own when there isn't.
+- The time filter decides which sessions are on screen in **Grid** and **Full width**. The focused session stays, with its draft, however long ago it was used. Going to a session outside the filter brings it in.
 - Grid keeps sessions from the same project and agent together. Each session has its own header. A divider marks only the boundary between groups. Groups have no outer frame or heading.
 - In **Grid**, session cards keep at least 360 × 280 logical pixels. A narrower workspace uses one column at the available width. Extra rows scroll vertically. The same limits apply to splits, which can stack temporarily when the window narrows.
 - **All sessions → Full width** puts the sessions in one column. The focused row shows its conversation and reply box, pending choice or terminal. Click another row to open it in place. Each session keeps its draft. Keyboard navigation brings the active input into view.

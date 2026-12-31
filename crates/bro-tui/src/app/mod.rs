@@ -147,6 +147,10 @@ pub(crate) enum SideHit {
     Continue,
     TileAll,
     SessionLayout,
+    /// how far back All sessions looks
+    Within(bro_core::config::Recency),
+    /// All sessions as a list, tiled or in one column
+    SessionsAs(bro_core::config::SessionsView),
     Minimized,
     /// the window's sidebar's Recent heading: open or fold the projects with no session running
     Recent,
@@ -272,6 +276,8 @@ pub struct App {
     tile_all: bool,
     /// One column with just the focused session open for input.
     full_width: bool,
+    /// When you last opened a session here, or went to one the time filter had left out: that counts as using it.
+    touched: HashMap<PaneId, Instant>,
     /// Sessions kept out of the grid while minimized sessions are hidden.
     minimized: Vec<PaneId>,
     /// Show minimized sessions in the full grid without restoring their state.
@@ -280,6 +286,8 @@ pub struct App {
     pub(crate) tile_project: Option<String>,
     /// The session tabs as last drawn (height 0 while nothing is open).
     pub(crate) strip: Rect,
+    /// The live sessions' time filter and view switch as last drawn in the terminal (height 0 when they're not there).
+    live_bar: Rect,
     /// The scope (every session, the orchestrators, a project) whose grid or lone session showed in the last draw.
     pub(crate) drawn_tab: Option<project_tabs::StripTab>,
     /// What the sidebar picked and the session tabs list: every session, the orchestrators, or one project.
@@ -445,10 +453,12 @@ impl App {
             stack_focus: None,
             tile_all: false,
             full_width: false,
+            touched: HashMap::new(),
             minimized: vec![],
             show_minimized: false,
             tile_project: None,
             strip: Rect::default(),
+            live_bar: Rect::default(),
             drawn_tab: None,
             scope: project_tabs::StripTab::All,
             strip_sel: None,
@@ -562,20 +572,27 @@ impl App {
         self.show_minimized = false;
     }
 
-    /// Live sessions in sidebar order: all of them, or one project's.
+    /// Live sessions in sidebar order: one project's, or all of them the time filter leaves.
     fn tile_ids(&self, project: Option<&str>) -> Vec<PaneId> {
-        self.sidebar_model().ordered()
+        self.tile_ids_in(&self.sidebar_model(), project)
+    }
+
+    fn tile_ids_in(&self, model: &sessions::SidebarModel, project: Option<&str>) -> Vec<PaneId> {
+        let within = if project.is_none() { self.within() } else { Default::default() };
+        let now_ms = crate::util::now_ms();
+        model.ordered()
             .filter(|l| match project {
                 Some(crate::panes::term::ORCHESTRATOR_KEY) => l.orchestrator,
                 Some(key) => l.project_key == key,
                 None => true,
             })
             .filter(|l| self.show_minimized || !self.minimized.contains(&l.pane))
+            .filter(|l| within == Default::default() || within.admits(self.used_secs(l, now_ms)))
             .map(|l| l.pane)
             .collect()
     }
 
-    /// Rebuild the grid after changing which minimized sessions are visible.
+    /// Rebuild the grid after changing which sessions are in it.
     fn retile(&mut self, preferred: Option<PaneId>) {
         self.stack = self.tile_ids(self.tile_project.as_deref());
         self.stack_focus = preferred.filter(|id| self.stack.contains(id))
@@ -614,6 +631,11 @@ impl App {
     fn include_in_tiles(&mut self, id: PaneId) {
         if self.tile_all && self.panes.get(&id).is_some_and(|p| p.is_terminal()) {
             let mut ids = self.tile_ids(self.tile_project.as_deref());
+            if !ids.contains(&id) && self.tile_project.is_none() {
+                // one the time filter would leave out: you just opened it
+                self.touched.insert(id, Instant::now());
+                ids = self.tile_ids(None);
+            }
             if !ids.contains(&id) {
                 // a session in another project: its own project's grid
                 self.tile_project = self.panes.get(&id).and_then(|p| p.as_term_ref()).map(|t| t.meta.project.key.clone());
@@ -637,7 +659,7 @@ impl App {
         } else {
             // from one session or one project's grid: every session
             let ids = self.tile_ids(None);
-            if ids.len() < 2 && self.minimized.is_empty() {
+            if ids.len() < 2 && self.minimized.is_empty() && self.older_sessions().is_empty() {
                 self.toast(Kind::Info, "open two sessions to tile them");
                 return;
             }
@@ -723,6 +745,10 @@ impl App {
 
     /// Open a pane at `place` relative to the focused pane; returns its id.
     pub(crate) fn open(&mut self, p: Box<dyn Pane>, place: Place) -> PaneId {
+        if place != Place::Behind {
+            // (its id: a session resumed from days ago is one you're using now)
+            self.touched.insert(self.next_id, Instant::now());
+        }
         let Some(from) = self.focused() else { return self.new_tab(p) };
         let dir = match place {
             Place::Tab => return self.new_tab(p),
@@ -756,17 +782,20 @@ impl App {
         let mut remaining = None;
         let orchestrator_cwd = self.panes.get(&id).and_then(|p| p.as_term_ref()).filter(|t| t.meta.orchestrator).map(|t| t.meta.cwd.clone());
         self.minimized.retain(|pane| *pane != id);
+        self.touched.remove(&id);
+        // sessions the grid has but doesn't show: it stays, with one or none on screen
+        let hidden = !self.minimized.is_empty() || (self.live_all() && self.older_sessions().iter().any(|older| *older != id));
         if self.stack.contains(&id) {
             self.stack.retain(|x| *x != id);
             if self.stack_focus == Some(id) {
                 self.stack_focus = self.stack.last().copied();
             }
-            if self.stack.len() < 2 && self.minimized.is_empty() {
+            if self.stack.len() < 2 && !hidden {
                 remaining = self.stack.first().copied();
                 self.clear_stack();
             }
         }
-        if self.tile_all && self.stack.len() < 2 && self.minimized.is_empty() {
+        if self.tile_all && self.stack.len() < 2 && !hidden {
             remaining = self.stack.first().copied();
             self.clear_stack();
         }
@@ -842,6 +871,11 @@ impl App {
             }) {
                 self.tile_project = None;
             }
+            self.retile(Some(id));
+        }
+        // every session is live on screen but for the ones the time filter leaves out: going to one brings it in
+        if self.live_all() && !self.stack.contains(&id) && self.panes.get(&id).is_some_and(|p| p.is_terminal()) {
+            self.touched.insert(id, Instant::now());
             self.retile(Some(id));
         }
         if self.stacked() && self.stack.contains(&id) {

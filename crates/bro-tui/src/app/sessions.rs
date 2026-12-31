@@ -1428,6 +1428,8 @@ impl App {
             if d.done {
                 self.done.insert(id);
             }
+            // (as if they'd been running a while: how lately each was used is up to its conversation)
+            self.touched.remove(&id);
         }
         self.cur = 0;
         if let Some(t) = self.tabs.first_mut() {

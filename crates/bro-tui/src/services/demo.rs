@@ -510,6 +510,31 @@ pub const MORE_PROJECTS: [&str; 18] = [
     "release-notes",
 ];
 
+/// The first of [`MORE_PROJECTS`]' sessions in [`sessions`].
+const FIRST_MORE: usize = 5;
+
+/// What each of them was asked, and how it ended (or where it is).
+const MORE_WORK: [(&str, &str); 18] = [
+    ("Trim the pause before the first spoken word", "The first word now lands 180 ms after the reply starts. The recorder was waiting for a full second of silence before it handed over."),
+    ("Add image edits to the queue", "The queue takes edits now. I'm checking that a failed edit keeps its place."),
+    ("Make the page builder keep its undo history on save", "Saving no longer clears undo. The history moves with the page, up to 200 steps."),
+    ("Schedule posts in the reader's own time zone", "Posts go out at the reader's local time, and the calendar shows both times side by side."),
+    ("Search captions as well as titles", "I have two ways to index the captions. Which one do you want?"),
+    ("Why did Tuesday's numbers double?", "The import ran twice after a retry. It's keyed by batch now, and Tuesday's figures are corrected."),
+    ("Show past incidents by month", "Incidents are grouped by month, newest first, with the longest one marked."),
+    ("Restart a service when its port stops answering", "A service that misses three checks is restarted. I'm testing it against one that hangs."),
+    ("Give the assistant a shorter morning summary", "The summary is down to five lines: meetings, replies due, and anything late."),
+    ("Convert HEIC photos in a folder", "just heic converts a whole folder and keeps the dates. 214 photos took 9 seconds."),
+    ("Add a filter for unpaid invoices", "The list filters by paid, due and overdue, and remembers your choice."),
+    ("Fix the keyboard covering the reply box", "The reply box follows the keyboard on both phones."),
+    ("Rewrite the install guide", "The guide is one page now, with a tab for each system."),
+    ("Speed up the first page load", "First load went from 2.9 to 1.1 seconds. I'm trimming the fonts next."),
+    ("Handle refunds that cross a month", "A refund now lands in the month it was paid, with a note in the month it belongs to."),
+    ("Move the nightly backups to the new bucket", "Backups write to the new bucket. Last night's restored cleanly."),
+    ("Tighten the button sizes", "Buttons come in two heights now, 28 and 32, and every screen uses one of them."),
+    ("Draft the notes for this release", "The draft covers 14 changes, with the three people will notice first."),
+];
+
 /// The live sessions `bro --demo` opens.
 pub fn sessions() -> Vec<DemoSession> {
     use Activity::*;
@@ -936,6 +961,10 @@ fn conversation_base(i: usize) -> i64 {
     let ago_ms: i64 = match i {
         0 => 160_000,
         1 => 31 * 60_000 + 96_000,
+        // the ones in other projects: the idle ones used some hours or days ago, as a real list has them
+        i if i >= FIRST_MORE && matches!((i - FIRST_MORE) % 6, 0 | 2 | 3 | 5) => {
+            [2, 7, 1, 19, 40, 100, 3, 200, 30][(i - FIRST_MORE) % 9] * 3_600_000
+        }
         _ => 85_000,
     };
     now_ms() - ago_ms
@@ -1187,7 +1216,10 @@ Drop it in `assets/sounds/` and the timer plays it on the last rep.")),
             ]);
             lines
         }
-        _ => return None,
+        i => {
+            let (ask, answer) = MORE_WORK.get(i.checked_sub(FIRST_MORE)?)?;
+            vec![you(0, ask), said(40, "m0", answer)]
+        }
     };
     Some(lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n"))
 }

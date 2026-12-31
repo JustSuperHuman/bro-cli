@@ -390,7 +390,7 @@ pub fn panes(app: &mut App, body: Rect, cell: (f32, f32), overlay_open: bool, sc
     geo.scroll = scroll;
     geo.scroll.update(body, vbody.height, cell.1, focus, &rects);
     app.outer = rects.clone();
-    let all_minimized = app.tile_all && rects.is_empty() && !app.minimized.is_empty();
+    let all_minimized = app.tile_all && rects.is_empty() && !app.minimized.is_empty() && !(app.live_all() && !app.older_sessions().is_empty());
 
     // ---- pixels
     let side_focus = app.side_focus;
@@ -774,6 +774,8 @@ pub(super) mod tests {
     #[cfg(windows)]
     #[test]
     fn switching_layouts_and_clicking_a_summary_routes_input_to_that_session() {
+        use bro_core::config::SessionsView;
+        use crate::app::SideHit;
         use crate::app::gui::{Gui, actions::{Action, PaneAct}, draw_all, focus::{PICTURE, UNATTACH}, mouse, scroll::Wheel};
         use crate::file_view::gui::tests::with_ui;
         use winit::event::MouseButton;
@@ -800,13 +802,29 @@ pub(super) mod tests {
             mouse::released(g, p, MouseButton::Left);
             frame(g);
         }
-        fn toggle(g: &Gui) -> Rect {
+        fn layout(view: SessionsView) -> impl Fn(&Action) -> bool {
+            move |a| matches!(a, Action::Side(SideHit::SessionsAs(v)) if *v == view)
+        }
+        fn project_toggle(g: &Gui) -> Rect {
             let mut switches = g.hits.iter().filter(|h| matches!(h.action, Action::SessionLayout { .. }));
             let h = switches.next().expect("layout toggle");
             assert!(switches.next().is_none());
             assert!(matches!(h.action, Action::SessionLayout { full_width } if full_width != g.app.full_width));
             assert_eq!((h.rect.w, h.rect.h), (30.0, 30.0));
+            assert!(!g.hits.iter().any(|h| matches!(h.action, Action::Side(SideHit::Within(_)))), "a project shows all of its own");
             h.rect
+        }
+        /// The switch over the live sessions, whichever of its three is lit.
+        fn toggle(g: &Gui) -> Rect {
+            let at: Vec<Rect> = SessionsView::EVERY.iter().map(|v| {
+                let mut hits = g.hits.iter().filter(|h| layout(*v)(&h.action));
+                let r = hits.next().expect("in the switch").rect;
+                assert!(hits.next().is_none());
+                r
+            }).collect();
+            assert!(!g.hits.iter().any(|h| matches!(h.action, Action::SessionLayout { .. })), "one switch");
+            assert!(g.hits.iter().any(|h| matches!(h.action, Action::Side(SideHit::Within(_)))), "and the time filter beside it");
+            Rect { w: at[2].right() - at[0].x, ..at[0] }
         }
 
         let mut g = Gui::new(workspace(), proxy());
@@ -824,7 +842,7 @@ pub(super) mod tests {
         mouse::released(&mut g, track.origin(), MouseButton::Left);
         frame(&mut g);
         assert_eq!(g.layout.scroll.offset, 0.0);
-        click(&mut g, |a| matches!(a, Action::SessionLayout { full_width: true }));
+        click(&mut g, layout(SessionsView::Full));
         assert_eq!(toggle(&g), icon);
         let target = g.layout.panes.iter().rev().find(|b| b.folded && g.app.focus_view(b.id)).unwrap().id;
         let p = g.layout.body.origin();
@@ -875,19 +893,19 @@ pub(super) mod tests {
         g.pointer = None;
         g.app.stack_zoom = false;
         frame(&mut g);
-        click(&mut g, |a| matches!(a, Action::SessionLayout { full_width: false }));
+        click(&mut g, layout(SessionsView::Grid));
         assert!(!g.layout.full_width && g.layout.shows_content(target));
 
-        // A project's tab row carries the same toggle, without a second toolbar.
+        // A project's tab row carries a toggle of its own, without a second toolbar.
         let key = g.app.tile_groups().into_iter().find(|(key, ..)| g.app.tile_ids(Some(key)).len() > 1).unwrap().0;
         assert!(g.app.show_project_tiles(&key, None));
         frame(&mut g);
-        let icon = toggle(&g);
+        let icon = project_toggle(&g);
         assert!(g.layout.strip.contains(icon.center()));
         assert_eq!(g.layout.body.y, g.layout.strip.bottom());
         click(&mut g, |a| matches!(a, Action::SessionLayout { full_width: true }));
         assert!(g.layout.full_width);
-        assert_eq!(toggle(&g), icon);
+        assert_eq!(project_toggle(&g), icon);
     }
 
     #[test]

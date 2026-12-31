@@ -1,14 +1,16 @@
 //! All sessions on desktop. Project tiles match the sidebar, agent marks match
 //! the session tabs. A wide window also shows details for the selected row.
 
-use super::{Entry, Filter, Outcome, SessionList, State, ago, empty_words};
+use super::{Entry, Filter, Outcome, SessionList, State, ago, empty_words, older_since, older_words};
 use crate::app::gui::{Look, project_icon};
 use crate::app::gui::actions::Action;
 use crate::app::gui::asks;
 use crate::app::gui::kit::brand::{self, Mark};
 use crate::app::gui::kit::{Cursor, Style, Ui, radius, size, weight, widgets};
+use crate::app::gui::kit::motion::Spring;
 use crate::launcher::gui as page;
 use crate::layout::PaneId;
+use bro_core::config::{Recency, SessionsView};
 use bro_gfx::text::Align;
 use bro_gfx::{Color, Point, Rect};
 use crossterm::event::KeyModifiers;
@@ -22,8 +24,12 @@ const FIELD: usize = 5;
 const AREA: usize = 6;
 const CLEAR: usize = 7;
 const FULL_WIDTH: usize = 8;
+/// the list, picked in the view switch while it shows already
+const LIST: usize = 9;
 /// + the filter's place in [`Filter::EVERY`]
 pub(crate) const FILTER: usize = 10;
+/// + the time's place in [`Recency::EVERY`]
+pub(crate) const WITHIN: usize = 20;
 /// + the row's place in the list
 pub(crate) const ROW: usize = 1000;
 
@@ -35,11 +41,15 @@ const COLUMNS_H: f32 = 36.0;
 const STATE_W: f32 = 122.0;
 const UPDATED_W: f32 = 72.0;
 const PREVIEW_MIN: f32 = 968.0;
+/// the ones the time filter leaves out, after the last row
+const OLDER_H: f32 = 52.0;
 
 const I_ALERT: &str = "\u{F0026}";
 const I_DONE: &str = "\u{F012C}";
 pub(crate) const I_GRID: &str = "\u{F0570}";
 pub(crate) const I_LIST: &str = "\u{F0572}";
+/// a list of rows, against [`I_LIST`]'s one column of sessions
+const I_ROWS: &str = "\u{F0279}";
 const I_FOLDER: &str = "\u{F0256}";
 const I_BRANCH: &str = "\u{F062C}";
 const I_CLOCK: &str = "\u{F0954}";
@@ -76,6 +86,7 @@ pub(crate) fn click(v: &mut SessionList, n: usize, _p: Point, _mods: KeyModifier
             v.set_filter(Filter::EVERY[n - FILTER]);
             Outcome::None
         }
+        n if (WITHIN..WITHIN + Recency::EVERY.len()).contains(&n) => Outcome::Within(Recency::EVERY[n - WITHIN]),
         n if n >= END_ROW => middle(v, n, count),
         n if n >= ROW => {
             let Some(pane) = painted_row(v, n - ROW) else { return Outcome::None };
@@ -133,36 +144,142 @@ fn project_tile(ui: &mut Ui, r: Rect, e: &Entry, look: Look) {
     }
 }
 
-fn heading(ui: &mut Ui, head: Rect, many: bool) {
+/// A row of choices in `r`, the chosen one raised on a thumb that slides to it (the phone's time filter does the
+/// same). `widths`: each choice's; they fill `r`.
+fn choices(ui: &mut Ui, r: Rect, key: &'static str, picks: &[(&str, Option<&str>, f32)], chosen: usize, act: impl Fn(usize) -> Action) -> Option<(usize, Rect)> {
     let t = ui.t;
+    widgets::control(ui, r, t.control);
+    let mut x = r.x + 2.0;
+    let cells: Vec<Rect> = picks.iter().map(|(.., w)| {
+        let c = Rect::new(x, r.y + 2.0, *w, r.h - 4.0);
+        x += w;
+        c
+    }).collect();
+    if let Some(at) = cells.get(chosen) {
+        let thumb = ui.glide(key, chosen, *at, Spring::GLIDE);
+        ui.panel(thumb, radius::CONTROL - 1.0, if t.light { Color::WHITE } else { t.text.with_alpha(0.09) }, t.stroke);
+    }
+    let mut over = None;
+    for (i, ((label, icon, _), c)) in picks.iter().zip(&cells).enumerate() {
+        let on = i == chosen;
+        let hot = ui.hover_amount((key, i), *c);
+        if !on && hot > 0.0 {
+            ui.round(*c, radius::CONTROL - 1.0, t.text.with_alpha(0.045 * hot));
+        }
+        let ink = if on { t.text } else { t.muted.mix(t.text, 0.45 * hot) };
+        let style = Style::new(size::SMALL, if on { weight::SEMIBOLD } else { weight::MEDIUM }, ink);
+        match icon {
+            Some(icon) if label.is_empty() => ui.icon(*c, icon, size::BODY, ink),
+            Some(icon) => {
+                ui.icon(Rect::new(c.x + 10.0, c.y, 15.0, c.h), icon, size::BODY, ink);
+                ui.label_in(Rect::new(c.x + 31.0, c.y, c.w - 33.0, c.h), label, style, Align::Left);
+            }
+            None => { ui.label_in(*c, label, style, Align::Center); }
+        }
+        ui.hit(*c, act(i));
+        if hot > 0.5 { over = Some((i, *c)); }
+    }
+    over
+}
+
+/// How wide the time filter is by itself (it stretches when it has a line of its own).
+pub(crate) const TIME_W: f32 = 6.0 * 40.0 + 4.0;
+
+/// How far back All sessions looks: 4 hours to a week, or everything running.
+pub(crate) fn time_filter(ui: &mut Ui, r: Rect, within: Recency, act: impl Fn(usize) -> Action) {
+    let each = (r.w - 4.0) / Recency::EVERY.len() as f32;
+    let picks = Recency::EVERY.map(|w| (w.label(), None, each));
+    let chosen = Recency::EVERY.iter().position(|w| *w == within).unwrap_or(0);
+    if let Some((i, c)) = choices(ui, r, "sessions-within", &picks, chosen, act) {
+        let tip = match Recency::EVERY[i] {
+            Recency::All => "Every running session".to_owned(),
+            w => format!("Used in {}", w.window()),
+        };
+        widgets::tooltip_under(ui, c, &tip, 280.0);
+    }
+}
+
+fn switch_picks(ui: &mut Ui, labels: bool) -> [(&'static str, Option<&'static str>, f32); 3] {
+    [(SessionsView::List, I_ROWS), (SessionsView::Grid, I_GRID), (SessionsView::Full, I_LIST)].map(|(view, icon)| {
+        let label = if labels { view.label() } else { "" };
+        let w = if labels { ui.measure(label, Style::new(size::SMALL, weight::SEMIBOLD, ui.t.text)).ceil() + 42.0 } else { 34.0 };
+        (label, Some(icon), w)
+    })
+}
+
+/// How wide the view switch is, with its names or as icons alone.
+pub(crate) fn switch_width(ui: &mut Ui, labels: bool) -> f32 {
+    switch_picks(ui, labels).iter().map(|(.., w)| w).sum::<f32>() + 4.0
+}
+
+/// All sessions as a list, or the sessions themselves: side by side, or in one column.
+pub(crate) fn view_switch(ui: &mut Ui, r: Rect, labels: bool, view: SessionsView, act: impl Fn(SessionsView) -> Action) {
+    let picks = switch_picks(ui, labels);
+    let chosen = SessionsView::EVERY.iter().position(|v| *v == view).unwrap_or(0);
+    if let Some((i, c)) = choices(ui, r, "sessions-view", &picks, chosen, |i| act(SessionsView::EVERY[i])) {
+        let tip = ["Search and details", "Sessions side by side · Ctrl+T in the list", "One open session, the rest as rows"][i];
+        let tip = if labels { tip.to_owned() } else { format!("{} · {tip}", SessionsView::EVERY[i].label()) };
+        widgets::tooltip_under(ui, c, &tip, 300.0);
+    }
+}
+
+/// The title, how far back the list looks, and the ways to see the sessions. Returns its bottom: a page too narrow
+/// for the time filter up here gives it a line of its own.
+fn heading(v: &SessionList, ui: &mut Ui, head: Rect) -> f32 {
+    let t = ui.t;
+    let many = v.entries.len() > 1;
     let close = Rect::new(head.right() - 32.0, head.y + 2.0, 32.0, 32.0);
     if widgets::icon_button(ui, close, page::I_CLOSE, t.muted, Action::Overlay(CLOSE)) {
         widgets::tooltip(ui, close, "Back to workspace · Esc");
     }
-    let mut right = close.x - 8.0;
-    for (label, glyph, kind, target, tip) in [
-        ("New session", "\u{F0415}", widgets::Kind::Secondary, NEW, "New session"),
-        ("Tile all", I_GRID, widgets::Kind::Ghost, TILES, "Tile all sessions · Ctrl+T"),
-        ("Full width", I_LIST, widgets::Kind::Ghost, FULL_WIDTH, "Show all sessions in one column"),
-    ] {
-        if matches!(target, TILES | FULL_WIDTH) && !many {
-            continue;
+    const NEW_LABEL: &str = "New session";
+    let title = Style::new(20.0, weight::SEMIBOLD, t.text);
+    let title_w = ui.measure("All sessions", title).ceil();
+    let new_w = widgets::button_width(ui, NEW_LABEL);
+    let (wide, tight) = (switch_width(ui, true), switch_width(ui, false));
+    let room = close.x - 8.0 - head.x;
+    // names go first, then New session's, then the time filter takes its own line
+    let mut fits = None;
+    for time in [true, false] {
+        for (labels, new) in [(true, true), (false, true), (false, false)] {
+            let need = title_w + 16.0
+                + if time { TIME_W + 16.0 } else { 0.0 }
+                + if many { (if labels { wide } else { tight }) + 8.0 } else { 0.0 }
+                + if new { new_w } else { 32.0 };
+            if need <= room && fits.is_none() {
+                fits = Some((time, labels, new));
+            }
         }
-        let w = widgets::button_width(ui, label);
-        // Leave space for both layout switches, even beside a wide sidebar.
-        let reserve = if many { match target { NEW => 80.0, TILES => 40.0, _ => 0.0 } } else { 0.0 };
-        let compact = right - w < head.x + 142.0 + reserve;
-        if compact && right - 32.0 < head.x + 72.0 { break; }
-        let width = if compact { 32.0 } else { w };
-        let b = Rect::new(right - width, head.y + 2.0, width, 32.0);
-        let action = Action::Overlay(target);
-        let hot = if compact { widgets::icon_button(ui, b, glyph, t.text, action) } else { widgets::button(ui, b, label, kind, action) };
-        if hot {
-            widgets::tooltip(ui, b, tip);
-        }
-        right = b.x - 8.0;
     }
-    ui.label_in(Rect { w: right - head.x, ..head }, "All sessions", Style::new(20.0, weight::SEMIBOLD, t.text), Align::Left);
+    let (time, labels, new) = fits.unwrap_or((false, false, false));
+    let w = if new { new_w } else { 32.0 };
+    let b = Rect::new(close.x - 8.0 - w, head.y + 2.0, w, 32.0);
+    if new {
+        widgets::button(ui, b, NEW_LABEL, widgets::Kind::Secondary, Action::Overlay(NEW));
+    } else if widgets::icon_button(ui, b, "\u{F0415}", t.text, Action::Overlay(NEW)) {
+        widgets::tooltip(ui, b, NEW_LABEL);
+    }
+    let mut right = b.x - 8.0;
+    if many {
+        let w = if labels { wide } else { tight };
+        let r = Rect::new(right - w, head.y + 2.0, w, 32.0);
+        view_switch(ui, r, labels, SessionsView::List, |view| Action::Overlay(match view {
+            SessionsView::List => LIST,
+            SessionsView::Grid => TILES,
+            SessionsView::Full => FULL_WIDTH,
+        }));
+        right = r.x - 8.0;
+    }
+    ui.label_in(Rect { w: (right - head.x).max(1.0), ..head }, "All sessions", title, Align::Left);
+    let act = |i| Action::Overlay(WITHIN + i);
+    if time {
+        time_filter(ui, Rect::new(head.x + title_w + 16.0, head.y + 2.0, TIME_W, 32.0), v.within, act);
+        head.bottom()
+    } else {
+        let r = Rect::new(head.x, head.bottom() + 8.0, head.w, 32.0);
+        time_filter(ui, r, v.within, act);
+        r.bottom()
+    }
 }
 
 /// Keep search available even when it needs a line of its own.
@@ -242,15 +359,15 @@ pub(crate) fn draw(v: &mut SessionList, ui: &mut Ui, area: Rect, marks: &[Marks]
         inner.w = 1540.0;
     }
     let head = Rect { h: HEAD_H, ..inner };
-    heading(ui, head, v.entries.len() > 1);
-    let top = toolbar(v, ui, Rect { y: head.bottom() + 12.0, ..inner }, focused);
+    let below = heading(v, ui, head);
+    let top = toolbar(v, ui, Rect { y: below + 12.0, ..inner }, focused);
     let footer_h = if inner.h >= 302.0 { page::FOOTER_H } else { 0.0 };
     let main = Rect::new(inner.x, top, inner.w, (inner.bottom() - footer_h - top).max(0.0));
     if footer_h > 0.0 {
         let footer = Rect::new(inner.x, main.bottom() + 8.0, inner.w, footer_h - 8.0);
         ui.hline(inner.x, main.bottom(), inner.w, t.hairline);
         let esc = if v.query.is_empty() { "back" } else { "clear search" };
-        let first = page::hints(ui, footer, &[("⏎", "open"), ("↑↓", "move"), ("del", "close session"), ("tab", "filter"), ("esc", esc)]);
+        let first = page::hints(ui, footer, &[("⏎", "open"), ("↑↓", "move"), ("del", "close session"), ("tab", "status"), ("←→", "time"), ("esc", esc)]);
         if first.w > 0.0 {
             ui.hit(first, Action::Overlay(OPEN));
         }
@@ -258,9 +375,14 @@ pub(crate) fn draw(v: &mut SessionList, ui: &mut Ui, area: Rect, marks: &[Marks]
     let columns = if main.h >= 2.0 * ROW_H + COLUMNS_H { COLUMNS_H } else { 0.0 };
     v.set_rows(((main.h - columns) / ROW_H).floor() as usize);
     let view = v.view();
+    let older = v.older();
     if view.is_empty() {
-        let msg = Rect { h: main.h.min(150.0), ..main };
-        ui.label_in(msg, empty_words(v), Style::new(size::BODY, weight::MEDIUM, t.muted), Align::Center);
+        if older > 0 {
+            quiet(ui, main, &empty_words(v), older, v.within, Action::Overlay(WITHIN + Recency::EVERY.len() - 1));
+        } else {
+            let msg = Rect { h: main.h.min(150.0), ..main };
+            ui.label_in(msg, &empty_words(v), Style::new(size::BODY, weight::MEDIUM, t.muted), Align::Center);
+        }
         return true;
     }
     let sel = view.iter().position(|e| Some(e.pane) == v.sel);
@@ -272,9 +394,21 @@ pub(crate) fn draw(v: &mut SessionList, ui: &mut Ui, area: Rect, marks: &[Marks]
         draw_preview(ui, preview, view[k], marks_for(marks, view[k]), k);
     }
     ui.hit_with(list, Action::Overlay(AREA), Cursor::Default);
-    draw_rows(ui, list, columns, &view, sel, marks);
+    draw_rows(ui, list, columns, &view, sel, marks, (older, v.within));
     v.painted = view.iter().map(|e| e.pane).collect();
     true
+}
+
+/// Nothing in the time it looks back, and there are older ones: say so in the middle of `r`, with a way to them.
+pub(crate) fn quiet(ui: &mut Ui, r: Rect, words: &str, older: usize, within: Recency, all: Action) {
+    let t = ui.t;
+    const SHOW_ALL: &str = "Show all sessions";
+    let top = r.y + ((r.h - 100.0) / 2.0).clamp(0.0, 150.0);
+    ui.label_in(Rect::new(r.x, top, r.w, 24.0), words, Style::new(size::TITLE, weight::SEMIBOLD, t.text), Align::Center);
+    let hint = format!("{} {} {}", older_words(older), if older == 1 { "was" } else { "were" }, older_since(within));
+    ui.label_in(Rect::new(r.x, top + 26.0, r.w, 20.0), &hint, Style::new(size::BODY, weight::REGULAR, t.muted), Align::Center);
+    let w = widgets::button_width(ui, SHOW_ALL);
+    widgets::button(ui, Rect::new(r.center().x - w / 2.0, top + 62.0, w, 32.0), SHOW_ALL, widgets::Kind::Secondary, all);
 }
 
 /// The title can already be the login and model. Avoid printing them twice.
@@ -363,7 +497,7 @@ pub(crate) fn row_contents(ui: &mut Ui, rr: Rect, e: &Entry, (agent, project): (
     }
 }
 
-fn draw_rows(ui: &mut Ui, list: Rect, columns: f32, view: &[&Entry], sel: Option<usize>, marks: &[Marks]) {
+fn draw_rows(ui: &mut Ui, list: Rect, columns: f32, view: &[&Entry], sel: Option<usize>, marks: &[Marks], (older, within): (usize, Recency)) {
     let t = ui.t;
     let Columns { separate, project_w, state_w, age_w, right, state_x, left, session_x } = columns_for(list);
     if columns > 0.0 {
@@ -382,7 +516,7 @@ fn draw_rows(ui: &mut Ui, list: Rect, columns: f32, view: &[&Entry], sel: Option
         ui.hline(list.x, list.y + columns, list.w, t.hairline);
     }
     let rows = Rect::new(list.x, list.y + columns, list.w, list.h - columns);
-    let content = view.len() as f32 * ROW_H;
+    let content = view.len() as f32 * ROW_H + if older > 0 { OLDER_H } else { 0.0 };
     let off = page::scroll(ui, "sessions", sel.map(|i| (i as f32 * ROW_H, ROW_H)), content, rows.h);
     let first = (off / ROW_H).floor() as usize;
     let last = ((off + rows.h) / ROW_H).ceil() as usize;
@@ -409,6 +543,18 @@ fn draw_rows(ui: &mut Ui, list: Rect, columns: f32, view: &[&Entry], sel: Option
         if hover > 0.5 {
             widgets::tooltip(ui, close, "Close session");
         }
+    }
+    if older > 0 {
+        let r = Rect::new(rows.x, rows.y + view.len() as f32 * ROW_H - off, rows.w, OLDER_H);
+        let line = Rect::new(r.x, r.y + 6.0, r.w, r.h - 12.0);
+        let hot = ui.hover_amount("sessions-older", line);
+        ui.round(line, radius::CONTROL + 2.0, t.hover.fade(hot));
+        let st = Style::new(size::SMALL, weight::MEDIUM, t.muted);
+        let action = ui.measure("Show all", st.weight(weight::SEMIBOLD)).ceil();
+        let show = Rect::new(line.right() - 14.0 - action, line.y, action + 2.0, line.h);
+        ui.label_in(show, "Show all", st.weight(weight::SEMIBOLD).color(t.text.mix(t.muted, 0.2 * (1.0 - hot))), Align::Left);
+        ui.label_in(Rect::new(left, line.y, show.x - 12.0 - left, line.h), &format!("{} · {}", older_words(older), older_since(within)), st, Align::Left);
+        ui.hit(line, Action::Overlay(WITHIN + Recency::EVERY.len() - 1));
     }
     ui.unclip();
     let vis = 0.5 + 0.5 * ui.hover_amount("sessions-bar", rows);
@@ -572,6 +718,38 @@ mod tests {
         v.set_filter(Filter::Working);
         assert_eq!(close(&mut v, 1), Outcome::None, "ignore a stale target");
         assert_eq!(middle(&v, FILTER, 1), Outcome::None);
+    }
+
+    #[test]
+    fn the_time_filter_and_the_view_switch_stay_clear_of_everything_at_any_width() {
+        let mut v = list();
+        v.entries[4].used_secs = 9 * 3600;
+        v.set_within(Recency::H8);
+        for w in [330.0, 420.0, 620.0, 760.0, 900.0, 1100.0, 1700.0] {
+            let (_, hits) = with_ui("graphite", w, 700.0, |ui| {
+                draw(&mut v, ui, ui.screen, &[], true);
+            });
+            let at = |n: usize| hits.iter().find(|h| matches!(h.action, Action::Overlay(m) if m == n)).map(|h| h.rect).unwrap_or_else(|| panic!("target {n} at {w}"));
+            let mut top: Vec<Rect> = [CLOSE, NEW, LIST, TILES, FULL_WIDTH].into_iter().map(at).collect();
+            top.extend((0..Recency::EVERY.len()).map(|i| at(WITHIN + i)));
+            top.extend((0..Filter::EVERY.len()).map(|i| Rect { x: at(FILTER + i).x + 8.0, w: 4.0, ..at(FILTER + i) }));
+            for (i, a) in top.iter().enumerate() {
+                assert!(a.x >= 0.0 && a.right() <= w && a.w > 0.0, "{w}: {a:?}");
+                assert!(top[i + 1..].iter().all(|b| !a.inset(0.5).intersects(&b.inset(0.5))), "{w}: {a:?} under another");
+            }
+            assert!(!targets(&hits).contains(&(ROW + 4)), "the older one isn't a row");
+        }
+        let p = Point::new(0.0, 0.0);
+        assert_eq!(click(&mut v, WITHIN, p, KeyModifiers::NONE, 1), Outcome::Within(Recency::H4));
+        assert_eq!(click(&mut v, WITHIN + 5, p, KeyModifiers::NONE, 1), Outcome::Within(Recency::All));
+        assert_eq!(click(&mut v, LIST, p, KeyModifiers::NONE, 1), Outcome::None);
+        // nothing used lately: the page still offers the older ones
+        for e in &mut v.entries { e.used_secs = 9 * 3600; }
+        v.set_within(Recency::H4);
+        let (_, hits) = with_ui("paper", 900.0, 600.0, |ui| {
+            draw(&mut v, ui, ui.screen, &[], true);
+        });
+        assert_eq!(hits.iter().filter(|h| matches!(h.action, Action::Overlay(n) if n == WITHIN + 5)).count(), 2, "All, and the button under the message");
     }
 
     #[test]

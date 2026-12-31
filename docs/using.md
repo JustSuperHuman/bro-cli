@@ -26,9 +26,9 @@ The other starters are **Plain English**, **Keep It Short**, **Step by Step**, *
 Run `bro --tui`. **New session** and **All sessions** stay at the top of the sidebar. When the sidebar is hidden, both buttons move above the workspace.
 
 - **New session** (`Alt+N`) opens the launcher. Choose a folder with `Alt+P`, change agents with ← and →, and pick a provider with ↑ and ↓. Press Enter to choose a model if needed, then press Enter to launch. **Continue** reopens a past session.
-- **All sessions** (`Alt+0`) shows running sessions, with requests for you first. Type to search and press Tab to filter by status. Use ↑ and ↓ to select a row. A wide terminal shows details beside the list. Press Enter to open the session and `Alt+0` to return to the list.
+- **All sessions** (`Alt+0`) shows running sessions, with requests for you first. Type to search and press Tab to filter by status. Press ← or → to keep the sessions used in the last 4 hours, 8 hours, day, two days or week. Use ↑ and ↓ to select a row. A wide terminal shows details beside the list. Press Enter to open the session and `Alt+0` to return to the list.
 - To start another session in the same project, select a row and press `Alt+N`. Back out with Esc or use `Alt+0` to return to your search.
-- In the list, **Full width** (`Ctrl+F`) expands the selected terminal and shows a summary for each neighbour. Click a summary or press `Alt+J` or `Alt+K` to switch sessions. Choose **Grid** to see the terminals side by side. **Tile all** (`Ctrl+T`) opens the grid directly from the list.
+- In the list, **Full width** (`Ctrl+F`) expands the selected terminal and shows a summary for each neighbour. Click a summary or press `Alt+J` or `Alt+K` to switch sessions. **Grid** (`Ctrl+T`) shows the terminals side by side. Over both, the same time filter keeps the sessions used lately, and **List** goes back to the rows. Bro remembers the time and the view you picked.
 
 ## New session
 

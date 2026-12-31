@@ -726,6 +726,8 @@ fn draw_footer(app: &mut App, ui: &mut Ui, r: Rect, usage: &[crate::app::side_vi
             let h = ui.hover_amount("tile-row", row);
             ui.round(row, radius::CONTROL, t.hover.fade(h));
             ui.icon(Rect::new(row.x + 6.0, row.y, 18.0, row.h), "\u{F05AF}", size::BODY, t.muted.mix(t.text, h));
+            // (as many as that shows: the time filter applies)
+            let sessions = sessions - app.older_in(&app.sidebar_model_at(Some(ui.now))).len().min(sessions);
             ui.label_in(Rect::new(row.x + 28.0, row.y, row.w - 100.0, row.h), &format!("Tile all · {sessions}"), Style::new(size::SMALL, weight::MEDIUM, t.text.mix(t.muted, 0.3)), Align::Left);
             let k = app.keymap.primary(crate::keymap::Act::TileAll);
             if !k.is_empty() && !app.alt_hints() {

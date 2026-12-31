@@ -1,9 +1,11 @@
 //! All sessions: every running session in one list (the sidebar's All sessions, alt+0), filling the body beside
 //! the sidebar the way the new-session screen does. Each row says what the session is, where it runs, what it's
 //! doing (needs you, working, done, idle) and what that's about; the ones that need you come first. Type to
-//! search, Tab switches status filters, Delete closes the selected session. Enter (or a second
+//! search, Tab switches status filters, ← and → pick how far back it looks (4 hours to a week, or all of them, as
+//! the phone's chat list does), Delete closes the selected session. Enter (or a second
 //! click) opens a session on its own; the back arrow before its tabs, the mouse's back button or All sessions
-//! again comes back here, on the row you left.
+//! again comes back here, on the row you left. The same sessions show live, tiled or in one column, from its
+//! Grid and Full width (see `app/session_list.rs`).
 
 /// Drawn by the desktop app (`bro gui`).
 #[cfg(feature = "gui")]
@@ -13,6 +15,7 @@ use crate::layout::PaneId;
 use crate::theme::Theme;
 use crate::ui::{self, fg, muted};
 use bro_core::Harness;
+use bro_core::config::Recency;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     Frame,
@@ -68,6 +71,8 @@ pub(crate) struct Entry {
     pub cwd: String,
     /// seconds since it last did anything
     pub updated_secs: u64,
+    /// seconds since it was last used, as the time filter counts it: 0 while it works
+    pub used_secs: u64,
     /// seconds since it opened
     pub open_secs: u64,
     /// its subagents and background tasks still at work
@@ -133,10 +138,12 @@ pub(crate) enum Outcome {
     Open(PaneId),
     /// Close the named session, leaving the list open.
     CloseSession(PaneId),
-    /// every session tiled
+    /// the sessions the time filter leaves, tiled
     Tiles,
     /// One column with the selected session open inline.
     FullWidth,
+    /// look this far back
+    Within(Recency),
     /// the new-session screen
     New,
 }
@@ -147,6 +154,7 @@ enum Hit {
     Row(PaneId),
     CloseSession(PaneId),
     Filter(Filter),
+    Within(Recency),
     Close,
     Tiles,
     FullWidth,
@@ -160,6 +168,8 @@ pub(crate) struct SessionList {
     /// the row the keys are on
     pub sel: Option<PaneId>,
     pub filter: Filter,
+    /// how far back it looks
+    pub within: Recency,
     /// what you typed to search
     pub query: String,
     /// rows a page holds, as last drawn
@@ -173,16 +183,16 @@ pub(crate) struct SessionList {
     painted: Vec<PaneId>,
 }
 
-fn filtered<'a>(entries: &'a [Entry], filter: Filter, query: &str) -> Vec<&'a Entry> {
+fn filtered<'a>(entries: &'a [Entry], filter: Filter, within: Recency, query: &str) -> Vec<&'a Entry> {
     let query = query.trim().to_lowercase();
-    entries.iter().filter(|e| filter.takes(e.state) && e.matches(&query)).collect()
+    entries.iter().filter(|e| within.admits(e.used_secs) && filter.takes(e.state) && e.matches(&query)).collect()
 }
 
 impl SessionList {
     /// The list with the keys on `sel` (the session you're on).
     pub fn new(sel: Option<PaneId>) -> SessionList {
         SessionList {
-            entries: vec![], sel, filter: Filter::All, query: String::new(), rows: 1, top: 0, hits: vec![],
+            entries: vec![], sel, filter: Filter::All, within: Recency::All, query: String::new(), rows: 1, top: 0, hits: vec![],
             #[cfg(feature = "gui")]
             painted: vec![],
         }
@@ -194,14 +204,19 @@ impl SessionList {
         self.settle();
     }
 
-    /// The sessions the filter and the search leave.
+    /// The sessions the filters and the search leave.
     pub fn view(&self) -> Vec<&Entry> {
-        filtered(&self.entries, self.filter, &self.query)
+        filtered(&self.entries, self.filter, self.within, &self.query)
     }
 
-    /// How many sessions `filter` holds (whatever the search says).
+    /// How many sessions `filter` holds in the time it looks back (whatever the search says).
     pub fn count(&self, filter: Filter) -> usize {
-        self.entries.iter().filter(|e| filter.takes(e.state)).count()
+        self.entries.iter().filter(|e| self.within.admits(e.used_secs) && filter.takes(e.state)).count()
+    }
+
+    /// How many more there would be with no time filter.
+    pub fn older(&self) -> usize {
+        filtered(&self.entries, self.filter, Recency::All, &self.query).len() - self.view().len()
     }
 
     pub fn selected(&self) -> Option<&Entry> {
@@ -225,6 +240,18 @@ impl SessionList {
     pub fn set_filter(&mut self, filter: Filter) {
         self.filter = filter;
         self.settle();
+    }
+
+    pub fn set_within(&mut self, within: Recency) {
+        self.within = within;
+        self.settle();
+    }
+
+    /// The next time filter along, stopping at the ends.
+    fn step_within(&self, d: i32) -> Outcome {
+        let at = Recency::EVERY.iter().position(|r| *r == self.within).unwrap_or(0) as i32;
+        let to = Recency::EVERY[(at + d).clamp(0, Recency::EVERY.len() as i32 - 1) as usize];
+        if to == self.within { Outcome::None } else { Outcome::Within(to) }
     }
 
     fn cycle_filter(&mut self, d: i32) {
@@ -307,8 +334,10 @@ impl SessionList {
             KeyCode::PageUp => self.move_by(-page),
             KeyCode::Home => self.edge(false),
             KeyCode::End => self.edge(true),
-            KeyCode::Tab | KeyCode::Right => self.cycle_filter(1),
-            KeyCode::BackTab | KeyCode::Left => self.cycle_filter(-1),
+            KeyCode::Tab => self.cycle_filter(1),
+            KeyCode::BackTab => self.cycle_filter(-1),
+            KeyCode::Right => return self.step_within(1),
+            KeyCode::Left => return self.step_within(-1),
             KeyCode::Char('t') if ctrl => return Outcome::Tiles,
             KeyCode::Char('f') if ctrl => return Outcome::FullWidth,
             KeyCode::Char('u') if ctrl => {
@@ -341,6 +370,7 @@ impl SessionList {
                 _ if button == MouseButton::Middle => {}
                 Some(Hit::Row(pane)) => return self.pick(pane),
                 Some(Hit::Filter(f)) => self.set_filter(f),
+                Some(Hit::Within(r)) => return Outcome::Within(r),
                 Some(Hit::Close) => return Outcome::Close,
                 Some(Hit::Tiles) => return Outcome::Tiles,
                 Some(Hit::FullWidth) => return Outcome::FullWidth,
@@ -362,9 +392,30 @@ pub(crate) fn ago(secs: u64) -> String {
     }
 }
 
+/// "3 older sessions": how many the time filter leaves out.
+pub(crate) fn older_words(older: usize) -> String {
+    format!("{older} older {}", if older == 1 { "session" } else { "sessions" })
+}
+
+/// What the ones it leaves out have in common: "last used more than 4 hours ago".
+pub(crate) fn older_since(within: Recency) -> String {
+    format!("last used more than {} ago", within.span())
+}
+
 /// What to say when no row shows.
-pub(crate) fn empty_words(v: &SessionList) -> &'static str {
-    if v.entries.is_empty() {
+pub(crate) fn empty_words(v: &SessionList) -> String {
+    if v.older() > 0 {
+        let window = v.within.window();
+        return match v.filter {
+            _ if !v.query.trim().is_empty() => format!("No match in {window}"),
+            Filter::All => format!("No sessions used in {window}"),
+            Filter::NeedsYou => format!("Nothing from {window} needs you"),
+            Filter::Working => format!("Nothing from {window} is working"),
+            Filter::Done => format!("Nothing finished in {window}"),
+            Filter::Idle => format!("No idle sessions from {window}"),
+        };
+    }
+    let words = if v.entries.is_empty() {
         "No sessions are running"
     } else if !v.query.trim().is_empty() {
         "No session matches that search"
@@ -376,8 +427,35 @@ pub(crate) fn empty_words(v: &SessionList) -> &'static str {
             Filter::Idle => "No idle sessions",
             Filter::All => "No sessions are running",
         }
-    }
+    };
+    words.into()
 }
+
+/// The time filter as one row of choices ending at `right` (or starting at `left` when that's all the room there
+/// is), and where each one is: shared by the list and the live view.
+pub(crate) fn time_strip(f: &mut Frame, row: Rect, within: Recency, hover: Option<Position>, t: &Theme) -> Vec<(Rect, Recency)> {
+    let mut x = row.right().saturating_sub(TIME_W).max(row.x);
+    let mut hits = vec![];
+    for r in Recency::EVERY {
+        let text = format!(" {} ", r.label());
+        let at = Rect { x, width: ui::width(&text) as u16, height: 1, ..row };
+        if at.right() > row.right() { break; }
+        let style = if r == within {
+            ui::band_style(t.accent, true, t).add_modifier(Modifier::BOLD)
+        } else if hover.is_some_and(|p| at.contains(p)) {
+            ui::bold_accent(t)
+        } else {
+            muted(t)
+        };
+        ui::line(f, at, vec![Span::styled(text, style)]);
+        hits.push((at, r));
+        x += at.width;
+    }
+    hits
+}
+
+/// How wide [`time_strip`] is: every label and a space either side.
+pub(crate) const TIME_W: u16 = 27;
 
 /// A state's mark and colour in the terminal: each its own shape, so they read without colour too.
 fn state_mark(state: State, time: f64, t: &Theme) -> (&'static str, Color) {
@@ -464,7 +542,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &mut SessionList, t: &Theme, time: f64
     if inner.height < 5 || inner.width < 20 {
         return;
     }
-    let inner = ui::hint_line(f, inner, &[("⏎", "open"), ("↑↓", "move"), ("tab", "filter"), ("^f", "full width"), ("^t", "tile all"), ("del", "close session"), ("esc", "back")], t);
+    let inner = ui::hint_line(f, inner, &[("⏎", "open"), ("↑↓", "move"), ("tab", "status"), ("←→", "time"), ("^f", "full width"), ("^t", "grid"), ("del", "close session"), ("esc", "back")], t);
     let row = |y: u16| Rect { y, height: 1, ..inner };
 
     // Reserve a toolbar so a long filter label never hides New session or the layout controls.
@@ -472,7 +550,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &mut SessionList, t: &Theme, time: f64
     let tight = inner.width < 44;
     let actions = [
         (Hit::New, if tight { "+ New" } else { "+ New session" }),
-        (Hit::Tiles, if tight { "Tile" } else { "Tile all" }),
+        (Hit::Tiles, "Grid"),
         (Hit::FullWidth, if tight { "Full" } else { "Full width" }),
     ];
     let mut end = inner.right();
@@ -510,6 +588,14 @@ pub fn draw(f: &mut Frame, area: Rect, v: &mut SessionList, t: &Theme, time: f64
         v.hits.push((r, Hit::Filter(filter)));
         x += w;
     }
+    // how far back it looks: at the end of the status row, else on the one below (a row of its own under a search
+    // that already has that one)
+    let beside = x + 2 + TIME_W <= inner.right();
+    let own = !beside && !inline;
+    let line = row(inner.y + if beside { 1 } else if own { 3 } else { 2 });
+    for (r, within) in time_strip(f, if beside { line } else { Rect { width: TIME_W.min(line.width), ..line } }, v.within, None, t) {
+        v.hits.push((r, Hit::Within(within)));
+    }
     // the search
     let search = if v.query.is_empty() {
         vec![Span::styled(format!("{}type to search", ui::lead("search")), muted(t))]
@@ -521,12 +607,23 @@ pub fn draw(f: &mut Frame, area: Rect, v: &mut SessionList, t: &Theme, time: f64
     } else { row(inner.y + 2) };
     ui::line(f, search_area, search);
 
-    let mut list = Rect { y: inner.y + 3, height: inner.height.saturating_sub(3), ..inner };
+    let above = 3 + u16::from(own);
+    let mut list = Rect { y: inner.y + above, height: inner.height.saturating_sub(above), ..inner };
     if list.is_empty() { return; }
+    // the ones the time filter leaves out, under the rows
+    let older = v.older();
+    let foot = (older > 0 && list.height > 2 * ROW_H).then(|| Rect { y: list.bottom() - 1, height: 1, ..list });
+    if let Some(r) = foot {
+        list.height -= 1;
+        let mut left = vec![Span::styled(format!("  {}", older_words(older)), muted(t))];
+        if r.width >= 60 { left.push(Span::styled(format!(" · {}", older_since(v.within)), muted(t))); }
+        ui::line_lr(f, r, left, vec![Span::styled("Show all ", ui::bold_accent(t))]);
+        v.hits.push((r, Hit::Within(Recency::All)));
+    }
     let fits = (list.height / ROW_H).max(1) as usize;
     v.set_rows(fits);
     // Keep only references to the entries we display, including the selected one in the preview.
-    let view = filtered(&v.entries, v.filter, &v.query);
+    let view = filtered(&v.entries, v.filter, v.within, &v.query);
     if view.is_empty() {
         ui::line(f, row(list.y), vec![Span::styled(format!("  {}", empty_words(v)), muted(t))]);
         return;
@@ -632,6 +729,7 @@ pub(crate) mod tests {
             branch: Some("main".into()),
             cwd: "~/code".into(),
             updated_secs: 60 * pane as u64,
+            used_secs: if state == State::Working { 0 } else { 60 * pane as u64 },
             open_secs: 600,
             background: (0, 0),
             teammates: 0,
@@ -697,6 +795,62 @@ pub(crate) mod tests {
         assert!(v.view().is_empty());
         assert_eq!(v.open(), Outcome::None);
         assert_eq!(empty_words(&v), "No session matches that search");
+    }
+
+    #[test]
+    fn the_time_filter_leaves_the_sessions_used_since_and_counts_the_rest() {
+        let mut v = list();
+        for (i, hours) in [1, 100, 0, 30, 6].into_iter().enumerate() {
+            v.entries[i].used_secs = hours * 3600;
+        }
+        let shown = |v: &SessionList| v.view().iter().map(|e| e.pane).collect::<Vec<_>>();
+        assert_eq!((shown(&v).len(), v.older()), (5, 0), "all of them until you pick a time");
+        assert_eq!(key(&mut v, KeyCode::Right), Outcome::None, "All is the last choice");
+        assert_eq!(key(&mut v, KeyCode::Left), Outcome::Within(Recency::Week));
+        v.sel = Some(5);
+        v.set_within(Recency::H4);
+        assert_eq!((shown(&v), v.older()), (vec![1, 3], 3));
+        assert_eq!(v.sel, Some(1), "the keys' row was too old: the first one left");
+        assert_eq!((v.count(Filter::All), v.count(Filter::Working), v.count(Filter::Idle)), (2, 1, 0), "the tabs count what's in it");
+        assert_eq!(key(&mut v, KeyCode::Left), Outcome::None, "4 hours is the first choice");
+        assert_eq!(key(&mut v, KeyCode::Right), Outcome::Within(Recency::H8));
+        v.set_within(Recency::H8);
+        assert_eq!(shown(&v), [1, 3, 5]);
+        v.set_within(Recency::H48);
+        assert_eq!((shown(&v), v.older()), (vec![1, 3, 4, 5], 1));
+        // with nothing left it says how long it's been, by what you filtered for
+        v.set_within(Recency::H4);
+        v.set_filter(Filter::Idle);
+        assert!(shown(&v).is_empty());
+        assert_eq!((empty_words(&v).as_str(), v.older()), ("No idle sessions from the last 4 hours", 1));
+        v.paste("no such session");
+        assert_eq!((empty_words(&v).as_str(), v.older()), ("No session matches that search", 0), "older ones don't match either");
+        assert_eq!((older_words(1).as_str(), older_since(Recency::Week).as_str()), ("1 older session", "last used more than a week ago"));
+    }
+
+    #[test]
+    fn the_terminal_drawing_offers_every_time_and_the_older_sessions() {
+        let mut v = list();
+        v.entries[4].used_secs = 9 * 3600;
+        v.set_within(Recency::H8);
+        let t = crate::theme::get("paper");
+        let click = |r: Rect| MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: r.x + 1, row: r.y, modifiers: KeyModifiers::NONE };
+        for width in [34, 46, 50, 80, 110] {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+            term.draw(|f| draw(f, f.area(), &mut v, &t, 0.0)).unwrap();
+            let s = crate::testkit::dump(term.backend().buffer());
+            let at = |want: Recency| v.hits.iter().find(|(_, h)| *h == Hit::Within(want)).map(|(r, _)| *r);
+            for r in Recency::EVERY {
+                assert!(at(r).is_some_and(|r| r.right() < width), "{r:?} at {width}\n{s}");
+            }
+            assert!(s.contains("1 older session") && s.contains("Show all"), "{width}\n{s}");
+            assert!(!s.contains("Inspect service logs"), "{s}");
+            let times: Vec<Rect> = Recency::EVERY.iter().filter_map(|r| at(*r)).collect();
+            assert!(v.hits.iter().filter(|(_, h)| matches!(h, Hit::Filter(_) | Hit::New | Hit::Tiles | Hit::FullWidth)).all(|(r, _)| times.iter().all(|t| !t.intersects(*r))), "{width}\n{s}");
+            assert_eq!(v.mouse(click(times[1])), Outcome::Within(Recency::H8));
+            let older = v.hits.iter().rev().find(|(r, h)| *h == Hit::Within(Recency::All) && r.width > 10).unwrap().0;
+            assert_eq!(v.mouse(click(older)), Outcome::Within(Recency::All));
+        }
     }
 
     #[test]

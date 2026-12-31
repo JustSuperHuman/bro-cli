@@ -206,6 +206,11 @@ impl Insights {
         self.inner.snap.lock().team.clone()
     }
 
+    /// When it last said something, without cloning the rest (the time filter reads it for every session each frame).
+    pub fn last_activity_ms(&self) -> Option<i64> {
+        self.inner.snap.lock().facts.as_ref().and_then(|f| f.last_activity_ms)
+    }
+
     /// [`Snapshot::busy`] without cloning the rest.
     pub fn busy(&self) -> Option<bool> {
         self.inner.snap.lock().busy

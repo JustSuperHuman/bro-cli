@@ -6,7 +6,7 @@ use super::*;
 use std::sync::mpsc;
 
 /// A server on a folder of its own; returns the folder (the server stops with the test process).
-fn server() -> tempfile::TempDir {
+pub(crate) fn server() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let opts = bro_host::ServeOpts { dir: dir.path().to_path_buf(), version: "test".into(), idle: Duration::from_secs(120), resident: |_| false };
     std::thread::spawn(move || bro_host::serve(opts));
@@ -18,7 +18,7 @@ fn server() -> tempfile::TempDir {
     dir
 }
 
-fn connect(dir: &std::path::Path) -> bro_host::Client {
+pub(crate) fn connect(dir: &std::path::Path) -> bro_host::Client {
     connect_as(dir, bro_host::Role::Window)
 }
 
@@ -34,11 +34,11 @@ fn wait_until(what: &str, ok: impl Fn() -> bool) {
     }
 }
 
-fn shell() -> Spawn {
+pub(crate) fn shell() -> Spawn {
     Spawn { program: if cfg!(windows) { "cmd.exe".into() } else { "/bin/sh".into() }, ..Spawn::default() }
 }
 
-fn meta(svc: &Services) -> Meta {
+pub(crate) fn meta(svc: &Services) -> Meta {
     let cwd = std::env::temp_dir();
     Meta {
         sid: uuid::Uuid::new_v4().to_string(),

@@ -74,8 +74,44 @@ pub fn layout_toggle(app: &App, ui: &mut Ui, slot: Rect) {
     }
 }
 
+/// Over the live sessions of every project: how far back they go, how many that is, and the ways to see them.
+fn live_bar(app: &App, ui: &mut Ui, r: Rect) {
+    use crate::app::SideHit;
+    use crate::session_list::gui::{TIME_W, switch_width, time_filter, view_switch};
+    use bro_core::config::Recency;
+    let t = ui.t;
+    let row = Rect::new(r.x + 2.0, r.y + 3.0, (r.w - 8.0).max(0.0), (r.h - 5.0).max(0.0));
+    let labels = row.w >= TIME_W + switch_width(ui, true) + 24.0;
+    let w = switch_width(ui, labels);
+    let switch = Rect::new((row.right() - w).max(row.x), row.y, w, row.h);
+    view_switch(ui, switch, labels, app.sessions_view(), |view| Action::Side(SideHit::SessionsAs(view)));
+    let time = Rect { w: TIME_W.min(switch.x - 8.0 - row.x), ..row };
+    if time.w < 150.0 { return; }
+    time_filter(ui, time, app.within(), |i| Action::Side(SideHit::Within(Recency::EVERY[i])));
+    let mut x = time.right() + 14.0;
+    let room = |x: f32| switch.x - 14.0 - x;
+    let words = app.live_words(&app.sidebar_model_at(Some(ui.now)));
+    let st = Style::new(size::SMALL, weight::MEDIUM, t.muted);
+    let w = ui.measure(&words, st).ceil();
+    if w <= room(x) {
+        ui.label_in(Rect::new(x, row.y, w + 1.0, row.h), &words, st, Align::Left);
+        x += w + 10.0;
+    }
+    if !app.minimized.is_empty() {
+        let label = format!("{} minimized", app.minimized.len());
+        let w = widgets::button_width(ui, &label);
+        if w <= room(x) {
+            let kind = if app.show_minimized { widgets::Kind::Secondary } else { widgets::Kind::Ghost };
+            widgets::button(ui, Rect::new(x, row.y, w, row.h), &label, kind, Action::Side(SideHit::Minimized));
+        }
+    }
+}
+
 /// Without project tabs, the window's title row carries the session count and controls.
 pub fn layout_bar(app: &App, ui: &mut Ui, r: Rect) {
+    if app.live_all() {
+        return live_bar(app, ui, r);
+    }
     let t = ui.t;
     let (left, slot) = r.split_right(if app.stack.len() > 1 { super::layout::TOGGLE_W } else { 0.0 });
     if !slot.is_empty() { layout_toggle(app, ui, slot); }
@@ -125,6 +161,13 @@ fn summary(app: &App, ui: &mut Ui, id: PaneId, r: Rect, icons: &mut super::icons
 #[allow(clippy::too_many_arguments)]
 pub fn draw_panes(app: &mut App, ui: &mut Ui, layout: &Layout, panes: &mut HashMap<PaneId, PaneState>, canvas: &mut TuiCanvas, focused_window: bool, media: &mut super::media::Media, apps: &mut super::apps::Apps, icons: &mut super::icons::Icons) -> Painted {
     let mut out = Painted::default();
+    if layout.panes.is_empty() && app.live_all() {
+        let (older, within) = (app.older_in(&app.sidebar_model_at(Some(ui.now))).len(), app.within());
+        if older > 0 {
+            let words = format!("No sessions used in {}", within.window());
+            crate::session_list::gui::quiet(ui, layout.body, &words, older, within, Action::Side(crate::app::SideHit::Within(bro_core::config::Recency::All)));
+        }
+    }
     if layout.all_minimized {
         ui.label_in(layout.body, "All sessions minimized · show minimized in the sidebar", Style::new(size::BODY, weight::MEDIUM, ui.t.muted), Align::Center);
     }

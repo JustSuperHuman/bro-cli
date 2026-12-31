@@ -263,7 +263,7 @@ impl Act {
         use Act::*;
         match self {
             Jump(n) => format!("jump to live session {n}"),
-            ShowTab(0) => "All sessions — every session in a list, to open one and come back".into(),
+            ShowTab(0) => "All sessions — in a list, a grid or one column, the ones used lately or all of them".into(),
             ShowTab(n) => format!("project {n} — its sessions tiled, in the session tabs"),
             LastTab => "back to the sessions you were looking at before".into(),
             NewSession => "launch an agent session…".into(),

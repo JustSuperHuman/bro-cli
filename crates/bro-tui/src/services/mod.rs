@@ -341,6 +341,8 @@ pub fn fallback_settings() -> Settings {
         summary_screensaver_secs: 0,
         shared_borders: false,
         tab_overflow: Default::default(),
+        sessions_within: Default::default(),
+        sessions_view: Default::default(),
         draw_project_icons: true,
         permission: Default::default(),
         claude_env: Default::default(),

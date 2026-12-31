@@ -172,7 +172,7 @@ impl App {
         if matches!(&self.overlay, Overlay::Launcher(l) if l.project_picker.is_none())
             && self.keymap.direct(&k) == Some(crate::keymap::Act::ShowTab(0))
         {
-            self.open_session_list();
+            self.open_sessions();
             return;
         }
         match &mut self.overlay {

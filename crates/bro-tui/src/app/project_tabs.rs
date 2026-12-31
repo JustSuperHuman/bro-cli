@@ -401,9 +401,14 @@ impl App {
         }
     }
 
-    /// The session counter under usage: every session, as a list; with none, the launcher.
+    /// The session counter under usage: every session; with none, the launcher. Also the arrow before a session's
+    /// tabs, back to the list it was opened from.
     pub(crate) fn show_every_session(&mut self) {
-        self.open_session_list();
+        if self.list_back() {
+            self.open_session_list();
+        } else {
+            self.open_sessions();
+        }
     }
 
     /// A click (or ⏎) on a tab of the strip: a session's shows it on its own; All tiles the scope, and again goes

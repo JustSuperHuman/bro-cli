@@ -1610,12 +1610,160 @@ fn session_nav_full_width_expands_the_selected_terminal_and_switches_back_to_til
     draw(&mut a);
     assert_eq!(a.focused(), Some(next));
     assert_eq!(a.inner[0].0, next);
-    let toggle = a.side_hits.iter().find_map(|(r, h)| matches!(h, SideHit::SessionLayout).then_some(*r)).unwrap();
+    assert!(!a.side_hits.iter().any(|(_, h)| matches!(h, SideHit::SessionLayout)), "one switch: the one over the sessions");
+    let toggle = a.side_hits.iter().find_map(|(r, h)| matches!(h, SideHit::SessionsAs(bro_core::config::SessionsView::Grid)).then_some(*r)).unwrap();
     click_at(&mut a, toggle, MouseButton::Left);
     draw(&mut a);
     assert!(!a.full_width && a.tile_all);
     assert_eq!(a.focused(), Some(next));
     assert_eq!(a.inner.len(), a.stack.len());
+}
+
+/// Session `id` last said something `hours` ago.
+fn used_ago(a: &mut App, dir: &std::path::Path, id: PaneId, hours: i64) {
+    let at = (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
+    let file = dir.join(format!("{id}.jsonl"));
+    let line = serde_json::json!({"type":"assistant","timestamp":at,"message":{"id":"m","stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}});
+    std::fs::write(&file, format!("{line}\n")).unwrap();
+    let t = a.panes.get_mut(&id).unwrap().as_term().unwrap();
+    t.demo_activity = Some(Activity::Idle);
+    t.set_insights(crate::panes::insights::Insights::from_transcript(bro_core::Harness::Claude, &file, None));
+    a.touched.remove(&id);
+}
+
+#[test]
+fn all_sessions_shows_the_ones_used_lately_listed_and_live() {
+    use bro_core::config::{Recency, SessionsView};
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = app(true);
+    let ids: Vec<PaneId> = a.sidebar_model().ordered().map(|l| l.pane).collect();
+    for (id, hours) in ids.iter().zip([1, 5, 30, 100, 200]) {
+        used_ago(&mut a, dir.path(), *id, hours);
+    }
+    let hit = |a: &App, want: fn(&SideHit) -> bool| a.side_hits.iter().find_map(|(r, h)| want(h).then_some(*r));
+    a.focus_pane(ids[0]);
+    a.open_sessions();
+    key(&mut a, KeyCode::Left, KeyModifiers::NONE);
+    let Overlay::Sessions(v) = &a.overlay else { panic!("the list, until you pick another view") };
+    assert_eq!((v.within, v.view().len(), v.older()), (Recency::Week, 4, 1));
+    assert_eq!(a.svc.settings().sessions_within, Recency::Week, "kept for next time");
+    a.set_within(Recency::H8);
+    let s = shot(&mut a, "all-sessions-lately");
+    assert!(s.contains("All 2") && s.contains("3 older sessions") && s.contains("last used more than 8 hours ago"), "{s}");
+
+    // the same two, live; All sessions opens this way from now on
+    key(&mut a, KeyCode::Char('t'), KeyModifiers::CONTROL);
+    assert!(!a.overlay.is_open() && a.live_all());
+    assert_eq!(a.stack, ids[..2]);
+    let s = shot(&mut a, "all-sessions-lately-live");
+    assert!(s.contains("2 of 5 sessions") && s.contains("Full width"), "{s}");
+    assert_eq!(a.svc.settings().sessions_view, SessionsView::Grid);
+    // the list again takes a second All sessions, and is what it opens then
+    a.open_sessions();
+    assert!(a.session_list_open());
+    assert_eq!(a.svc.settings().sessions_view, SessionsView::List);
+    a.show_sessions_as(SessionsView::Grid);
+    a.show_project_tiles(&a.panes[&ids[0]].as_term_ref().unwrap().meta.project.key.clone(), None);
+    assert!(!a.live_all());
+    a.open_sessions();
+    assert!(a.live_all() && !a.overlay.is_open(), "from a project: the live view you last picked");
+
+    // a time picked over them; a session you go to joins them, as used just now
+    draw(&mut a);
+    let r = hit(&a, |h| matches!(h, SideHit::Within(Recency::H4))).expect("the time filter is over the sessions");
+    click_at(&mut a, r, MouseButton::Left);
+    assert_eq!(a.stack, ids[..1]);
+    a.go_session(ids[3]);
+    assert_eq!((a.stack.clone(), a.focused()), (vec![ids[0], ids[3]], Some(ids[3])));
+    draw(&mut a);
+    assert_eq!(a.stack, [ids[0], ids[3]], "and stays");
+    // one that starts working comes back by itself; going quiet it leaves, unless you're in it
+    a.panes.get_mut(&ids[4]).unwrap().as_term().unwrap().demo_activity = Some(Activity::Working);
+    draw(&mut a);
+    assert_eq!(a.stack, [ids[0], ids[3], ids[4]]);
+    a.panes.get_mut(&ids[4]).unwrap().as_term().unwrap().demo_activity = Some(Activity::Idle);
+    draw(&mut a);
+    assert_eq!(a.stack, [ids[0], ids[3]]);
+    used_ago(&mut a, dir.path(), ids[3], 100);
+    draw(&mut a);
+    assert_eq!((a.stack.len(), a.focused()), (2, Some(ids[3])), "the one you're in stays");
+    // closing down to one keeps the view: there are older ones behind the filter
+    a.close(ids[3]);
+    assert!(a.live_all());
+    assert_eq!(a.stack, ids[..1]);
+    // none left: it says so, and one click brings the rest back
+    used_ago(&mut a, dir.path(), ids[0], 20);
+    a.set_within(Recency::H4);
+    assert!(a.stack.is_empty() && a.focused().is_none());
+    let s = shot(&mut a, "all-sessions-quiet");
+    assert!(s.contains("No sessions used in the last 4 hours") && s.contains("4 older sessions · last used more than 4 hours ago"), "{s}");
+    let r = a.side_hits.iter().rev().find_map(|(r, h)| matches!(h, SideHit::Within(Recency::All)).then_some(*r)).unwrap();
+    click_at(&mut a, r, MouseButton::Left);
+    assert_eq!(a.stack.len(), 4);
+    // project tiles are the project's own, whatever the time
+    a.set_within(Recency::H4);
+    let key_of = a.panes[&ids[0]].as_term_ref().unwrap().meta.project.key.clone();
+    assert!(a.show_project_tiles(&key_of, None));
+    assert!(a.stack.contains(&ids[0]));
+}
+
+#[test]
+fn opening_a_session_counts_as_using_it() {
+    use bro_core::config::Recency;
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = app(true);
+    a.show_all_tiles();
+    let ids = a.stack.clone();
+    for id in &ids {
+        used_ago(&mut a, dir.path(), *id, 60);
+    }
+    used_ago(&mut a, dir.path(), ids[1], 1);
+    a.set_within(Recency::H24);
+    assert_eq!(a.stack, [ids[1]]);
+    // resumed from days ago, by you: there. The same one picked up from the server that kept it: not
+    let meta = a.panes[&ids[0]].as_term_ref().unwrap().meta.clone();
+    let quiet = a.open_quietly(Box::new(crate::panes::term::Term::fixed(meta.clone(), "", a.svc.clone())));
+    used_ago(&mut a, dir.path(), quiet, 60);
+    draw(&mut a);
+    assert!(!a.stack.contains(&quiet));
+    let mine = a.open(Box::new(crate::panes::term::Term::fixed(meta, "", a.svc.clone())), Place::Tab);
+    let at = a.touched[&mine];
+    used_ago(&mut a, dir.path(), mine, 60);
+    a.touched.insert(mine, at);
+    draw(&mut a);
+    assert!(a.stack.contains(&mine) && a.stack.len() == 2);
+    assert_eq!(a.focused(), Some(mine));
+}
+
+/// Restarting bro picks every session up again. None of them was used by that.
+#[test]
+fn sessions_picked_up_after_a_restart_are_as_old_as_they_were() {
+    use crate::panes::term::host_tests::{connect, meta, server, shell};
+    let mut a = app(false);
+    let dir = server();
+    a.svc.set_host_for_test(Some(connect(dir.path())));
+    let (tx, _rx) = std::sync::mpsc::channel();
+    for harness in [None, Some(bro_core::Harness::Pi)] {
+        // (started 90 seconds ago; the agent has said nothing yet)
+        let mut term = crate::panes::term::Term::new(crate::panes::term::Meta { harness, ..meta(&a.svc) }, shell(), a.svc.clone());
+        term.ensure_started(24, 80, crate::pane::Waker::new(1, tx.clone()));
+        assert!(term.hosted());
+        term.detach();
+    }
+    let client = connect(dir.path());
+    a.svc.set_host_for_test(Some(client.clone()));
+    let before = a.panes.len();
+    a.reattach_sessions();
+    assert_eq!(a.panes.len(), before + 2);
+    assert!(a.touched.is_empty(), "nobody opened them");
+    draw(&mut a);
+    let ages: Vec<u64> = a.sidebar_model().live.iter().map(|l| a.updated_secs(l.pane, crate::util::now_ms())).collect();
+    assert!(ages.len() == 2 && ages.iter().all(|s| *s >= 85), "{ages:?}");
+    // going to one is using it
+    let id = a.sidebar_model().live[0].pane;
+    a.touched.insert(id, Instant::now());
+    assert!(a.updated_secs(id, crate::util::now_ms()) < 5);
+    client.shutdown(Duration::from_secs(5));
 }
 
 #[test]

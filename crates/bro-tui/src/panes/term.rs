@@ -12,7 +12,7 @@
 mod process_tests;
 #[cfg(test)]
 #[path = "host_tests.rs"]
-mod host_tests;
+pub(crate) mod host_tests;
 #[path = "term/input.rs"]
 mod input;
 pub(crate) use input::{Delivery, DeliveryState};
@@ -1051,6 +1051,11 @@ impl Term {
         self.insights.as_ref().map(|i| i.snapshot())
     }
 
+    /// When its conversation last moved (unix ms).
+    pub fn last_activity_ms(&self) -> Option<i64> {
+        self.insights.as_ref().and_then(|i| i.last_activity_ms())
+    }
+
     /// The background tasks of `snap`'s conversation at work now (commands, watches, workflows), the oldest first.
     pub fn background_tasks(&self, snap: Option<&super::insights::Snapshot>) -> Vec<bro_core::sessions::tasks::Task> {
         snap.and_then(|s| s.conversation.as_deref()).map_or_else(Vec::new, |conv| self.live_tasks(conv).cloned().collect())
@@ -1088,6 +1093,18 @@ impl Term {
     pub(super) fn note_typed(&mut self) {
         self.typed += 1;
         self.typed_at = Some(Instant::now());
+    }
+
+    /// How long ago its program last printed something. `None` when that was only what it printed as this bro
+    /// picked it up (a session the server kept is drawn again then).
+    pub fn quiet(&self) -> Option<Duration> {
+        let last = Duration::from_millis(self.last_output.load(Ordering::Relaxed));
+        (last > Duration::from_secs(3)).then(|| self.born.elapsed().saturating_sub(last))
+    }
+
+    /// How long this bro has had it (one the server kept is older than that: see `meta.started`).
+    pub fn here(&self) -> Duration {
+        self.born.elapsed()
     }
 
     /// How long ago you last typed into it; `None` before you have.

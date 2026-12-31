@@ -178,6 +178,10 @@ pub struct Settings {
     /// one row (the default) or stack into more rows. (A `project_tabs` switch older files carry is ignored: the
     /// tabs are always on.)
     pub tab_overflow: TabOverflow,
+    /// How far back All sessions looks: only the sessions used in that time show, listed or live.
+    pub sessions_within: Recency,
+    /// How All sessions shows them: a list, or the sessions themselves (tiled, or in one column).
+    pub sessions_view: SessionsView,
     /// A project with no icon of its own (no picture chosen or found) gets one drawn: the login you launched on last
     /// draws a symbol for it, which bro sets on its own tile so every drawn icon shares one style (see
     /// [`crate::icon_maker`]). On by default; off shows their letters again.
@@ -425,6 +429,102 @@ impl TabOverflow {
     }
 }
 
+/// How far back All sessions looks (the phone's chat list has the same choices).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+pub enum Recency {
+    #[serde(rename = "4h")]
+    H4,
+    #[serde(rename = "8h")]
+    H8,
+    #[serde(rename = "24h")]
+    H24,
+    #[serde(rename = "48h")]
+    H48,
+    #[serde(rename = "1w")]
+    Week,
+    /// every running session, however long ago it was used
+    #[default]
+    #[serde(rename = "all")]
+    All,
+}
+
+impl Recency {
+    pub const EVERY: [Recency; 6] = [Recency::H4, Recency::H8, Recency::H24, Recency::H48, Recency::Week, Recency::All];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Recency::H4 => "4h",
+            Recency::H8 => "8h",
+            Recency::H24 => "24h",
+            Recency::H48 => "48h",
+            Recency::Week => "1w",
+            Recency::All => "All",
+        }
+    }
+
+    /// How long it is, in words: "4 hours", "a week" (nothing for all of them).
+    pub fn span(self) -> &'static str {
+        match self {
+            Recency::H4 => "4 hours",
+            Recency::H8 => "8 hours",
+            Recency::H24 => "24 hours",
+            Recency::H48 => "48 hours",
+            Recency::Week => "a week",
+            Recency::All => "",
+        }
+    }
+
+    /// "the last 4 hours", "the last week".
+    pub fn window(self) -> &'static str {
+        match self {
+            Recency::H4 => "the last 4 hours",
+            Recency::H8 => "the last 8 hours",
+            Recency::H24 => "the last 24 hours",
+            Recency::H48 => "the last 48 hours",
+            Recency::Week => "the last week",
+            Recency::All => "all time",
+        }
+    }
+
+    /// Whether something last used `secs` ago is inside it.
+    pub fn admits(self, secs: u64) -> bool {
+        let hours = match self {
+            Recency::H4 => 4,
+            Recency::H8 => 8,
+            Recency::H24 => 24,
+            Recency::H48 => 48,
+            Recency::Week => 24 * 7,
+            Recency::All => return true,
+        };
+        secs <= hours * 3600
+    }
+}
+
+/// How All sessions shows the sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionsView {
+    /// a row each, with search and status filters
+    #[default]
+    List,
+    /// the sessions themselves, side by side
+    Grid,
+    /// the sessions in one column, the one you're in open
+    Full,
+}
+
+impl SessionsView {
+    pub const EVERY: [SessionsView; 3] = [SessionsView::List, SessionsView::Grid, SessionsView::Full];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SessionsView::List => "List",
+            SessionsView::Grid => "Grid",
+            SessionsView::Full => "Full width",
+        }
+    }
+}
+
 /// Where digital rain falls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -496,6 +596,8 @@ impl Default for Settings {
             summary_screensaver_secs: 0,
             shared_borders: false,
             tab_overflow: TabOverflow::Scroll,
+            sessions_within: Recency::All,
+            sessions_view: SessionsView::List,
             draw_project_icons: true,
             permission: Default::default(),
             claude_env: Default::default(),
@@ -667,6 +769,19 @@ impl State {
 mod tests {
     use super::*;
     use crate::util::test_env::sandbox;
+
+    #[test]
+    fn all_sessions_remembers_its_time_and_view_by_the_phones_names() {
+        for (r, name) in Recency::EVERY.into_iter().zip(["4h", "8h", "24h", "48h", "1w", "all"]) {
+            let s = Settings { sessions_within: r, sessions_view: SessionsView::Full, ..Settings::default() };
+            let text = toml::to_string_pretty(&s).unwrap();
+            assert!(text.contains(&format!("sessions_within = \"{name}\"")) && text.contains("sessions_view = \"full\""), "{text}");
+            assert_eq!(toml::from_str::<Settings>(&text).unwrap().sessions_within, r);
+        }
+        let old: Settings = toml::from_str("theme = \"graphite\"").unwrap();
+        assert_eq!((old.sessions_within, old.sessions_view), (Recency::All, SessionsView::List));
+        assert!(Recency::H4.admits(4 * 3600) && !Recency::H4.admits(4 * 3600 + 1) && Recency::All.admits(u64::MAX));
+    }
 
     #[test]
     fn settings_that_cannot_be_read_are_kept_when_new_ones_are_written() {

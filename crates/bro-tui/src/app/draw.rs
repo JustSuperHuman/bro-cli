@@ -78,13 +78,19 @@ impl App {
             Self::clamp_sidebar_width(self.sidebar_width.unwrap_or((area.width / 4).clamp(30, 40)), area.width)
         } else { 0 };
         self.body = Rect { x: area.x + side_w, width: area.width - side_w, ..area };
+        self.live_bar = Rect::default();
         self.side_area = Rect { width: side_w, ..area };
         self.side_hits.clear();
         self.follow_scope();
         self.drawn_tab = self.showing_tab();
         let model = self.sidebar_model();
+        self.follow_within(&model);
         if self.session_list_open() {
             self.refresh_session_list_from(&model);
+        }
+        let live = self.live_all() && !self.stack_zoom && self.body.width >= 28 && self.body.height >= 12;
+        if live {
+            self.live_bar = Rect { height: 1, ..self.body };
         }
         if side_w == 0 && self.body.width >= 28 && self.body.height >= 10 {
             self.draw_session_nav(f, Rect { height: 1, ..self.body }, model.live.len());
@@ -101,7 +107,20 @@ impl App {
         } else {
             self.strip_sel = None;
         }
+        // a page over the sessions covers their bar too (the sessions keep their size under it)
+        let mut page = self.body;
+        if live {
+            self.live_bar.y = self.body.y;
+            self.body = Rect { y: self.body.y + 1, height: self.body.height - 1, ..self.body };
+            if !self.overlay.fills_body() && self.overlay.visible_session_list().is_none() {
+                self.draw_live_bar(f);
+            }
+        }
+        let above = self.body.y;
         self.draw_browser_handoff(f);
+        if self.body.y != above || !live {
+            page = self.body;
+        }
         if side_w > 0 {
             self.draw_sidebar(f, self.side_area, &model);
             let edge = Rect { x: self.body.x - 1, width: 1, ..area };
@@ -129,11 +148,11 @@ impl App {
         // the session launcher fills the body the way a view does, with the sidebar still beside it
         self.launcher_asks();
         if let super::overlays::Overlay::Launcher(l) = &mut self.overlay {
-            crate::launcher::view::draw(f, self.body, l, &t, time);
+            crate::launcher::view::draw(f, page, l, &t, time);
         }
         // so does the list of every session
         if let Some(v) = self.overlay.visible_session_list_mut() {
-            crate::session_list::draw(f, self.body, v, &t, time);
+            crate::session_list::draw(f, page, v, &t, time);
         }
         self.draw_selection(f);
         // the backdrop fills whatever is still empty; toasts and overlays then sit on top of it
@@ -339,7 +358,10 @@ impl App {
         // the column stays put while a tile beside it grows
         rects.extend(column);
         self.outer = rects.clone();
-        if self.tile_all && rects.is_empty() && !self.minimized.is_empty() {
+        let older = if rects.is_empty() && self.live_all() { self.older_sessions().len() } else { 0 };
+        if older > 0 {
+            self.draw_quiet(f, body, older);
+        } else if self.tile_all && rects.is_empty() && !self.minimized.is_empty() {
             let message = "All sessions minimized · show minimized in the sidebar";
             let width = ui::width(message) as u16;
             if body.width >= width && body.height > 0 {

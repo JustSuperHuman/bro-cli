@@ -89,7 +89,7 @@ impl App {
                 self.leave_sidebar();
             }
             Act::NextTab | Act::PrevTab => {}
-            Act::ShowTab(0) => self.open_session_list(),
+            Act::ShowTab(0) => self.open_sessions(),
             Act::ShowTab(n) => match self.project_tabs().get(n as usize - 1) {
                 Some(tab) => self.show_tab(super::project_tabs::StripTab::Project(tab.key.clone())),
                 None => self.toast(Kind::Info, format!("no project {n} with sessions running")),
@@ -343,7 +343,11 @@ impl App {
     }
 
     fn cycle_session(&mut self, d: i32) {
-        let order = sidebar::live_order(&self.live_infos(), &self.past_infos(), &self.open_infos());
+        let mut order = sidebar::live_order(&self.live_infos(), &self.past_infos(), &self.open_infos());
+        // among the live ones: those the time filter leaves
+        if self.live_all() && !self.stack.is_empty() && self.within() != Default::default() {
+            order.retain(|id| self.stack.contains(id));
+        }
         if order.is_empty() {
             return;
         }

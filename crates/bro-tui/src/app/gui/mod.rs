@@ -1060,8 +1060,9 @@ impl Gui {
         if !self.first_frame_done {
             self.first_frame_done = true;
             window.set_visible(true);
-            // A replacement window takes focus after its predecessor goes away.
-            if self.old_window.take().is_some() {
+            // A replacement window takes focus after its predecessor goes away (never a scripted one: a capture that
+            // switches the material must leave the keyboard with whatever you're using).
+            if self.old_window.take().is_some() && !self.script.active {
                 window.focus_window();
             }
         }
@@ -1338,6 +1339,7 @@ fn draw_all(
     let sidebar_on = app.sidebar && window.w >= layout::SIDEBAR_MIN_WINDOW && !(app.studio_front() && app.strip_on());
     let tall = window.h >= 320.0;
     app.follow_scope();
+    app.follow_within(&app.sidebar_model_at(Some(ui.now)));
     // (none while every session is tiled)
     let strip_on = app.strip_on() && tall;
     // the session tabs hold the sessions, so the sidebar keeps to what needs you, the scopes and the projects (a
@@ -1384,9 +1386,10 @@ fn draw_all(
     } else { None };
     // Use the caption when there are no tabs. Only reserve a row on platforms
     // where the title bar belongs to the OS, or if the caption is too narrow.
-    let (bar, viewport) = if controls && !strip_on && (toggle_w > 0.0 || !app.minimized.is_empty()) {
+    let live = controls && app.live_all();
+    let (bar, viewport) = if controls && !strip_on && (live || toggle_w > 0.0 || !app.minimized.is_empty()) {
         let width = caption_r.x - body.x;
-        if caption_r.h > 0.0 && width >= toggle_w + 120.0 {
+        if caption_r.h > 0.0 && width >= if live { 380.0 } else { toggle_w + 120.0 } {
             (Rect::new(body.x, caption_r.y, width, caption_r.h), body)
         } else {
             body.split_top(layout::CAPTION_ROW)
