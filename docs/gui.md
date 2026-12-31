@@ -351,6 +351,16 @@ says why in a message box. Delete `v2-gpu.json` to have every API tried again, a
 `WGPU_BACKEND=dx12` (or `vulkan`, `gl`) picks the graphics API yourself and turns the skipping off. `bro-cli`
 opens the terminal UI, which needs no GPU at all.
 
+## When the window crashes
+
+On Windows, bro opens its window again if it crashes, usually within a few seconds, and tells you it did. Sessions
+in the session server keep running the whole time. After a third crash within ten minutes the window stays closed,
+the background bro takes over your sessions, and a message box says so. Closing the window, or ending bro in Task
+Manager, doesn't bring it back.
+
+Each crash is listed in `~/.bro/v2-window-crashes.json` with its exit code and how long the window had been open,
+and gets a line in `~/.bro/v2-panic.log`. Windows keeps a dump of it in `%LOCALAPPDATA%\CrashDumps`.
+
 ## For contributors
 
 How it's built: [gui/ARCHITECTURE.md](gui/ARCHITECTURE.md). The design system: [gui/DESIGN.md](gui/DESIGN.md).

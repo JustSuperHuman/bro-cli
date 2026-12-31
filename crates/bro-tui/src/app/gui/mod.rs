@@ -23,6 +23,7 @@ mod focus;
 mod hints;
 mod icons;
 mod input;
+mod keeper;
 pub(crate) mod kit;
 mod layout;
 mod material;
@@ -93,6 +94,8 @@ pub enum UserEvent {
 pub struct Flag {
     /// the copy started without a console (see [`launch`])
     pub child: bool,
+    /// not a window but the keeper of this one (see [`keeper`])
+    pub keep: Option<u32>,
 }
 
 /// Take `gui` (as the first word) or `--gui` off the command line; `--gui-child` marks the copy [`launch`] starts.
@@ -108,7 +111,10 @@ pub fn take_flag(args: &mut Vec<String>) -> Option<Flag> {
     }
     if let Some(i) = args.iter().position(|a| a == "--gui-child") {
         args.remove(i);
-        found = Some(Flag { child: true });
+        found = Some(Flag { child: true, keep: None });
+    }
+    if let Some(pid) = keeper::take_flags(args) {
+        found = Some(Flag { child: false, keep: Some(pid) });
     }
     // where the launcher waits to hear the window is up (see [`startup`])
     startup::take_flag(args);
@@ -120,6 +126,9 @@ pub fn take_flag(args: &mut Vec<String>) -> Option<Flag> {
 /// screen ([`startup::watch`]: one a graphics driver crashes starts again without that graphics API) before the
 /// shell gets its prompt back; otherwise run here.
 pub fn launch(flag: Flag, demo: bool, new: bool, dir: Option<PathBuf>) -> anyhow::Result<()> {
+    if let Some(pid) = flag.keep {
+        return keeper::keep(pid, dir);
+    }
     if !flag.child {
         let mut args = vec!["gui".to_string()];
         if let Some(d) = &dir {
@@ -136,6 +145,9 @@ pub fn launch(flag: Flag, demo: bool, new: bool, dir: Option<PathBuf>) -> anyhow
         }
         if crate::services::host::role() == bro_host::Role::Viewer {
             args.push("--view".into());
+        }
+        if let Some(exit) = keeper::reopened() {
+            args.extend(["--reopened".into(), exit.into()]);
         }
         args.push("--gui-child".into());
         if window::detach_from_console(&args) {
@@ -174,6 +186,9 @@ pub fn run(demo: bool, new: bool, dir: Option<PathBuf>) -> anyhow::Result<()> {
     // `--new` beside a bro that's already running: your real data, with a translating proxy started on demand.
     // The orchestrator, bridge, voice and hand-offs stay with that bro (a second orchestrator would resume the same session twice).
     let guest = !demo && !viewer && new && crate::instance::running();
+    if !demo && !guest {
+        keeper::install(&dir, viewer);
+    }
     // the answers to what sessions ask their terminal (the window refines them once its font is measured)
     crate::services::host::set_profile(term::profile());
     let svc = if demo {
@@ -1056,6 +1071,12 @@ impl Gui {
         }
         // a frame on screen: the graphics driver started (the launcher waiting for it can go)
         startup::ready();
+        // said now that it can be seen: a notification is only up for two seconds
+        if keeper::start() && let Some(exit) = keeper::reopened() {
+            let sessions = if self.app.svc.host().is_some() { " Your sessions kept running." } else { "" };
+            self.app.toast(crate::alerts::Kind::Error, format!("bro crashed ({exit}) and reopened.{sessions}"));
+            self.redraw();
+        }
         self.update_hover();
         self.sync_page(&window);
         self.sync_apps(&window);

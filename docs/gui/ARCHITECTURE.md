@@ -94,6 +94,9 @@ real logos of the agents, shells and providers as vector paths drawn through the
   after its first frame (or `failed` and why). The launcher stays until then; a window that crashes while
   starting a graphics API gets that API written to `~/.bro/v2-gpu.json` (skipped from then on) and is started
   once more.
+- After its first frame the window (not the demo, nor a `--new` guest) starts a keeper (`app/gui/keeper.rs`):
+  `bro gui <folder> --keep <pid>`, which waits for that process and opens the window again if it crashed. On
+  Windows only. To try it, end a window in a scratch `BRO_DIR` with `TerminateProcess(handle, 0xC0000005)`.
 
 ## Rules
 

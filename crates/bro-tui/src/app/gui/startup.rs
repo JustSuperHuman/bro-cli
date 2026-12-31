@@ -186,10 +186,16 @@ enum Outcome {
 /// A crash's exit status, said for people ("exit code 0xC0000005", "signal 11"); None for an ordinary exit.
 #[cfg(windows)]
 fn crash(status: ExitStatus) -> Option<String> {
+    crash_code(status.code()? as u32)
+}
+
+/// [`crash`] from the exit code itself.
+#[cfg(windows)]
+pub(super) fn crash_code(code: u32) -> Option<String> {
     // the system's NTSTATUS errors (an access violation, a stack overflow, a fast-fail abort) and a breakpoint;
-    // not 0xFFFFFFFF, what Stop-Process and the like end a process with
-    let code = status.code()? as u32;
-    (code & 0xFFFF_0000 == 0xC000_0000 || code == 0x8000_0003).then(|| format!("exit code 0x{code:08X}"))
+    // not 0xFFFFFFFF, what Stop-Process and the like end a process with, nor 0xC000013A, its console closing
+    const CONSOLE_CLOSED: u32 = 0xC000_013A;
+    (code & 0xFFFF_0000 == 0xC000_0000 && code != CONSOLE_CLOSED || code == 0x8000_0003).then(|| format!("exit code 0x{code:08X}"))
 }
 
 #[cfg(unix)]
@@ -279,13 +285,17 @@ fn tell(problem: &str, console: bool) {
         return;
     }
     #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-        let (text, title) = (wide(&format!("bro couldn't open its window: {problem}")), wide("bro"));
-        // SAFETY: two NUL-terminated UTF-16 strings that outlive the call; no owner window.
-        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
-    }
+    message(&format!("bro couldn't open its window: {problem}"));
+}
+
+/// Say something with no window of ours to say it in. Returns once it's closed.
+#[cfg(windows)]
+pub(super) fn message(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (text, title) = (wide(text), wide("bro"));
+    // SAFETY: two NUL-terminated UTF-16 strings that outlive the call; no owner window.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
 }
 
 #[cfg(test)]

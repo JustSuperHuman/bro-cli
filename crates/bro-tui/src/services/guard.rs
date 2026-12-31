@@ -91,7 +91,8 @@ pub fn restore_terminal() {
     let _ = execute!(std::io::stdout(), event::DisableMouseCapture, event::DisableBracketedPaste, event::DisableFocusChange, terminal::LeaveAlternateScreen, crossterm::cursor::Show);
 }
 
-fn log(line: &str) {
+/// Add a line to `~/.bro/v2-panic.log`.
+pub fn log(line: &str) {
     if cfg!(test) {
         return;
     }
