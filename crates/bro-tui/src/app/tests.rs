@@ -1748,6 +1748,12 @@ fn sessions_picked_up_after_a_restart_are_as_old_as_they_were() {
         let mut term = crate::panes::term::Term::new(crate::panes::term::Meta { harness, ..meta(&a.svc) }, shell(), a.svc.clone());
         term.ensure_started(24, 80, crate::pane::Waker::new(1, tx.clone()));
         assert!(term.hosted());
+        // (its first prompt, or a busy machine prints that after the restart, and that is using it)
+        let until = Instant::now() + Duration::from_secs(20);
+        while !term.screen_rows().join("\n").contains(['>', '$', '#']) {
+            assert!(Instant::now() < until, "no prompt: {:?}", term.screen_rows());
+            std::thread::sleep(Duration::from_millis(20));
+        }
         term.detach();
     }
     let client = connect(dir.path());
